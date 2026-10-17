@@ -179,6 +179,8 @@ pub enum Response {
     AgentCapture(agent::AgentCapture),
     /// What an agent action caused.
     AgentReceipt(agent::AgentReceipt),
+    /// Window of an app launched for the agent seat.
+    AgentLaunched(agent::AgentWindow),
 }
 
 /// Overview information.
@@ -1430,6 +1432,9 @@ pub struct Window {
     /// Minimized windows are not part of any workspace layout and are not rendered. The
     /// `workspace_id` of a minimized window is the workspace it will be restored to.
     pub is_minimized: bool,
+    /// Whether this window belongs to an app launched for the agent seat.
+    #[serde(default)]
+    pub is_agent: bool,
     /// Position- and size-related properties of the window.
     pub layout: WindowLayout,
     /// Timestamp when the window was most recently focused.
