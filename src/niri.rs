@@ -363,6 +363,8 @@ pub struct Niri {
     pub ext_data_control_state: ExtDataControlState,
     pub popups: PopupManager,
     pub popup_grab: Option<PopupGrabState>,
+    #[cfg(feature = "agent")]
+    pub agent: crate::agent::AgentState,
     pub presentation_state: PresentationState,
     pub tearing_control_state: TearingControlState,
     pub security_context_state: SecurityContextState,
@@ -3248,6 +3250,9 @@ impl Niri {
         }
         seat.add_pointer();
 
+        #[cfg(feature = "agent")]
+        let agent = crate::agent::AgentState::new(&mut seat_state, &display_handle, &config_);
+
         let cursor_shape_manager_state = CursorShapeManagerState::new::<State>(&display_handle);
         let cursor_manager =
             CursorManager::new(&config_.cursor.xcursor_theme, config_.cursor.xcursor_size);
@@ -3414,6 +3419,8 @@ impl Niri {
             ext_data_control_state,
             popups: PopupManager::default(),
             popup_grab: None,
+            #[cfg(feature = "agent")]
+            agent,
             suppressed_keys: HashSet::new(),
             suppressed_buttons: HashSet::new(),
             pending_release_binds: HashMap::new(),
