@@ -43,6 +43,7 @@ use niri_config::{
 };
 use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 use scrolling::{Column, ColumnWidth};
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::element::RenderElement;
 use smithay::output::{self, Output};
@@ -115,6 +116,7 @@ niri_render_elements! {
         Wayland = BlendSurfaceRenderElement<R>,
         SolidColor = SolidColorRenderElement,
         BackgroundEffect = BackgroundEffectElement,
+        AgentCursor = MemoryRenderBufferRenderElement<R>,
     }
 }
 
