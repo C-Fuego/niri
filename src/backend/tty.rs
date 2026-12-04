@@ -943,7 +943,6 @@ impl Tty {
             // (single_renderer, dmabuf feedback, etc.).
             if render_node != self.primary_render_node {
                 self.gpu_manager
-                    .as_mut()
                     .add_node(self.primary_render_node, gbm.clone())
                     .context("error adding primary render node to GPU manager")?;
             }
