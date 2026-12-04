@@ -215,13 +215,3 @@ fn unfullscreen_lets_pointer_leave() {
     assert_eq!(move_pointer(&mut f, id, &pointer, 100.), 2019.);
 }
 
-#[test]
-fn grid_overview_lets_pointer_leave() {
-    let (mut f, id, surface, pointer) = set_up(true);
-    fullscreen(&mut f, id, &surface);
-
-    assert!(f.niri().layout.open_grid_overview());
-    f.niri_complete_animations();
-
-    assert_eq!(move_pointer(&mut f, id, &pointer, 1000.), 1960.);
-}

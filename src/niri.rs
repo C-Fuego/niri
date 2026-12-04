@@ -4415,7 +4415,6 @@ impl Niri {
         // Compositor UIs and the lock screen may need the pointer on other outputs.
         if self.is_locked()
             || self.screenshot_ui.is_open()
-            || self.screen_cast_picker_is_visible()
             || self.exit_confirm_dialog.is_open()
             || self.window_mru_ui.is_open()
         {
