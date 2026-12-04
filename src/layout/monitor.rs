@@ -15,8 +15,8 @@ use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
 use super::scrolling::{Column, ColumnWidth};
 use super::tile::Tile;
 use super::workspace::{
-    compute_working_area, OutputId, Workspace, WorkspaceAddWindowTarget, WorkspaceId,
-    WorkspaceRenderElement,
+    compute_working_area, GridRenderPass, OutputId, Workspace, WorkspaceAddWindowTarget,
+    WorkspaceId, WorkspaceRenderElement,
 };
 use super::{compute_overview_zoom, ActivateWindow, HitType, LayoutElement, Options};
 use crate::animation::{Animation, Clock};
@@ -1780,6 +1780,85 @@ impl<W: LayoutElement> Monitor<W> {
                 Relocate::Relative,
             )
         };
+
+        // The grid overview renders in a dedicated first pass so that everything else draws
+        // above it. When windows fly between grid workspaces, items are queued top-to-bottom.
+        {
+            let grid_crop_bounds = Rectangle::new(
+                Point::from((-i32::MAX / 2, -i32::MAX / 2)),
+                Size::from((i32::MAX, i32::MAX)),
+            );
+
+            let geo_list: Vec<_> = self.workspaces_render_geo().collect();
+            let has_flying = self.workspaces.iter().any(|ws| ws.has_flying_in_windows());
+
+            macro_rules! render_grid_pass {
+                ($pass:expr, $only_flying:expr, $render_insert_hint:expr) => {{
+                    for (idx, ws) in self.workspaces.iter().enumerate() {
+                        if $only_flying {
+                            if !ws.has_flying_in_windows() {
+                                continue;
+                            }
+                        } else if !ws.is_grid_overview_open() && !ws.is_grid_overview_animation() {
+                            continue;
+                        }
+
+                        let geo = geo_list[idx];
+                        let xray_pos = XrayPos::new(geo.loc, zoom);
+                        let grid_focus_ring =
+                            focus_ring && (!has_flying || idx == self.active_workspace_idx);
+                        let is_active_workspace = idx == self.active_workspace_idx;
+
+                        if $render_insert_hint {
+                            if let Some(loc) = insert_hint_render_loc {
+                                if loc.workspace == InsertWorkspace::Existing(ws.id()) {
+                                    let mut grid_hint_push = |elem| {
+                                        let elem = CropRenderElement::from_element(
+                                            elem,
+                                            scale,
+                                            grid_crop_bounds,
+                                        );
+                                        if let Some(elem) = elem {
+                                            let elem = MonitorInnerRenderElement::from(elem);
+                                            push(scale_relocate(geo, elem));
+                                        }
+                                    };
+                                    self.insert_hint_element.render(
+                                        ctx.renderer,
+                                        loc.location,
+                                        &mut grid_hint_push,
+                                    );
+                                }
+                            }
+                        }
+
+                        let mut grid_push = |elem| {
+                            let elem = CropRenderElement::from_element(elem, scale, grid_crop_bounds);
+                            if let Some(elem) = elem {
+                                let elem = MonitorInnerRenderElement::from(elem);
+                                push(scale_relocate(geo, elem));
+                            }
+                        };
+                        ws.render_grid_overview(
+                            ctx.r(),
+                            &mut grid_push,
+                            xray_pos,
+                            grid_focus_ring,
+                            is_active_workspace,
+                            $pass,
+                        );
+                    }
+                }};
+            }
+
+            if has_flying {
+                render_grid_pass!(GridRenderPass::Focused, false, false);
+                render_grid_pass!(GridRenderPass::Flying, true, false);
+                render_grid_pass!(GridRenderPass::NonFocused, false, true);
+            } else {
+                render_grid_pass!(GridRenderPass::All, false, true);
+            }
+        }
 
         // Draw in passes for correct Z ordering during window movement between workspaces:
         // - floating windows moving between workspaces
