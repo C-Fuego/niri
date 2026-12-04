@@ -1,5 +1,5 @@
 use crate::appearance::{Color, WorkspaceShadow, WorkspaceShadowPart, DEFAULT_BACKDROP_COLOR};
-use crate::utils::{Flag, MergeWith};
+use crate::utils::{parse_arg_node, Flag, MergeWith};
 use crate::FloatOrInt;
 
 #[derive(knuffel::Decode, Debug, Clone, PartialEq, Eq)]
@@ -297,3 +297,340 @@ impl MergeWith<MinimizedWindowsPart> for MinimizedWindows {
         merge!((self, part), size, gaps);
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridOverview {
+    pub gap: f64,
+    pub padding: GridOverviewPadding,
+    /// The smallest scale the grid shows windows at; below it, they overlap instead.
+    pub min_scale: f64,
+    /// On-screen width of the focus ring around the focused cell, in logical pixels.
+    ///
+    /// `None` keeps the width of the window's own focus ring. Either way, the width doesn't shrink
+    /// with the cells.
+    pub focus_ring_width: Option<f64>,
+    pub focus_ring_transition: GridFocusRingTransition,
+    pub focus_follows_mouse: Option<GridFocusFollowsMouse>,
+    pub grid_all_monitors: bool,
+    pub default_mod_action: bool,
+    pub minimized_highlight: GridMinimizedHighlight,
+}
+
+/// How the focus ring goes from one grid cell to another.
+///
+/// Timing comes from `animations { focus-ring }`.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GridFocusRingTransition {
+    /// The ring appears on the new cell right away.
+    None,
+    /// The new cell's ring grows out from its edge while the old one shrinks back and fades.
+    #[default]
+    Grow,
+    /// One ring slides from the old cell to the new one.
+    Slide,
+}
+
+/// Moving the mouse moves the grid focus to the cell under the pointer.
+#[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq)]
+pub struct GridFocusFollowsMouse {
+    /// How far the pointer has to move after the focus was last set some other way, in logical
+    /// pixels, before the focus follows it.
+    #[knuffel(property)]
+    pub min_distance: Option<FloatOrInt<0, 65535>>,
+}
+
+impl GridFocusFollowsMouse {
+    pub fn min_distance(&self) -> f64 {
+        self.min_distance.map_or(8., |d| d.0)
+    }
+}
+
+/// Highlight drawn behind the grid cell of a minimized window.
+///
+/// Minimized windows only exist in the Grid Overview, where they otherwise look exactly like
+/// normal windows. The highlight extends past the cell on every side, so it reads as a colored
+/// frame around the thumbnail without touching the window's own opacity.
+///
+/// Mirrors the recent-windows [`MruHighlight`](crate::recent_windows::MruHighlight), values
+/// included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMinimizedHighlight {
+    pub off: bool,
+    pub color: Color,
+    pub urgent_color: Color,
+    /// How far the highlight extends past the cell, in logical pixels.
+    pub padding: f64,
+    /// Corner radius of the frame.
+    ///
+    /// `None` keeps the frame concentric with the window's rounded corners, like the focus ring.
+    pub corner_radius: Option<f64>,
+    /// Opacity of the dark layer over minimized thumbnails, from 0 (none) to 1.
+    ///
+    /// Unlike the frame, it sits on the thumbnail itself, so it stays visible under the focus
+    /// ring, and it doesn't make the window see-through, which background effects like blur
+    /// couldn't follow.
+    pub dim: f64,
+}
+
+impl Default for GridMinimizedHighlight {
+    fn default() -> Self {
+        Self {
+            off: false,
+            // Recent-windows' grey, at 70% alpha so the frame blends into the backdrop.
+            color: Color::from_rgba8_unpremul(153, 153, 153, 179),
+            urgent_color: Color::new_unpremul(1., 0.6, 0.6, 1.),
+            // Recent-windows uses 30, which is sized for full-screen previews. Grid cells sit a
+            // `gap` apart (16 by default), so the frame has to stay inside half of that.
+            padding: 6.,
+            corner_radius: None,
+            dim: 0.4,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct GridMinimizedHighlightPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child)]
+    pub color: Option<Color>,
+    #[knuffel(child)]
+    pub urgent_color: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub padding: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub corner_radius: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub dim: Option<FloatOrInt<0, 1>>,
+}
+
+impl MergeWith<GridMinimizedHighlightPart> for GridMinimizedHighlight {
+    fn merge_with(&mut self, part: &GridMinimizedHighlightPart) {
+        self.off |= part.off;
+        if part.on {
+            self.off = false;
+        }
+        merge_clone!((self, part), color, urgent_color);
+        merge!((self, part), padding, dim);
+        if let Some(corner_radius) = part.corner_radius {
+            self.corner_radius = Some(corner_radius.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridOverviewPadding {
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub bottom: f64,
+}
+
+impl GridOverviewPadding {
+    pub fn uniform(value: f64) -> Self {
+        Self {
+            left: value,
+            right: value,
+            top: value,
+            bottom: value,
+        }
+    }
+}
+
+impl Default for GridOverviewPadding {
+    fn default() -> Self {
+        Self::uniform(80.)
+    }
+}
+
+impl Default for GridOverview {
+    fn default() -> Self {
+        Self {
+            gap: 16.,
+            padding: GridOverviewPadding::default(),
+            min_scale: 0.08,
+            // The focus ring marks the focused cell; scaling it up would misrepresent the window's
+            // size next to the others.
+            focus_ring_width: None,
+            focus_ring_transition: GridFocusRingTransition::default(),
+            focus_follows_mouse: None,
+            grid_all_monitors: true,
+            default_mod_action: true,
+            minimized_highlight: GridMinimizedHighlight::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridOverviewPaddingPart {
+    Uniform(f64),
+    Sides {
+        left: Option<f64>,
+        right: Option<f64>,
+        top: Option<f64>,
+        bottom: Option<f64>,
+    },
+}
+
+impl GridOverviewPaddingPart {
+    fn merge_into(&self, padding: &mut GridOverviewPadding) {
+        match *self {
+            Self::Uniform(value) => *padding = GridOverviewPadding::uniform(value),
+            Self::Sides {
+                left,
+                right,
+                top,
+                bottom,
+            } => {
+                if let Some(left) = left {
+                    padding.left = left;
+                }
+                if let Some(right) = right {
+                    padding.right = right;
+                }
+                if let Some(top) = top {
+                    padding.top = top;
+                }
+                if let Some(bottom) = bottom {
+                    padding.bottom = bottom;
+                }
+            }
+        }
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for GridOverviewPaddingPart {
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, knuffel::errors::DecodeError<S>> {
+        let mut iter_args = node.arguments.iter();
+        if let Some(val) = iter_args.next() {
+            let value: FloatOrInt<0, { i32::MAX }> =
+                knuffel::traits::DecodeScalar::decode(val, ctx)?;
+
+            if let Some(val) = iter_args.next() {
+                ctx.emit_error(knuffel::errors::DecodeError::unexpected(
+                    &val.literal,
+                    "argument",
+                    "unexpected argument",
+                ));
+            }
+            for child in node.children() {
+                ctx.emit_error(knuffel::errors::DecodeError::unexpected(
+                    child,
+                    "node",
+                    "no child nodes expected for `padding` with an argument",
+                ));
+            }
+            for name in node.properties.keys() {
+                ctx.emit_error(knuffel::errors::DecodeError::unexpected(
+                    name,
+                    "property",
+                    "no properties expected for this node",
+                ));
+            }
+
+            return Ok(Self::Uniform(value.0));
+        }
+
+        let mut left = None;
+        let mut right = None;
+        let mut top = None;
+        let mut bottom = None;
+
+        for child in node.children() {
+            let value: FloatOrInt<0, { i32::MAX }> = match &**child.node_name {
+                "left" | "right" | "top" | "bottom" => {
+                    parse_arg_node(&child.node_name, child, ctx)?
+                }
+                name => {
+                    ctx.emit_error(knuffel::errors::DecodeError::unexpected(
+                        child,
+                        "node",
+                        format!("unknown padding property `{name}`"),
+                    ));
+                    continue;
+                }
+            };
+
+            match &**child.node_name {
+                "left" => left = Some(value.0),
+                "right" => right = Some(value.0),
+                "top" => top = Some(value.0),
+                "bottom" => bottom = Some(value.0),
+                _ => unreachable!(),
+            }
+        }
+
+        for name in node.properties.keys() {
+            ctx.emit_error(knuffel::errors::DecodeError::unexpected(
+                name,
+                "property",
+                "no properties expected for this node",
+            ));
+        }
+
+        Ok(Self::Sides {
+            left,
+            right,
+            top,
+            bottom,
+        })
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq)]
+pub struct GridOverviewPart {
+    #[knuffel(child, unwrap(argument))]
+    pub gap: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child)]
+    pub padding: Option<GridOverviewPaddingPart>,
+    #[knuffel(child, unwrap(argument))]
+    pub min_scale: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub focus_ring_width: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub focus_ring_transition: Option<GridFocusRingTransition>,
+    #[knuffel(child)]
+    pub focus_follows_mouse: Option<GridFocusFollowsMouse>,
+    #[knuffel(child, unwrap(argument))]
+    pub grid_all_monitors: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub default_mod_action: Option<bool>,
+    #[knuffel(child)]
+    pub minimized_highlight: Option<GridMinimizedHighlightPart>,
+}
+
+impl MergeWith<GridOverviewPart> for GridOverview {
+    fn merge_with(&mut self, part: &GridOverviewPart) {
+        if let Some(gap) = &part.gap {
+            self.gap = gap.0;
+        }
+        if let Some(padding) = &part.padding {
+            padding.merge_into(&mut self.padding);
+        }
+        if let Some(min_scale) = &part.min_scale {
+            self.min_scale = min_scale.0;
+        }
+        if let Some(focus_ring_width) = &part.focus_ring_width {
+            self.focus_ring_width = Some(focus_ring_width.0);
+        }
+        if let Some(focus_ring_transition) = part.focus_ring_transition {
+            self.focus_ring_transition = focus_ring_transition;
+        }
+        if let Some(focus_follows_mouse) = part.focus_follows_mouse {
+            self.focus_follows_mouse = Some(focus_follows_mouse);
+        }
+        if let Some(grid_all_monitors) = part.grid_all_monitors {
+            self.grid_all_monitors = grid_all_monitors;
+        }
+        if let Some(default_mod_action) = part.default_mod_action {
+            self.default_mod_action = default_mod_action;
+        }
+        merge!((self, part), minimized_highlight);
+    }
+}
+
