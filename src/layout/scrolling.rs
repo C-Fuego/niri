@@ -12,6 +12,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 
 use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
 use super::monitor::InsertPosition;
+use super::grid_overview::GridItem;
 use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement, TabInfo};
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
 use super::workspace::{InteractiveResize, ResolvedSize};
@@ -2375,6 +2376,158 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
     pub fn columns(&self) -> impl Iterator<Item = &Column<W>> {
         self.columns.iter()
+    }
+
+    pub fn stop_move_animations(&mut self) {
+        for col in &mut self.columns {
+            for tile in &mut col.tiles {
+                tile.stop_move_animations();
+            }
+        }
+    }
+
+    pub fn column_tile_count(&self, col_idx: usize) -> usize {
+        self.columns.get(col_idx).map(|c| c.tiles.len()).unwrap_or(0)
+    }
+
+    pub fn column_active_tile_idx(&self, col_idx: usize) -> usize {
+        self.columns
+            .get(col_idx)
+            .map(|c| c.active_tile_idx)
+            .unwrap_or(0)
+    }
+
+    pub fn grid_overview_items(&self) -> Vec<(GridItem<W>, Size<f64, Logical>)> {
+        let mut items = Vec::new();
+        for (col_idx, col) in self.columns.iter().enumerate() {
+            if col.display_mode == ColumnDisplay::Tabbed {
+                for (tile_idx, tile) in col.tiles.iter().enumerate() {
+                    items.push((
+                        GridItem::Tab {
+                            col_idx,
+                            tile_idx,
+                            window_id: tile.window().id().clone(),
+                        },
+                        tile.tile_expected_or_current_size(),
+                    ));
+                }
+            } else {
+                let tile = &col.tiles[col.active_tile_idx];
+                items.push((
+                    GridItem::Column {
+                        col_idx,
+                        window_id: tile.window().id().clone(),
+                    },
+                    tile.tile_expected_or_current_size(),
+                ));
+            }
+        }
+        items
+    }
+
+    pub fn grid_item_for_window(&self, window: &W::Id) -> Option<GridItem<W>> {
+        self.columns.iter().enumerate().find_map(|(col_idx, col)| {
+            let tile_idx = col.position(window)?;
+            if col.display_mode == ColumnDisplay::Tabbed {
+                Some(GridItem::Tab {
+                    col_idx,
+                    tile_idx,
+                    window_id: window.clone(),
+                })
+            } else {
+                Some(GridItem::Column {
+                    col_idx,
+                    window_id: window.clone(),
+                })
+            }
+        })
+    }
+
+    pub fn grid_preview(&self, item: &GridItem<W>) -> Option<GridPreview<'_, W>> {
+        self.grid_preview_at_view_pos(item, self.view_pos(), false)
+    }
+
+    pub fn grid_preview_with_stable_origin(
+        &self,
+        item: &GridItem<W>,
+    ) -> Option<GridPreview<'_, W>> {
+        self.grid_preview_at_view_pos(item, self.view_pos(), true)
+    }
+
+    pub fn grid_preview_at_target(&self, item: &GridItem<W>) -> Option<GridPreview<'_, W>> {
+        self.grid_preview_at_view_pos(item, self.target_view_pos(), false)
+    }
+
+    fn grid_preview_at_view_pos(
+        &self,
+        item: &GridItem<W>,
+        view_pos: f64,
+        stable_origin: bool,
+    ) -> Option<GridPreview<'_, W>> {
+        let (col_idx, tab_window) = match item {
+            GridItem::Column { col_idx, .. } => (*col_idx, None),
+            GridItem::Tab { col_idx, window_id, .. } => (*col_idx, Some(window_id)),
+            GridItem::Floating { .. } => return None,
+        };
+        let col = self.columns.get(col_idx)?;
+        let scale = self.scale;
+        let view_off = Point::from((-view_pos, 0.));
+        let col_off = Point::from((self.column_x(col_idx), 0.));
+        let col_render_off = if stable_origin {
+            Point::from((0., 0.))
+        } else {
+            col.render_offset()
+        };
+        let col_pos = (view_off + col_off + col_render_off)
+            .to_physical_precise_round(scale)
+            .to_logical(scale);
+
+        let mut tiles = Vec::new();
+        let mut min_x = f64::MAX;
+        let mut min_y = f64::MAX;
+        for (tile_idx, (tile, tile_off)) in col.tiles().enumerate() {
+            if let Some(window) = tab_window {
+                if tile.window().id() != window {
+                    continue;
+                }
+            }
+            let base_pos = view_off + col_off + tile_off;
+            let pos = base_pos + col_render_off + tile.render_offset();
+            let pos = pos.to_physical_precise_round(scale).to_logical(scale);
+            let origin_pos = if stable_origin {
+                base_pos.to_physical_precise_round(scale).to_logical(scale)
+            } else {
+                pos
+            };
+            min_x = min_x.min(origin_pos.x);
+            min_y = min_y.min(origin_pos.y);
+            tiles.push((tile, pos, tile_idx));
+            if tab_window.is_some() {
+                break;
+            }
+        }
+        if tiles.is_empty() {
+            return None;
+        }
+        let normal_pos = Point::from((min_x, min_y));
+        let tiles = tiles
+            .into_iter()
+            .map(|(tile, pos, tile_idx)| GridPreviewTile {
+                tile,
+                pos: pos - normal_pos,
+                tile_idx,
+            })
+            .collect();
+        let tab_indicator = matches!(item, GridItem::Tab { .. })
+            .then_some(&col.tab_indicator)
+            .filter(|_| col.display_mode == ColumnDisplay::Tabbed && col.sizing_mode().is_normal());
+        let tab_indicator_pos = tab_indicator.map(|_| col_pos - normal_pos);
+        Some(GridPreview {
+            normal_pos,
+            tiles,
+            tab_indicator,
+            tab_indicator_pos,
+        })
     }
 
     fn columns_mut(&mut self) -> impl Iterator<Item = (&mut Column<W>, f64)> + '_ {
@@ -5786,4 +5939,18 @@ mod tests {
         let parent_area = Rectangle::from_size(Size::from((1280., 720.)));
         compute_working_area(parent_area, 1., struts);
     }
+}
+
+
+pub struct GridPreviewTile<'a, W: LayoutElement> {
+    pub tile: &'a Tile<W>,
+    pub pos: Point<f64, Logical>,
+    pub tile_idx: usize,
+}
+
+pub struct GridPreview<'a, W: LayoutElement> {
+    pub normal_pos: Point<f64, Logical>,
+    pub tiles: Vec<GridPreviewTile<'a, W>>,
+    pub tab_indicator: Option<&'a TabIndicator>,
+    pub tab_indicator_pos: Option<Point<f64, Logical>>,
 }
