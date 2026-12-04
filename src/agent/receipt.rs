@@ -5,6 +5,7 @@
 //! these short waits, agent windows are throttled like any other off-screen window.
 
 use std::collections::HashSet;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
@@ -16,6 +17,11 @@ use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{IsAlive as _, Physical, Rectangle, Size, SERIAL_COUNTER};
+use smithay::wayland::compositor::{get_role, with_states};
+use smithay::wayland::shell::xdg::{
+    PopupSurface, ShellClient, XdgPopupSurfaceData, XDG_POPUP_ROLE,
+};
+use smithay::wayland::shell::PingError;
 
 use crate::niri::State;
 use crate::utils::{get_monotonic_time, with_toplevel_role};
@@ -47,6 +53,14 @@ const RECEIPT_LIMITS: Limits = Limits {
     max: Duration::from_secs(2),
 };
 
+/// Longest wait for a client that's busy: it hasn't answered a ping since the action, or it's
+/// setting up a window it just created. Building a dialog can block an app for over a second.
+const BUSY_MAX: Duration = Duration::from_secs(5);
+
+/// Pings sent this long after the action show that the client got past handling it: an app
+/// answers pings while reading its events, before acting on the input read in the same batch.
+const RESPONSIVE_AFTER: Duration = Duration::from_millis(50);
+
 /// Before a capture: wait for one fresh frame, if the window has anything new to show.
 const CAPTURE_LIMITS: Limits = Limits {
     quiet: Duration::ZERO,
@@ -55,7 +69,10 @@ const CAPTURE_LIMITS: Limits = Limits {
 };
 
 pub(super) enum Wait {
-    Capture(Sender<Reply>),
+    Capture {
+        reply: Sender<Reply>,
+        max_size: Option<u32>,
+    },
     Receipt {
         before: Option<Snapshot>,
         reply: Sender<Reply>,
@@ -71,6 +88,14 @@ pub(super) struct Watch {
     last_commit: Option<Instant>,
     limits: &'static Limits,
     wait: Wait,
+    /// The window's xdg_wm_base, for pinging the client.
+    shell: ShellClient,
+    /// When the ping awaiting its pong was sent.
+    ping_sent: Option<Instant>,
+    /// When the last answered ping was sent.
+    answered: Option<Instant>,
+    /// Toplevels of the client that were waiting for their first commit before the action.
+    unmapped_before: HashSet<ObjectId>,
 }
 
 /// State of the target window and its surroundings, to compare against after an action.
@@ -93,9 +118,11 @@ impl State {
             .client()
             .ok_or_else(|| format!("window {window_id} has no client"))?
             .id();
+        let shell = mapped.toplevel().client();
+        let unmapped_before = self.agent_unmapped_of(&client);
 
         let limits = match wait {
-            Wait::Capture(_) => &CAPTURE_LIMITS,
+            Wait::Capture { .. } => &CAPTURE_LIMITS,
             Wait::Receipt { .. } => &RECEIPT_LIMITS,
         };
 
@@ -111,6 +138,10 @@ impl State {
             last_commit: None,
             limits,
             wait,
+            shell,
+            ping_sent: None,
+            answered: None,
+            unmapped_before,
         });
 
         self.agent_send_frame(window_id);
@@ -145,14 +176,72 @@ impl State {
         }
     }
 
+    /// Notes that a client answered the ping of a watch.
+    pub fn agent_on_pong(&mut self, shell: &ShellClient) {
+        let Some(agent) = &mut self.niri.agent else {
+            return;
+        };
+        for watch in &mut agent.watches {
+            if &watch.shell == shell {
+                if let Some(sent) = watch.ping_sent.take() {
+                    watch.answered = Some(sent);
+                }
+            }
+        }
+    }
+
+    /// Toplevels of a client that haven't had their first commit with a buffer yet.
+    fn agent_unmapped_of(&self, client: &ClientId) -> HashSet<ObjectId> {
+        self.niri
+            .unmapped_windows
+            .keys()
+            .filter(|surface| surface.client().is_some_and(|c| &c.id() == client))
+            .map(|surface| surface.id())
+            .collect()
+    }
+
+    /// Whether the watched client may still be working on its response to the action.
+    fn agent_watch_busy(&mut self, idx: usize, now: Instant) -> bool {
+        let agent = self.agent();
+        let watch = &mut agent.watches[idx];
+        if !matches!(watch.wait, Wait::Receipt { .. }) {
+            return false;
+        }
+
+        if watch.ping_sent.is_none() {
+            match watch.shell.send_ping(SERIAL_COUNTER.next_serial()) {
+                Ok(()) | Err(PingError::PingAlreadyPending(_)) => watch.ping_sent = Some(now),
+                // Nothing to wait for.
+                Err(PingError::DeadSurface) => watch.answered = Some(now),
+            }
+        }
+        let responsive = watch
+            .answered
+            .is_some_and(|sent| sent >= watch.start + RESPONSIVE_AFTER);
+
+        let client = watch.client.clone();
+        let before = watch.unmapped_before.clone();
+        let opening = self
+            .agent_unmapped_of(&client)
+            .iter()
+            .any(|surface| !before.contains(surface));
+
+        !responsive || opening
+    }
+
     fn agent_wait_tick(&mut self, id: u64) -> TimeoutAction {
+        let now = Instant::now();
+        let Some(idx) = self.agent().watches.iter().position(|w| w.id == id) else {
+            return TimeoutAction::Drop;
+        };
+        let busy = self.agent_watch_busy(idx, now);
+
         let agent = self.agent();
         let Some(idx) = agent.watches.iter().position(|w| w.id == id) else {
             return TimeoutAction::Drop;
         };
 
         let watch = &mut agent.watches[idx];
-        let now = Instant::now();
         let elapsed = now - watch.start;
         let limits = watch.limits;
 
@@ -161,12 +250,15 @@ impl State {
         let stalled = now - watch.last_tick > TICK * 4;
         watch.last_tick = now;
 
-        let settled = !stalled
-            && match watch.last_commit {
-                Some(last) => now - last >= limits.quiet,
-                None => elapsed >= limits.idle,
-            };
-        if !settled && elapsed < limits.max {
+        let quiet = match watch.last_commit {
+            Some(last) => now - last >= limits.quiet,
+            None => elapsed >= limits.idle,
+        };
+        let settled = !stalled && !busy && quiet;
+        // A client that keeps drawing ends the wait at the time limit; one that's busy gets
+        // longer, as it's about to show something.
+        let max = if busy { BUSY_MAX } else { limits.max };
+        if !settled && elapsed < max {
             let window_id = watch.window_id;
             self.agent_send_frame(window_id);
             return TimeoutAction::ToDuration(TICK);
@@ -174,14 +266,27 @@ impl State {
 
         let watch = agent.watches.swap_remove(idx);
         match watch.wait {
-            Wait::Capture(reply) => {
-                if let Err(err) = self.agent_capture(watch.window_id, reply.clone()) {
+            Wait::Capture { reply, max_size } => {
+                if let Err(err) = self.agent_capture(watch.window_id, max_size, reply.clone()) {
                     let _ = reply.try_send(Err(err));
                 }
             }
             Wait::Receipt { before, reply } => {
-                let receipt = self.agent_receipt(watch.window_id, before, settled, elapsed);
-                let _ = reply.try_send(Ok(Response::AgentReceipt(receipt)));
+                let (mut receipt, images) =
+                    self.agent_receipt(watch.window_id, before, settled, elapsed);
+                match images {
+                    // Comparing the images takes a few milliseconds on big windows; keep it off
+                    // the compositor's thread.
+                    Some(images) => {
+                        thread::spawn(move || {
+                            receipt.changed = images.changed();
+                            let _ = reply.send_blocking(Ok(Response::AgentReceipt(receipt)));
+                        });
+                    }
+                    None => {
+                        let _ = reply.try_send(Ok(Response::AgentReceipt(receipt)));
+                    }
+                }
             }
         }
 
@@ -207,7 +312,7 @@ impl State {
 
     pub(super) fn agent_snapshot(&mut self, window_id: u64) -> Option<Snapshot> {
         let image = self
-            .agent_render(window_id, true)
+            .agent_render(window_id, true, None)
             .ok()
             .map(|rendered| (rendered.area.size, rendered.pixels));
 
@@ -227,7 +332,7 @@ impl State {
         before: Option<Snapshot>,
         settled: bool,
         elapsed: Duration,
-    ) -> AgentReceipt {
+    ) -> (AgentReceipt, Option<ImagePair>) {
         let mut receipt = AgentReceipt {
             settled,
             elapsed_ms: elapsed.as_millis() as u64,
@@ -242,7 +347,7 @@ impl State {
         };
 
         let Some(before) = before else {
-            return receipt;
+            return (receipt, None);
         };
 
         let windows = self.agent_window_ids();
@@ -256,27 +361,23 @@ impl State {
             .filter_map(|id| self.agent_window_info(id))
             .collect();
 
-        let Some(after) = self.agent_snapshot(window_id) else {
-            return receipt;
+        let Some(mut after) = self.agent_snapshot(window_id) else {
+            return (receipt, None);
         };
 
-        if let (Some((size_before, pixels_before)), Some((size, pixels))) =
-            (&before.image, &after.image)
+        let mut images = None;
+        if let (Some((size_before, before_pixels)), Some((size, after_pixels))) =
+            (before.image, after.image.take())
         {
-            let to_logical = |rect: Rectangle<i32, Physical>| AgentRect {
-                x: f64::from(rect.loc.x) / after.scale,
-                y: f64::from(rect.loc.y) / after.scale,
-                w: f64::from(rect.size.w) / after.scale,
-                h: f64::from(rect.size.h) / after.scale,
-            };
-
             if size_before == size && before.scale == after.scale {
-                receipt.changed = changed_rects(pixels_before, pixels, *size)
-                    .into_iter()
-                    .map(to_logical)
-                    .collect();
+                images = Some(ImagePair {
+                    size,
+                    scale: after.scale,
+                    before: before_pixels,
+                    after: after_pixels,
+                });
             } else {
-                let whole = to_logical(Rectangle::from_size(*size));
+                let whole = to_logical(Rectangle::from_size(size), after.scale);
                 receipt.resized = Some((whole.w, whole.h));
                 receipt.changed = vec![whole];
             }
@@ -299,7 +400,7 @@ impl State {
             receipt.title = after.title;
         }
 
-        receipt
+        (receipt, images)
     }
 
     pub(super) fn agent_mapped(&self, window_id: u64) -> Result<&Mapped, String> {
@@ -366,6 +467,45 @@ impl State {
     }
 }
 
+/// Top-left corners of the surfaces of the window's xdg popups in window coordinates, outermost
+/// first.
+pub(super) fn popup_surfaces(mapped: &Mapped) -> Vec<(f64, f64)> {
+    // Popup offsets are positions of their geometry relative to the window geometry.
+    let mut popups: Vec<_> = PopupManager::popups_for_surface(mapped.toplevel().wl_surface())
+        .filter_map(|(popup, offset)| match popup {
+            PopupKind::Xdg(ref xdg) => {
+                let origin = offset - popup.geometry().loc;
+                Some((
+                    popup_depth(&xdg),
+                    (f64::from(origin.x), f64::from(origin.y)),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    popups.sort_by_key(|(depth, _)| *depth);
+    popups.into_iter().map(|(_, origin)| origin).collect()
+}
+
+/// How many popups an xdg popup is nested in.
+fn popup_depth(popup: &PopupSurface) -> usize {
+    let mut depth = 0;
+    let mut parent = popup.get_parent_surface();
+    while let Some(surface) = parent {
+        if get_role(&surface) != Some(XDG_POPUP_ROLE) {
+            break;
+        }
+        depth += 1;
+        parent = with_states(&surface, |states| {
+            states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .and_then(|data| data.lock().unwrap().parent.clone())
+        });
+    }
+    depth
+}
+
 /// The window's xdg popups, in window coordinates.
 fn popups(mapped: &Mapped) -> Vec<(ObjectId, AgentRect)> {
     PopupManager::popups_for_surface(mapped.toplevel().wl_surface())
@@ -381,6 +521,33 @@ fn popups(mapped: &Mapped) -> Vec<(ObjectId, AgentRect)> {
             (popup.wl_surface().id(), rect)
         })
         .collect()
+}
+
+/// The window before and after an action, rendered at the same size.
+struct ImagePair {
+    size: Size<i32, Physical>,
+    scale: f64,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+impl ImagePair {
+    /// Changed areas in window coordinates.
+    fn changed(&self) -> Vec<AgentRect> {
+        changed_rects(&self.before, &self.after, self.size)
+            .into_iter()
+            .map(|rect| to_logical(rect, self.scale))
+            .collect()
+    }
+}
+
+fn to_logical(rect: Rectangle<i32, Physical>, scale: f64) -> AgentRect {
+    AgentRect {
+        x: f64::from(rect.loc.x) / scale,
+        y: f64::from(rect.loc.y) / scale,
+        w: f64::from(rect.size.w) / scale,
+        h: f64::from(rect.size.h) / scale,
+    }
 }
 
 /// Areas that differ between two RGBA images of the same size.
