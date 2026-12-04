@@ -1936,6 +1936,12 @@ impl<W: LayoutElement> Monitor<W> {
 
                 let xray_pos = XrayPos::new(geo.loc, zoom);
 
+                // The grid overview replaces the normal per-layer rendering for its workspace;
+                // it rendered in the first pass above.
+                if ws.is_grid_overview_open() || ws.is_grid_overview_animation() {
+                    continue;
+                }
+
                 match pass {
                     0 => {
                         ws.render_floating(
