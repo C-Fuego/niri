@@ -1,11 +1,12 @@
-use std::io::{BufRead as _, ErrorKind};
+use std::io::{BufRead as _, ErrorKind, Write as _};
 use std::iter::Peekable;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{env, slice};
 
 use anyhow::{anyhow, bail, Context};
+use base64::Engine as _;
 use niri_config::OutputName;
-use niri_ipc::socket::Socket;
+use niri_ipc::socket::{Socket, SOCKET_PATH_ENV};
 use niri_ipc::{
     Action, Cast, CastKind, CastTarget, Event, KeyboardLayouts, LogicalOutput, Mode, Output,
     OutputConfigChanged, Overview, Request, Response, Transform, Window, WindowLayout,
@@ -16,6 +17,16 @@ use crate::cli::Msg;
 use crate::utils::version;
 
 pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Result<()> {
+    // Shells that niri didn't start, like a coding agent's, don't have NIRI_SOCKET, and long-lived
+    // programs keep the one of a niri that has since restarted.
+    let socket_exists = env::var_os(SOCKET_PATH_ENV)
+        .is_some_and(|path| !path.is_empty() && Path::new(&path).exists());
+    if !socket_exists {
+        if let Some(path) = find_niri_socket() {
+            env::set_var(SOCKET_PATH_ENV, path);
+        }
+    }
+
     // For actions taking paths, prepend the niri CLI's working directory.
     if let Msg::Action {
         action:
@@ -49,6 +60,7 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
         Msg::Casts => Request::Casts,
+        Msg::Agent { action } => Request::Agent(action.clone()),
         Msg::RawRequest => {
             let mut buf = Vec::new();
             let mut stdin = std::io::stdin().lock();
@@ -338,6 +350,42 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                 bail!("unexpected response: expected Handled, got {response:?}");
             };
         }
+        Msg::Agent { .. } => match response {
+            Response::Handled => (),
+            Response::AgentReceipt(receipt) => {
+                // Receipts are meant for programs, so they're always JSON.
+                let output =
+                    serde_json::to_string(&receipt).context("error formatting response")?;
+                println!("{output}");
+            }
+            Response::AgentLaunched(window) => {
+                let output = serde_json::to_string(&window).context("error formatting response")?;
+                println!("{output}");
+            }
+            Response::AgentCapture(capture) => {
+                if json {
+                    let output =
+                        serde_json::to_string(&capture).context("error formatting response")?;
+                    println!("{output}");
+                    return Ok(());
+                }
+
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(&capture.png_base64)
+                    .context("error decoding capture response")?;
+                std::io::stdout()
+                    .lock()
+                    .write_all(&png)
+                    .context("error writing capture to stdout")?;
+                eprintln!(
+                    "origin: {} {}, scale: {}",
+                    capture.origin.0, capture.origin.1, capture.scale
+                );
+            }
+            response => {
+                bail!("unexpected response: expected Handled, got {response:?}");
+            }
+        },
         Msg::Output { output, .. } => {
             let Response::OutputConfigChanged(response) = response else {
                 bail!("unexpected response: expected OutputConfigChanged, got {response:?}");
@@ -727,6 +775,9 @@ fn print_window(window: &Window) {
         "  Is floating: {}",
         if window.is_floating { "yes" } else { "no" }
     );
+    if window.is_agent {
+        println!("  Is agent: yes");
+    }
 
     println!(
         "  Is fullscreen: {}",
@@ -858,5 +909,48 @@ mod tests {
         assert_snapshot!(fmt_rounded(2.004), @"2");
         assert_snapshot!(fmt_rounded(2.006), @"2.01");
         assert_snapshot!(fmt_rounded(2.1), @"2.10");
+    }
+}
+/// Finds the socket of a running niri for when NIRI_SOCKET isn't set.
+///
+/// Sockets are named `niri.<wayland display>.<pid>.sock`. Prefers the instance for WAYLAND_DISPLAY,
+/// then the only one running, then the only session instance among several (nested ones aside).
+fn find_niri_socket() -> Option<PathBuf> {
+    let dir = env::var_os("XDG_RUNTIME_DIR")?;
+    let wayland_display = env::var("WAYLAND_DISPLAY").ok().filter(|d| !d.is_empty());
+
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name
+            .strip_prefix("niri.")
+            .and_then(|r| r.strip_suffix(".sock"))
+        else {
+            continue;
+        };
+        let Some((display, pid)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        // Skip sockets left behind by an instance that's gone.
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let is_session = cmdline.split(|b| *b == 0).any(|arg| arg == b"--session");
+        found.push((display.to_owned(), is_session, entry.path()));
+    }
+
+    if let Some(display) = wayland_display {
+        if let Some((_, _, path)) = found.iter().find(|(d, _, _)| *d == display) {
+            return Some(path.clone());
+        }
+    }
+    if found.len() == 1 {
+        return found.pop().map(|(_, _, path)| path);
+    }
+    let mut sessions = found.into_iter().filter(|(_, is_session, _)| *is_session);
+    match (sessions.next(), sessions.next()) {
+        (Some((_, _, path)), None) => Some(path),
+        _ => None,
     }
 }

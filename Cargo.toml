@@ -51,6 +51,7 @@ readme = "README.md"
 keywords = ["wayland", "compositor", "tiling", "smithay", "wm"]
 
 [dependencies]
+base64 = "0.22.1"
 accesskit = { version = "0.25", optional = true }
 accesskit_unix = { version = "0.23", optional = true }
 anyhow.workspace = true
@@ -130,7 +131,9 @@ xshell = "0.2.7"
 pkg-config = "0.3"
 
 [features]
-default = ["dbus", "systemd", "xdp-gnome-screencast"]
+default = ["agent", "dbus", "systemd", "xdp-gnome-screencast"]
+# Enables the agent seat, a second input seat for automation over IPC.
+agent = []
 # Enables D-Bus support (serve various freedesktop and GNOME interfaces, accessibility tree, power button handling).
 dbus = ["dep:zbus", "dep:async-io", "dep:accesskit", "dep:accesskit_unix"]
 # Enables systemd integration (global environment, apps in transient scopes).
