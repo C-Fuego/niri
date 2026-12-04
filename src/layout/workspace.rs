@@ -22,6 +22,7 @@ use super::scrolling::{
 };
 use super::shadow::Shadow;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
+use super::grid_overview::{GridLayout, GridOverview};
 use super::{
     ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, Options,
     RemovedTile, SizeFrac,
@@ -103,6 +104,11 @@ pub struct Workspace<W: LayoutElement> {
 
     /// Configurable properties of the layout with logical sizes adjusted for the current `scale`.
     pub(super) options: Rc<Options>,
+
+    /// Grid overview state for this workspace.
+    pub(super) grid_overview: Option<GridOverview<W>>,
+    /// What the grid overview showed when it last closed.
+    last_grid_layout: Option<GridLayout<W>>,
 
     /// Optional name of this workspace.
     pub(super) name: Option<String>,
@@ -275,6 +281,8 @@ impl<W: LayoutElement> Workspace<W> {
             options,
             name: config.map(|c| c.name.0),
             layout_config,
+            grid_overview: None,
+            last_grid_layout: None,
             id: WorkspaceId::next(),
         }
     }
@@ -337,6 +345,8 @@ impl<W: LayoutElement> Workspace<W> {
             options,
             name: config.map(|c| c.name.0),
             layout_config,
+            grid_overview: None,
+            last_grid_layout: None,
             id: WorkspaceId::next(),
         }
     }
