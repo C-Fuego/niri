@@ -19,7 +19,7 @@ use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
 use super::focus_ring::FocusRingRenderElement;
-use super::tab_indicator::TabIndicator;
+use super::tab_indicator::{TabIndicator, TabInfo};
 use super::scrolling::{
     Column, ColumnWidth, ScrollDirection, ScrollingSpace, ScrollingSpaceRenderElement,
 };
@@ -431,6 +431,37 @@ impl<W: LayoutElement> Workspace<W> {
             view_rect,
             layer,
         );
+
+        let grid_focused_window_id = self.grid_focused_window_id();
+        if let Some(ref go) = self.grid_overview {
+            if go.open || go.progress.is_some() {
+                let is_closing = !go.open;
+
+                for (idx, (item, _)) in go.layout.entries.iter().enumerate() {
+                    if is_closing && !self.grid_item_visible_when_closing(item) {
+                        continue;
+                    }
+
+                    let is_grid_focused = idx == go.focus;
+                    let focused_window = is_grid_focused
+                        .then_some(())
+                        .and_then(|_| grid_focused_window_id.as_ref());
+
+                    self.scrolling
+                        .update_grid_item_render_elements(item, focused_window, view_rect);
+                    for tile in self.floating.tiles_mut() {
+                        if tile.window().id() == item.window_id() {
+                            tile.update_render_elements(is_grid_focused, view_rect);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.update_grid_minimized_highlights();
+        self.update_grid_focus_rings(is_active);
+        self.update_grid_tab_indicators(is_active);
 
         if layer.is_normal() {
             self.shadow.update_render_elements(
@@ -3266,6 +3297,239 @@ impl<W: LayoutElement> Workspace<W> {
         self.grid_item_renders_on_top_when_grid_closing(item)
     }
 
+
+    // ===== ported from shorin: update_grid_tab_indicators =====
+    /// Lays out the tab indicators next to the cells of tabs.
+    fn update_grid_tab_indicators(&mut self, is_active: bool) {
+        let scale = self.scale.fractional_scale();
+        let view_size = self.view_size;
+
+        let mut targets = Vec::new();
+        if let Some(go) = &self.grid_overview {
+            // As the grid closes, the tabs merge back under the column's own indicator, which
+            // the closing grid draws; two sets of indicators on the way would be a mess.
+            if go.open {
+                let layout = &self.options.layout;
+                let progress = go.progress_value().clamp(0., 1.);
+                let mut config = layout.tab_indicator;
+                let gap = if layout.focus_ring.off {
+                    config.gap
+                } else {
+                    let normal = layout.focus_ring.width;
+                    let grid = self.options.grid_overview.focus_ring_width.unwrap_or(normal);
+                    let ring_width = normal + (grid - normal) * progress;
+                    ((ring_width - config.width) / 2.).max(1.)
+                };
+                config.place_within_column = false;
+                config.gap = gap;
+
+                // A transparent background would make the slot invisible; fall back to a dark one.
+                let mut slot_color = layout.background_color;
+                if slot_color.a < 1. {
+                    slot_color = niri_config::Color::new_unpremul(0., 0., 0., 0.6);
+                }
+                config.gaps_between_tabs = config.gaps_between_tabs.max(2.);
+
+                for (item, _) in &go.layout.entries {
+                    let GridItem::Tab { col_idx, window_id, .. } = item else {
+                        continue;
+                    };
+                    let Some(col) = self.scrolling.columns().nth(*col_idx) else {
+                        continue;
+                    };
+                    let Some((area, _)) = self.grid_tile_visual_rect(go, window_id) else {
+                        continue;
+                    };
+
+                    let tabs = col
+                        .tiles()
+                        .map(|(tile, _)| {
+                            let is_this_tab = tile.window().id() == window_id;
+                            let is_urgent = tile.window().is_urgent();
+                            TabInfo::from_tile(tile, area.loc, is_this_tab, is_urgent, &config)
+                        })
+                        .collect();
+                    targets.push(GridTabTarget {
+                        window: window_id.clone(),
+                        area,
+                        config,
+                        tabs,
+                        slot_color,
+                    });
+                }
+            }
+        }
+
+        // Where the windows that stopped being tabs are, so that their indicators fold away
+        // there.
+        let mut leaving = Vec::new();
+        if let Some(go) = &self.grid_overview {
+            for id in go.tab_indicator_windows() {
+                if targets.iter().any(|t: &GridTabTarget<W>| &t.window == id) {
+                    continue;
+                }
+                if let Some((rect, _)) = self.grid_tile_visual_rect(go, id) {
+                    leaving.push((id.clone(), rect));
+                }
+            }
+        }
+
+        if let Some(go) = &mut self.grid_overview {
+            go.update_tab_indicators(targets, &leaving, is_active, view_size, scale);
+        }
+    }
+
+    // ===== ported from shorin: update_grid_minimized_highlights =====
+    /// Sizes the highlights drawn behind the cells of minimized windows.
+    fn update_grid_minimized_highlights(&mut self) {
+        let config = self.options.grid_overview.minimized_highlight;
+        let scale = self.scale.fractional_scale();
+
+        let mut entries = Vec::new();
+        if !config.off {
+            if let Some(go) = &self.grid_overview {
+                if go.open || go.progress.is_some() {
+                    for (item, info) in &go.layout.entries {
+                        let id = item.window_id();
+                        let Some(win) = self.windows().find(|win| win.id() == id) else {
+                            continue;
+                        };
+                        let is_urgent = win.is_urgent();
+                        let is_minimized = win.is_minimized();
+                        let tile_rect = self.grid_tile_visual_rect(go, id).and_then(|(rect, s)| {
+                            let tile = self.tiles().find(|tile| tile.window().id() == id)?;
+                            Some((rect, tile.outline_corner_radius().scaled_by(s as f32)))
+                        });
+
+                        let (_, visual_scale) = self.grid_item_visual_transform(go, item, info);
+                        let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+                        let visual_size = source_size.upscale(visual_scale);
+                        let size =
+                            visual_size + Size::from((config.padding * 2., config.padding * 2.));
+                        entries.push(MinimizedHighlightEntry {
+                            window: id.clone(),
+                            size,
+                            is_urgent,
+                            is_minimized,
+                            tile_rect,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(go) = &mut self.grid_overview {
+            go.update_minimized_highlights(&entries, scale);
+        }
+    }
+
+    // ===== ported from shorin: update_grid_focus_rings =====
+    fn update_grid_focus_rings(&mut self, is_active: bool) {
+        let scale = self.scale.fractional_scale();
+        let view_size = self.view_size;
+
+        let mut focus = None;
+        let mut targets = Vec::new();
+        if let Some(go) = &self.grid_overview {
+            if go.open || go.progress.is_some() {
+                // While a window is grabbed, the focus is on that window rather than on a cell.
+                focus = self
+                    .grid_focused_window_id()
+                    .filter(|_| go.grabbed_window.is_none());
+                let progress = go.progress_value().clamp(0., 1.);
+
+                let ids = focus.iter().chain(go.focus_ring_windows());
+                for id in ids {
+                    if targets.iter().any(|t: &GridRingTarget<W>| &t.window == id) {
+                        continue;
+                    }
+                    let Some(tile) = self.tiles().find(|tile| tile.window().id() == id) else {
+                        continue;
+                    };
+                    let config = *tile.focus_ring().config();
+                    if config.off {
+                        continue;
+                    }
+                    // Minimized windows fade out in place as the grid closes; no ring for them.
+                    if tile.window().is_minimized() && !go.open {
+                        continue;
+                    }
+                    let Some((rect, tile_scale)) = self.grid_tile_visual_rect(go, id) else {
+                        continue;
+                    };
+
+                    // Outside the grid, a maximized or fullscreen window has no focus ring, so
+                    // fade it in and out with the grid.
+                    let expanded = tile.expanded_progress();
+                    let mut alpha = 1. - expanded * (1. - progress);
+
+                    // A window opening in the grid scales up and fades in, and so does its ring.
+                    let mut rect = rect;
+                    let mut tile_scale = tile_scale;
+                    if let Some((open_scale, open_alpha)) = tile.open_animation_scale_and_alpha() {
+                        let center = rect.loc + rect.size.downscale(2.).to_point();
+                        let size = rect.size.upscale(open_scale);
+                        rect = Rectangle::new(center - size.downscale(2.).to_point(), size);
+                        tile_scale *= open_scale;
+                        alpha *= open_alpha;
+                    }
+
+                    targets.push(GridRingTarget {
+                        window: id.clone(),
+                        rect,
+                        radius: tile.outline_corner_radius().scaled_by(tile_scale as f32),
+                        config,
+                        is_urgent: tile.window().is_urgent(),
+                        alpha,
+                    });
+                }
+            }
+        }
+
+        let focus = focus.filter(|id| targets.iter().any(|t| &t.window == id));
+        if let Some(go) = &mut self.grid_overview {
+            go.update_focus_rings(focus.as_ref(), &targets, is_active, view_size, scale);
+        }
+    }
+
+    // ===== ported from shorin: grid_tile_visual_rect =====
+    /// Where a window's tile is drawn in the grid right now, and at what scale.
+    fn grid_tile_visual_rect(
+        &self,
+        go: &GridOverview<W>,
+        id: &W::Id,
+    ) -> Option<(Rectangle<f64, Logical>, f64)> {
+        let item = self.grid_item_for_window(id)?;
+        let (item, info) = go.layout.entries.iter().find(|(it, _)| *it == item)?;
+        if !go.open && !self.grid_item_visible_when_closing(item) {
+            return None;
+        }
+        let (visual_pos, visual_scale) = self.grid_item_render_visual_transform(go, item, info);
+
+        let (tile, pos, scale) = match item {
+            GridItem::Column { .. } | GridItem::Tab { .. } => {
+                let preview = self.scrolling.grid_preview_with_stable_origin(item)?;
+                let preview_tile = preview
+                    .tiles
+                    .into_iter()
+                    .find(|t| t.tile.window().id() == id)?;
+                let target_tile_pos = visual_pos + preview_tile.pos.upscale(visual_scale);
+                let (pos, scale) = go.window_visual_transform(id, target_tile_pos, visual_scale);
+                (preview_tile.tile, pos, scale)
+            }
+            GridItem::Floating { .. } => {
+                let tile = self
+                    .floating
+                    .tiles()
+                    .find(|tile| tile.window().id() == id)?;
+                let (pos, scale) = go.window_visual_transform(id, visual_pos, visual_scale);
+                (tile, pos, scale)
+            }
+        };
+
+        let size = tile.animated_tile_size().upscale(scale);
+        Some((Rectangle::new(pos, size), scale))
+    }
 
     // ===== ported from shorin: grid_item_visual_transform =====
     fn grid_item_visual_transform(

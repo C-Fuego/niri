@@ -458,6 +458,40 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.columns.iter_mut().flat_map(|col| col.tiles.iter_mut())
     }
 
+    pub fn update_grid_item_render_elements(
+        &mut self,
+        item: &GridItem<W>,
+        focused_window: Option<&W::Id>,
+        view_rect: Rectangle<f64, Logical>,
+    ) {
+        match item {
+            GridItem::Column { col_idx, .. } => {
+                let Some(col) = self.columns.get_mut(*col_idx) else {
+                    return;
+                };
+
+                for tile in &mut col.tiles {
+                    let is_active = focused_window == Some(tile.window().id());
+                    tile.update_render_elements(is_active, view_rect);
+                }
+            }
+            GridItem::Tab { window_id, .. } => {
+                let Some(tile) = self
+                    .columns
+                    .iter_mut()
+                    .flat_map(|col| col.tiles.iter_mut())
+                    .find(|tile| tile.window().id() == window_id)
+                else {
+                    return;
+                };
+
+                let is_active = focused_window == Some(tile.window().id());
+                tile.update_render_elements(is_active, view_rect);
+            }
+            GridItem::Floating { .. } => (),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }

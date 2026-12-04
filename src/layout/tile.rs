@@ -733,7 +733,20 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
-    fn expanded_progress(&self) -> f64 {
+    pub fn open_animation_scale_and_alpha(&self) -> Option<(f64, f64)> {
+        self.open_animation
+            .as_ref()
+            .map(|open| open.scale_and_alpha())
+    }
+
+    pub fn outline_corner_radius(&self) -> CornerRadius {
+        let border_width = self.visual_border_width().unwrap_or(0.);
+        self.window
+            .geometry_corner_radius()
+            .expanded_by(border_width as f32)
+    }
+
+    pub fn expanded_progress(&self) -> f64 {
         if let Some(resize) = &self.resize_animation {
             if let Some(anim) = &resize.expanded_progress {
                 return anim.clamped_value().clamp(0., 1.);
