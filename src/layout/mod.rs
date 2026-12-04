@@ -85,6 +85,7 @@ pub mod opening_window;
 pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
+mod grid_overview;
 pub mod tile;
 pub mod workspace;
 
@@ -415,6 +416,7 @@ pub struct Options {
     pub animations: niri_config::Animations,
     pub gestures: niri_config::Gestures,
     pub overview: niri_config::Overview,
+    pub grid_overview: niri_config::GridOverview,
     pub blur: niri_config::Blur,
     // Debug flags.
     pub disable_resize_throttling: bool,
@@ -702,6 +704,7 @@ impl Options {
             animations: config.animations.clone(),
             gestures: config.gestures,
             overview: config.overview,
+            grid_overview: config.grid_overview,
             blur: config.blur,
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
@@ -733,6 +736,14 @@ impl OverviewProgress {
 
     fn is_animation(&self) -> bool {
         matches!(self, OverviewProgress::Animation(_))
+    }
+
+    /// Whether it's on its way somewhere, by an animation or by a gesture.
+    fn is_moving(&self) -> bool {
+        matches!(
+            self,
+            OverviewProgress::Animation(_) | OverviewProgress::Gesture(_)
+        )
     }
 }
 
