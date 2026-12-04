@@ -1123,7 +1123,7 @@ impl State {
             .map(|(_, mapped)| mapped)
             .ok_or_else(|| format!("window {id} was not found"))?;
 
-        let result = self.backend.with_primary_renderer(|renderer| {
+        let result = crate::with_primary_renderer_any!(self.backend, |renderer| {
             let mut elements = Vec::new();
             let ctx = RenderCtx {
                 renderer,
@@ -1160,12 +1160,11 @@ impl State {
                 Transform::Normal,
                 Fourcc::Abgr8888,
                 elements,
-            )?;
-            anyhow::Ok((geo, pixels))
-        });
-        let (geo, pixels) = result
-            .ok_or_else(|| String::from("primary renderer is not available"))?
+            )
             .map_err(|err| format!("error rendering window: {err:?}"))?;
+            (geo, pixels)
+        });
+        let (geo, pixels) = result.ok_or_else(|| String::from("primary renderer is not available"))?;
 
         Ok(Rendered {
             area: geo,
