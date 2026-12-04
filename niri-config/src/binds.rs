@@ -494,6 +494,9 @@ pub enum Action {
     ToggleOverview,
     OpenOverview,
     CloseOverview,
+    ToggleGridOverview,
+    OpenGridOverview,
+    CloseGridOverview,
     #[knuffel(skip)]
     ToggleWindowUrgent(u64),
     #[knuffel(skip)]
@@ -842,6 +845,9 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ToggleOverview {} => Self::ToggleOverview,
             niri_ipc::Action::OpenOverview {} => Self::OpenOverview,
             niri_ipc::Action::CloseOverview {} => Self::CloseOverview,
+            niri_ipc::Action::ToggleGridOverview {} => Self::ToggleGridOverview,
+            niri_ipc::Action::OpenGridOverview {} => Self::OpenGridOverview,
+            niri_ipc::Action::CloseGridOverview {} => Self::CloseGridOverview,
             niri_ipc::Action::ToggleWindowUrgent { id } => Self::ToggleWindowUrgent(id),
             niri_ipc::Action::SetWindowUrgent { id } => Self::SetWindowUrgent(id),
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),

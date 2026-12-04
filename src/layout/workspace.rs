@@ -7,31 +7,39 @@ use niri_config::{
     CenterFocusedColumn, CornerRadius, OutputName, PresetSize, Workspace as WorkspaceConfig,
 };
 use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{Kind, RenderElement};
 use smithay::desktop::{layer_map_for_output, Window};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
+use super::focus_ring::FocusRingRenderElement;
+use super::tab_indicator::TabIndicator;
 use super::scrolling::{
     Column, ColumnWidth, ScrollDirection, ScrollingSpace, ScrollingSpaceRenderElement,
 };
 use super::shadow::Shadow;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
+use super::grid_overview::{
+    GridDirection, GridEntryInfo, GridItem, GridLayout, GridOverview, GridRingTarget, GridSource,
+    GridTabTarget, MinimizedHighlightEntry,
+};
 use super::{
     ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, Options,
     RemovedTile, SizeFrac,
 };
-use crate::animation::Clock;
+use crate::animation::{Animation, Clock};
 use crate::layout::{LayoutElementRenderElement, RenderLayer};
 use crate::niri_render_elements;
 use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
 use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
+use crate::render_helpers::overview_rescale::OverviewRescaleRenderElement;
 use crate::render_helpers::texture::UniversalTextureRenderElement;
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::RenderCtx;
@@ -42,6 +50,18 @@ use crate::utils::{
     ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GridRenderPass {
+    /// Render the complete grid with the normal focus/tab/flying ordering.
+    All,
+    /// Render only non-focused, non-flying grid items.
+    NonFocused,
+    /// Render only non-focused flying windows.
+    Flying,
+    /// Render only focused grid items (including focused flying windows).
+    Focused,
+}
 
 #[derive(Debug)]
 pub struct Workspace<W: LayoutElement> {
@@ -104,6 +124,11 @@ pub struct Workspace<W: LayoutElement> {
     /// Configurable properties of the layout with logical sizes adjusted for the current `scale`.
     pub(super) options: Rc<Options>,
 
+    /// Grid overview state for this workspace.
+    pub(super) grid_overview: Option<GridOverview<W>>,
+    /// What the grid overview showed when it last closed.
+    last_grid_layout: Option<GridLayout<W>>,
+
     /// Optional name of this workspace.
     pub(super) name: Option<String>,
 
@@ -112,6 +137,14 @@ pub struct Workspace<W: LayoutElement> {
 
     /// Unique ID of this workspace.
     id: WorkspaceId,
+}
+
+pub(super) struct GridWindowVisual<W: LayoutElement> {
+    window_id: W::Id,
+    item: GridItem<W>,
+    column_tile_count: Option<usize>,
+    pos: Point<f64, Logical>,
+    scale: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +180,9 @@ niri_render_elements! {
     WorkspaceRenderElement<R> => {
         Scrolling = ScrollingSpaceRenderElement<R>,
         Floating = FloatingSpaceRenderElement<R>,
+        GridTile =
+            RelocateRenderElement<OverviewRescaleRenderElement<ScrollingSpaceRenderElement<R>>>,
+        MinimizedHighlight = FocusRingRenderElement,
     }
 }
 
@@ -275,6 +311,8 @@ impl<W: LayoutElement> Workspace<W> {
             options,
             name: config.map(|c| c.name.0),
             layout_config,
+            grid_overview: None,
+            last_grid_layout: None,
             id: WorkspaceId::next(),
         }
     }
@@ -337,6 +375,8 @@ impl<W: LayoutElement> Workspace<W> {
             options,
             name: config.map(|c| c.name.0),
             layout_config,
+            grid_overview: None,
+            last_grid_layout: None,
             id: WorkspaceId::next(),
         }
     }
@@ -368,10 +408,13 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn advance_animations(&mut self) {
         self.scrolling.advance_animations();
         self.floating.advance_animations();
+        self.advance_grid_overview_animations();
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
-        self.scrolling.are_animations_ongoing() || self.floating.are_animations_ongoing()
+        self.scrolling.are_animations_ongoing()
+            || self.floating.are_animations_ongoing()
+            || self.are_grid_overview_animations_ongoing()
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
@@ -2133,6 +2176,1792 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
     }
+
+    pub fn grid_overview(&self) -> Option<&GridOverview<W>> {
+        self.grid_overview.as_ref()
+    }
+
+    pub(super) fn grid_overview_mut(&mut self) -> Option<&mut GridOverview<W>> {
+        self.grid_overview.as_mut()
+    }
+
+    // ===== ported from shorin: is_grid_overview_open =====
+    pub fn is_grid_overview_open(&self) -> bool {
+        self.grid_overview.as_ref().map_or(false, |g| g.open)
+    }
+
+
+    // ===== ported from shorin: grid_overview_progress =====
+    pub fn grid_overview_progress(&self) -> Option<f64> {
+        self.grid_overview
+            .as_ref()
+            .and_then(|g| g.progress.as_ref().map(|p| p.value()))
+    }
+
+
+    // ===== ported from shorin: is_grid_overview_animation =====
+    pub fn is_grid_overview_animation(&self) -> bool {
+        self.grid_overview
+            .as_ref()
+            .map_or(false, |g| g.is_animation())
+    }
+
+
+    // ===== ported from shorin: toggle_grid_overview =====
+    pub fn toggle_grid_overview(&mut self) {
+        let was_open = self.is_grid_overview_open();
+        if !was_open {
+            // Windows restored in the previous session are back to being ignored.
+            if let Some(go) = &mut self.grid_overview {
+                go.clear_restored_windows();
+            }
+            let items = self.grid_overview_items();
+
+            if items.is_empty() {
+                return;
+            }
+
+            if self.grid_overview.is_some() {
+                // Reopening while the closing animation is still running. Capture the current
+                // closing visual positions and reverse from there instead of restarting from
+                // the normal layout positions (which would make every item jump).
+                let visuals: Vec<_> = {
+                    let go = self.grid_overview.as_ref().unwrap();
+                    go.layout
+                        .entries
+                        .iter()
+                        .map(|(item, info)| {
+                            let fallback = self
+                                .grid_item_normal_render_pos(item, false)
+                                .unwrap_or(info.target_pos);
+                            let (pos, scale) = go.entry_visual_transform(item, info, fallback);
+                            (item.clone(), pos, scale)
+                        })
+                        .collect()
+                };
+
+                let go = self.grid_overview.as_mut().unwrap();
+                go.entry_positions = visuals
+                    .iter()
+                    .map(|(item, pos, _)| (item.clone(), *pos))
+                    .collect();
+                go.entry_scales = visuals
+                    .into_iter()
+                    .map(|(item, _, scale)| (item, scale))
+                    .collect();
+                go.reopen();
+
+                // This is a new grid session: start it from the current layout and active
+                // window, like a fresh open, rather than from the closed session's state.
+                let active_window = self.active_window().map(|w| w.id().clone());
+                let view_offset = self.scrolling.view_pos();
+                let go = self.grid_overview.as_mut().unwrap();
+                go.saved_active_window_id = active_window;
+                go.saved_view_offset = view_offset;
+                go.clear_added_windows();
+                self.recompute_grid_overview_layout(false);
+                let has_cell = self
+                    .active_window()
+                    .is_some_and(|win| self.grid_item_for_window(win.id()).is_some());
+                if has_cell {
+                    self.sync_grid_focus_to_active_window();
+                }
+                if let Some(go) = &mut self.grid_overview {
+                    go.focus_is_fallback = !has_cell;
+                }
+            } else {
+                let mut go = GridOverview::new(self.clock.clone(), self.options.clone());
+                go.resume_from = self.last_grid_layout.take();
+                go.saved_active_window_id = self.active_window().map(|w| w.id().clone());
+                go.saved_view_offset = self.scrolling.view_pos();
+
+                for (item, _) in &items {
+                    let normal = self
+                        .grid_item_normal_render_pos(item, false)
+                        .unwrap_or_else(|| Point::from((0., 0.)));
+                    go.entry_positions.push((item.clone(), normal));
+                }
+
+                go.compute_layout(&items, self.working_area, false);
+
+                // Initialize column_tile_focus for Column items.
+                for (item, _) in &go.layout.entries {
+                    if let GridItem::Column {
+                        col_idx, window_id, ..
+                    } = item
+                    {
+                        let active_tile = self.scrolling.column_active_tile_idx(*col_idx);
+                        go.column_tile_focus
+                            .push((*col_idx, active_tile, Some(window_id.clone())));
+                    }
+                }
+
+                let focus_id = self.active_window().map(|w| w.id().clone());
+                let focus = focus_id.as_ref().and_then(|fid| go.find_grid_index(fid));
+                go.focus_is_fallback = focus.is_none();
+                if let Some(focus) = focus {
+                    go.focus = focus;
+                    go.focused_window = focus_id;
+                }
+
+                self.grid_overview = Some(go);
+                if self
+                    .grid_overview
+                    .as_ref()
+                    .unwrap()
+                    .focused_window
+                    .is_none()
+                {
+                    let id = self.grid_window_at_focus();
+                    self.grid_overview.as_mut().unwrap().focused_window = id;
+                }
+                let go = self.grid_overview.as_mut().unwrap();
+
+                go.toggle();
+            }
+
+            // Lift the suspended hint from minimized windows so their previews go live, and
+            // fade their thumbnails in with the grid.
+            let config = self.options.animations.grid_overview_open_close.0;
+            for tile in self.tiles_mut() {
+                if tile.window().is_minimized() {
+                    // TODO(07): set_suspended once minimize lands
+                    tile.animate_alpha(0., 1., config);
+                }
+            }
+        } else if self.grid_overview.is_some() {
+            self.snapshot_grid_close_start_visuals();
+            let Some(ref mut go) = self.grid_overview else {
+                return;
+            };
+            go.toggle();
+
+            // Fade minimized thumbnails out as they fly back to their positions with the
+            // closing grid. They become suspended again on their next commit
+            // (suspend_minimized_hidden), so that a pending resize doesn't get stuck behind a
+            // client that stops rendering as soon as it's told it's hidden.
+            let config = self.options.animations.grid_overview_open_close.0;
+            for tile in self.tiles_mut() {
+                if tile.window().is_minimized() {
+                    tile.animate_alpha(1., 0., config);
+                }
+            }
+        }
+    }
+
+    /// Marks a minimized window as suspended once the grid overview no longer shows it.
+    ///
+    /// Called on client commits. Deferring suspension to commit time makes sure the client
+    /// has acked and committed the last configure before it stops rendering.
+
+    // ===== ported from shorin: close_grid_overview =====
+    pub fn close_grid_overview(&mut self) -> bool {
+        if !self.is_grid_overview_open() {
+            return false;
+        }
+        self.toggle_grid_overview();
+        true
+    }
+
+
+    // ===== ported from shorin: open_grid_overview =====
+    pub fn open_grid_overview(&mut self) -> bool {
+        if self.is_grid_overview_open() {
+            return false;
+        }
+        self.toggle_grid_overview();
+        true
+    }
+
+
+    // ===== ported from shorin: grid_navigate =====
+    pub fn grid_navigate(&mut self, dir: GridDirection) -> bool {
+        let previous = self.grid_focused_window_id();
+        let tile_changed = self
+            .grid_overview
+            .as_mut()
+            .and_then(|go| go.navigate(dir, |col_idx| self.scrolling.column_tile_count(col_idx)));
+
+        if let Some((col_idx, new_tile_idx)) = tile_changed {
+            // Update grid_overview state only; do not modify the real scrolling layout.
+            if let Some(go) = self.grid_overview.as_mut() {
+                if let Some(col) = self.scrolling.columns().nth(col_idx) {
+                    if let Some((tile, _)) = col.tiles().nth(new_tile_idx) {
+                        let window_id = tile.window().id().clone();
+                        go.set_column_tile_focus(col_idx, new_tile_idx, window_id);
+                    }
+                }
+            }
+        }
+
+        // Navigation doesn't change the layout, so the cell position resolves to the right window
+        // here. Remember it, so that the focus can follow it through later layout changes.
+        let focused = self.grid_window_at_focus();
+        if let Some(go) = self.grid_overview.as_mut() {
+            go.focused_window = focused;
+        }
+
+        self.grid_focused_window_id() != previous
+    }
+
+    /// Moves the grid focus to the cell of the scrolling column at `col_idx`, on the tile that
+    /// cell remembers.
+
+    // ===== ported from shorin: grid_focus_column =====
+    pub fn grid_focus_column(&mut self, col_idx: usize) -> bool {
+        let Some(col) = self.scrolling.columns().nth(col_idx) else {
+            return false;
+        };
+        let remembered = self.grid_overview.as_ref().and_then(|go| {
+            go.column_tile_focus
+                .iter()
+                .find_map(|(c, _, id)| (*c == col_idx).then(|| id.clone()).flatten())
+                .filter(|id| col.contains(id))
+        });
+        let id = remembered.or_else(|| {
+            let tile_idx = self.scrolling.column_active_tile_idx(col_idx);
+            col.tiles()
+                .nth(tile_idx)
+                .map(|(tile, _)| tile.window().id().clone())
+        });
+        id.is_some_and(|id| self.set_grid_focus_for_window(&id))
+    }
+
+    /// Moves the grid focus within the column of the grid-focused window, to the tile that `pick`
+    /// returns given the column's tile count and the focused tile index.
+
+    // ===== ported from shorin: grid_focus_tile_in_column =====
+    pub fn grid_focus_tile_in_column(&mut self, pick: impl FnOnce(usize, usize) -> usize) -> bool {
+        let Some(id) = self.grid_action_window() else {
+            return false;
+        };
+        let Some(col) = self.scrolling.columns().find(|col| col.contains(&id)) else {
+            return false;
+        };
+        let Some(current) = col.position(&id) else {
+            return false;
+        };
+        let count = col.tiles().count();
+        let target = pick(count, current).min(count - 1);
+        if target == current {
+            return false;
+        }
+        let target = col
+            .tiles()
+            .nth(target)
+            .map(|(tile, _)| tile.window().id().clone());
+        target.is_some_and(|id| self.set_grid_focus_for_window(&id))
+    }
+
+    /// Moves the grid focus to the first or last cell.
+
+    // ===== ported from shorin: grid_focus_edge_cell =====
+    pub fn grid_focus_edge_cell(&mut self, last: bool) -> bool {
+        let Some(go) = &self.grid_overview else {
+            return false;
+        };
+        let entry = if last {
+            go.layout.entries.last()
+        } else {
+            go.layout.entries.first()
+        };
+        let Some((item, _)) = entry else {
+            return false;
+        };
+        let item = item.clone();
+        match &item {
+            GridItem::Column { col_idx, .. } => self.grid_focus_column(*col_idx),
+            _ => self.set_grid_focus_for_window(item.window_id()),
+        }
+    }
+
+
+    // ===== ported from shorin: set_grid_grabbed_window =====
+    pub fn set_grid_grabbed_window(&mut self, id: Option<W::Id>) {
+        if let Some(go) = &mut self.grid_overview {
+            go.set_grabbed_window(id);
+        }
+    }
+
+
+    // ===== ported from shorin: grid_focused_window_id =====
+    pub fn grid_focused_window_id(&self) -> Option<W::Id> {
+        let go = self.grid_overview.as_ref()?;
+
+        // While a grab is ongoing, the grabbed window itself is the focused one.
+        if let Some(id) = &go.grabbed_window {
+            return Some(id.clone());
+        }
+
+        if let Some(id) = &go.focused_window {
+            if self.grid_item_for_window(id).is_some() {
+                return Some(id.clone());
+            }
+        }
+
+        self.grid_window_at_focus()
+    }
+
+    /// The window at the grid focus cell position.
+    ///
+    /// Only meaningful while the grid layout matches the scrolling layout, i.e. not between a
+    /// layout change and the following grid recompute.
+
+    // ===== ported from shorin: grid_window_at_focus =====
+    fn grid_window_at_focus(&self) -> Option<W::Id> {
+        let go = self.grid_overview.as_ref()?;
+        let item = go.focused_item()?;
+        if let GridItem::Column {
+            col_idx, window_id, ..
+        } = item
+        {
+            let tile_idx = go.get_column_tile_focus(*col_idx);
+            return self
+                .scrolling
+                .columns()
+                .nth(*col_idx)
+                .and_then(|col| col.tiles().nth(tile_idx))
+                .map(|(tile, _)| tile.window().id().clone())
+                .or_else(|| Some(window_id.clone()));
+        }
+
+        Some(item.window_id().clone())
+    }
+
+
+    // ===== ported from shorin: grid_expel_from_column_preferred_focus =====
+    pub(super) fn grid_expel_from_column_preferred_focus(&self) -> Option<W::Id> {
+        let id = self.grid_focused_window_id()?;
+        let item = self.grid_item_for_window(&id)?;
+        let col_idx = match item {
+            GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => col_idx,
+            GridItem::Floating { .. } => return Some(id),
+        };
+        let col = self.scrolling.columns().nth(col_idx)?;
+        let tile_idx = col.position(&id)?;
+        let tile_count = col.tiles().count();
+
+        if tile_count > 1 && tile_idx + 1 == tile_count {
+            return col
+                .tiles()
+                .nth(tile_idx - 1)
+                .map(|(tile, _)| tile.window().id().clone());
+        }
+
+        Some(id)
+    }
+
+
+    // ===== ported from shorin: activate_grid_focused_window =====
+    pub fn activate_grid_focused_window(&mut self) -> Option<W::Id> {
+        let id = self.grid_focused_window_id()?;
+        self.activate_window_from_grid(&id).then_some(id)
+    }
+
+
+    // ===== ported from shorin: activate_grid_focused_window_before_close =====
+    pub(super) fn activate_grid_focused_window_before_close(&mut self) -> bool {
+        if self
+            .grid_overview
+            .as_ref()
+            .is_none_or(|go| go.focus_is_fallback)
+        {
+            return false;
+        }
+        let Some(id) = self.grid_action_window() else {
+            return false;
+        };
+
+        if !self.set_grid_focus_for_window(&id) {
+            return false;
+        }
+        if !self.activate_window_from_grid(&id) {
+            return false;
+        }
+
+        self.set_grid_focus_for_window(&id);
+        true
+    }
+
+
+    // ===== ported from shorin: grid_window_visual_snapshots =====
+    pub(super) fn grid_window_visual_snapshots(&self) -> Vec<GridWindowVisual<W>> {
+        if !self.is_grid_overview_open() {
+            return Vec::new();
+        }
+
+        self.windows()
+            .filter_map(|window| {
+                let window_id = window.id().clone();
+                let item = self.grid_item_for_window(&window_id)?;
+                let column_tile_count = self.grid_item_column_tile_count(&item);
+                let (pos, scale) = self.grid_window_visual_transform(&window_id)?;
+                Some(GridWindowVisual {
+                    window_id,
+                    item,
+                    column_tile_count,
+                    pos,
+                    scale,
+                })
+            })
+            .collect()
+    }
+
+
+    // ===== ported from shorin: grid_window_visual_snapshots_for_closing_window =====
+    pub(super) fn grid_window_visual_snapshots_for_closing_window(
+        &self,
+        window: &W::Id,
+    ) -> Vec<GridWindowVisual<W>> {
+        if !self.is_grid_overview_open() {
+            return Vec::new();
+        }
+
+        let Some(item) = self.grid_item_for_window(window) else {
+            return Vec::new();
+        };
+        let Some(tile_count) = self.grid_item_column_tile_count(&item) else {
+            return Vec::new();
+        };
+        if tile_count <= 1 {
+            return Vec::new();
+        }
+
+        self.grid_window_visual_snapshots()
+    }
+
+    /// Prepares the grid focus for `window` leaving the workspace.
+    ///
+    /// When the grid focus is on `window`, the focus has to move to a neighbour. For an ordinary
+    /// window, activating it first lets the scrolling layout pick the neighbour as it does when an
+    /// active window closes. A minimized window can't be activated without restoring it, so its
+    /// grid successor is returned instead, for the caller to focus after the removal.
+
+    // ===== ported from shorin: prepare_grid_focus_for_removal =====
+    pub(super) fn prepare_grid_focus_for_removal(&mut self, window: &W::Id) -> Option<W::Id> {
+        if !self.is_grid_overview_open() || self.grid_focused_window_id().as_ref() != Some(window) {
+            return None;
+        }
+
+        if self.has_minimized_window(window) {
+            return self.grid_focus_successor(window);
+        }
+
+        self.activate_window_from_grid(window);
+        None
+    }
+
+    /// The window whose cell should take the grid focus when the focused `window` goes away.
+    ///
+    /// This is the next cell in grid order, or the previous one for the last cell.
+
+    // ===== ported from shorin: grid_focus_successor =====
+    pub(super) fn grid_focus_successor(&self, window: &W::Id) -> Option<W::Id> {
+        let go = self.grid_overview.as_ref()?;
+        let item = self.grid_item_for_window(window)?;
+        let entries = &go.layout.entries;
+        let idx = entries.iter().position(|(entry, _)| entry == &item)?;
+        let successor = entries
+            .get(idx + 1)
+            .or_else(|| idx.checked_sub(1).map(|i| &entries[i]));
+        successor.map(|(item, _)| item.window_id().clone())
+    }
+
+
+    // ===== ported from shorin: grid_window_close_preserves_move_animations =====
+    pub(super) fn grid_window_close_preserves_move_animations(&self, window: &W::Id) -> bool {
+        if !self.is_grid_overview_open() {
+            return false;
+        }
+
+        let Some(item) = self.grid_item_for_window(window) else {
+            return false;
+        };
+
+        self.grid_item_column_tile_count(&item)
+            .is_some_and(|count| count > 1)
+    }
+
+
+    // ===== ported from shorin: grid_item_column_tile_count =====
+    fn grid_item_column_tile_count(&self, item: &GridItem<W>) -> Option<usize> {
+        match item {
+            GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
+                Some(self.scrolling.column_tile_count(*col_idx))
+            }
+            GridItem::Floating { .. } => None,
+        }
+    }
+
+
+    // ===== ported from shorin: set_grid_window_transition_starts =====
+    fn set_grid_window_transition_starts(
+        &mut self,
+        snapshots: Vec<GridWindowVisual<W>>,
+        rearrange_restarted: bool,
+    ) {
+        let mut starts: Vec<_> = snapshots
+            .iter()
+            .filter_map(|snapshot| {
+                let new_item = self.grid_item_for_window(&snapshot.window_id)?;
+                let new_column_tile_count = self.grid_item_column_tile_count(&new_item);
+                let topology_changed = !new_item.matches_animation_key(&snapshot.item);
+                let target_changed = new_column_tile_count != snapshot.column_tile_count;
+                (topology_changed || target_changed).then_some((
+                    snapshot.window_id.clone(),
+                    snapshot.pos,
+                    snapshot.scale,
+                ))
+            })
+            .collect();
+
+        // Preserve still-running per-window transitions for windows that were not affected by
+        // this action. Otherwise any unrelated grid action would snap all in-flight windows to
+        // their targets.
+        if let Some(go) = &self.grid_overview {
+            for (window_id, pos, scale) in &go.window_transition_starts {
+                if starts.iter().any(|(id, _, _)| id == window_id)
+                    || self.grid_item_for_window(window_id).is_none()
+                {
+                    continue;
+                }
+
+                if rearrange_restarted {
+                    // The rearrange animation was restarted from zero. Keep this window at its
+                    // pre-action visual position instead of jumping back to the original start.
+                    if let Some(snapshot) = snapshots
+                        .iter()
+                        .find(|snapshot| &snapshot.window_id == window_id)
+                    {
+                        starts.push((window_id.clone(), snapshot.pos, snapshot.scale));
+                    }
+                } else {
+                    starts.push((window_id.clone(), *pos, *scale));
+                }
+            }
+        }
+
+        if let Some(go) = &mut self.grid_overview {
+            go.set_window_transition_starts(starts);
+        }
+    }
+
+    /// Gives a window that was just moved into this workspace's grid overview a transition start,
+    /// so that the grid renders it flying from `pos` (workspace-local coordinates) at `scale` into
+    /// its new grid cell. Mirrors the drag-into-grid animation.
+
+    // ===== ported from shorin: set_grid_window_transition_start =====
+    pub(super) fn set_grid_window_transition_start(
+        &mut self,
+        window: &W::Id,
+        pos: Point<f64, Logical>,
+        scale: f64,
+        config: niri_config::Animation,
+    ) {
+        let Some(go) = &mut self.grid_overview else {
+            return;
+        };
+        if !go.open {
+            return;
+        }
+
+        // The transition is driven by the rearrange animation. Recomputing the layout above
+        // normally restarts it, but make sure it's running even if the layout targets didn't
+        // change.
+        //
+        // When the window is moved together with the view (activate == true), the fly-in must
+        // use the same animation as the workspace switch. Otherwise the two movements diverge,
+        // and a quick reversal mid-flight retargets into a visibly wrong direction or an
+        // apparent teleport.
+        match &mut go.rearrange_anim {
+            Some(anim) if anim.value() == 0. => {
+                // The recompute above just restarted the rearrange animation with the default
+                // window-movement animation. Retarget it to the workspace-switch animation
+                // before it has moved, so there is no visual jump.
+                anim.replace_config(config);
+            }
+            Some(_) => {}
+            None => {
+                go.rearrange_anim = Some(Animation::new(go.clock.clone(), 0., 1., 0., config));
+            }
+        }
+
+        if let Some(start) = go
+            .window_transition_starts
+            .iter_mut()
+            .find(|(id, _, _)| id == window)
+        {
+            *start = (window.clone(), pos, scale);
+        } else {
+            go.window_transition_starts
+                .push((window.clone(), pos, scale));
+        }
+        if !go.flying_in_windows.contains(window) {
+            go.flying_in_windows.push(window.clone());
+        }
+    }
+
+    /// Whether any window is currently flying into this workspace's grid overview from another
+    /// workspace's grid cell. Such grids render above the other grids so the flying windows stay
+    /// visible above the source grid they are crossing.
+
+    // ===== ported from shorin: has_flying_in_windows =====
+    pub(super) fn has_flying_in_windows(&self) -> bool {
+        self.grid_overview
+            .as_ref()
+            .is_some_and(|go| go.open && !go.flying_in_windows.is_empty())
+    }
+
+
+    // ===== ported from shorin: refresh_grid_overview_after_action =====
+    pub(super) fn refresh_grid_overview_after_action(
+        &mut self,
+        preferred_focus: Option<&W::Id>,
+        stop_move_animations: bool,
+        window_visual_snapshots: Vec<GridWindowVisual<W>>,
+    ) {
+        if !self.is_grid_overview_open() {
+            return;
+        }
+
+        if stop_move_animations {
+            self.scrolling.stop_move_animations();
+        }
+        let rearrange_restarted = self.recompute_grid_overview_layout(true);
+
+        let focus_set = preferred_focus.is_some_and(|id| self.set_grid_focus_for_window(id));
+        if !focus_set {
+            self.sync_grid_focus_to_active_window();
+        }
+
+        self.set_grid_window_transition_starts(window_visual_snapshots, rearrange_restarted);
+    }
+
+    /// Refreshes the open grid for a layout change that keeps the grid focus, like a window
+    /// going fullscreen out of a multi-window column into a column of its own.
+
+    // ===== ported from shorin: refresh_grid_overview_layout =====
+    pub(super) fn refresh_grid_overview_layout(&mut self, snapshots: Vec<GridWindowVisual<W>>) {
+        if !self.is_grid_overview_open() {
+            return;
+        }
+        let rearrange_restarted = self.recompute_grid_overview_layout(true);
+        self.set_grid_window_transition_starts(snapshots, rearrange_restarted);
+    }
+
+
+    // ===== ported from shorin: refresh_grid_entry_positions =====
+    pub fn refresh_grid_entry_positions(&mut self) {
+        let positions: Vec<_> = {
+            let go = match &self.grid_overview {
+                Some(g) => g,
+                None => return,
+            };
+            go.layout
+                .entries
+                .iter()
+                .map(|(item, _)| {
+                    let pos = self
+                        .grid_item_normal_render_pos(item, true)
+                        .unwrap_or_else(|| Point::from((0., 0.)));
+                    (item.clone(), pos)
+                })
+                .collect()
+        };
+        if let Some(ref mut go) = self.grid_overview {
+            go.entry_positions = positions;
+        }
+    }
+
+
+    // ===== ported from shorin: snapshot_grid_close_start_visuals =====
+    fn snapshot_grid_close_start_visuals(&mut self) {
+        let visuals: Vec<_> = {
+            let go = match &self.grid_overview {
+                Some(g) if g.open => g,
+                _ => return,
+            };
+
+            go.layout
+                .entries
+                .iter()
+                .map(|(item, info)| {
+                    let fallback = self
+                        .grid_item_normal_render_pos(item, false)
+                        .unwrap_or(info.target_pos);
+                    let (pos, scale) = go.entry_visual_transform(item, info, fallback);
+                    (item.clone(), pos, scale)
+                })
+                .collect()
+        };
+
+        if let Some(ref mut go) = self.grid_overview {
+            go.snapshot_close_start_visuals(visuals);
+        }
+    }
+
+
+    // ===== ported from shorin: on_window_closed_in_grid =====
+    pub(super) fn on_window_closed_in_grid(
+        &mut self,
+        window_visual_snapshots: Vec<GridWindowVisual<W>>,
+        stop_move_animations: bool,
+    ) {
+        // The layout has already changed, so the focus has to be read by window rather than by
+        // cell position, which may now point at the next column.
+        let previous_focus = self
+            .grid_overview
+            .as_ref()
+            .and_then(|go| go.focused_window.clone());
+        if stop_move_animations && self.is_grid_overview_open() {
+            self.scrolling.stop_move_animations();
+        }
+        let rearrange_restarted = self.recompute_grid_overview_layout(true);
+
+        if let Some(id) = previous_focus {
+            if self.set_grid_focus_for_window(&id) {
+                self.set_grid_window_transition_starts(
+                    window_visual_snapshots,
+                    rearrange_restarted,
+                );
+                return;
+            }
+        }
+
+        self.sync_grid_focus_to_active_window();
+        self.set_grid_window_transition_starts(window_visual_snapshots, rearrange_restarted);
+    }
+
+
+    // ===== ported from shorin: on_window_added_in_grid =====
+    pub fn on_window_added_in_grid(&mut self, id: &W::Id) {
+        self.on_window_added_in_grid_impl(id, true);
+    }
+
+
+    // ===== ported from shorin: on_window_added_in_grid_preserving_move_animations =====
+    pub fn on_window_added_in_grid_preserving_move_animations(&mut self, id: &W::Id) {
+        self.on_window_added_in_grid_impl(id, false);
+    }
+
+
+    // ===== ported from shorin: on_window_added_in_grid_impl =====
+    fn on_window_added_in_grid_impl(&mut self, id: &W::Id, stop_move_animations: bool) {
+        if let Some(go) = &mut self.grid_overview {
+            if go.open {
+                go.record_added_window(id.clone());
+                if stop_move_animations {
+                    self.scrolling.stop_move_animations();
+                }
+            }
+        }
+
+        self.recompute_grid_overview_layout(true);
+
+        // A window that opened without focus (open-focused false) must not take the grid focus
+        // away from where the user navigated; the recompute kept that on its window.
+        if self.active_window().map(|win| win.id()) == Some(id) {
+            self.sync_grid_focus_to_active_window();
+        }
+    }
+
+    /// Makes the cell of `window`, which is about to join the open grid, start out at `pos` and
+    /// `scale`, like where it was dropped, rather than right in its spot. A window that joins a
+    /// cell the grid shows already moves along with that cell instead.
+
+    // ===== ported from shorin: start_grid_cell_at =====
+    pub(super) fn start_grid_cell_at(
+        &mut self,
+        window: &W::Id,
+        pos: Point<f64, Logical>,
+        scale: f64,
+    ) {
+        let Some(item) = self.grid_item_for_window(window) else {
+            return;
+        };
+        let Some(go) = self.grid_overview.as_mut().filter(|go| go.open) else {
+            return;
+        };
+        if go
+            .layout
+            .entries
+            .iter()
+            .any(|(entry, _)| entry.same_animation_identity(&item))
+        {
+            return;
+        }
+        go.entry_positions
+            .retain(|(entry, _)| !entry.same_animation_identity(&item));
+        go.entry_scales
+            .retain(|(entry, _)| !entry.same_animation_identity(&item));
+        go.entry_positions.push((item.clone(), pos));
+        go.entry_scales.push((item, scale));
+    }
+
+
+    // ===== ported from shorin: grid_window_was_added_while_open =====
+    pub fn grid_window_was_added_while_open(&self, id: &W::Id) -> bool {
+        self.grid_overview
+            .as_ref()
+            .is_some_and(|go| go.open && go.window_was_added_while_open(id))
+    }
+
+
+    // ===== ported from shorin: recompute_grid_overview_layout =====
+    fn recompute_grid_overview_layout(&mut self, restart_rearrange: bool) -> bool {
+        let items = self.grid_overview_items();
+        let working_area = self.working_area;
+
+        let mut go = match self.grid_overview.take() {
+            Some(go) => go,
+            None => return false,
+        };
+
+        if !go.open {
+            self.grid_overview = Some(go);
+            return false;
+        }
+
+        let rearrange_restarted = go.compute_layout(&items, working_area, restart_rearrange);
+
+        // If a flying-in window is no longer in this grid (it was moved away again before
+        // the fly-in finished), drop it so this grid stops rendering above the others once none
+        // are left.
+        go.flying_in_windows
+            .retain(|id| self.grid_item_for_window(id).is_some());
+
+        // Sync column_tile_focus with the new layout. Each remembered tile follows its window to
+        // wherever its column is now.
+        let old_tile_focus = std::mem::take(&mut go.column_tile_focus);
+        for (item, _) in &mut go.layout.entries {
+            let GridItem::Column {
+                col_idx, window_id, ..
+            } = item
+            else {
+                continue;
+            };
+            let Some(col) = self.scrolling.columns().nth(*col_idx) else {
+                continue;
+            };
+
+            let remembered = old_tile_focus.iter().find_map(|(_, _, id)| {
+                let id = id.as_ref()?;
+                col.position(id).map(|tile_idx| (tile_idx, id.clone()))
+            });
+            let (tile_idx, id) = remembered.unwrap_or_else(|| {
+                let tile_idx = self.scrolling.column_active_tile_idx(*col_idx);
+                let id = col
+                    .tiles()
+                    .nth(tile_idx)
+                    .map(|(tile, _)| tile.window().id().clone());
+                (tile_idx, id.unwrap_or_else(|| window_id.clone()))
+            });
+
+            *window_id = id.clone();
+            go.column_tile_focus.push((*col_idx, tile_idx, Some(id)));
+        }
+
+        // Put the focus back on its window's cell.
+        let cell_of = |go: &GridOverview<W>, id: &W::Id| {
+            let item = self.grid_item_for_window(id)?;
+            go.find_grid_index_for_item(&item)
+        };
+        if let Some(focus) = go.focused_window.as_ref().and_then(|id| cell_of(&go, id)) {
+            go.focus = focus;
+        }
+
+        self.grid_overview = Some(go);
+
+        // The focused window is gone from the grid; keep whatever is in its cell now.
+        let focused_gone = self
+            .grid_overview
+            .as_ref()
+            .and_then(|go| go.focused_window.as_ref())
+            .is_none_or(|id| self.grid_item_for_window(id).is_none());
+        if focused_gone {
+            let id = self.grid_window_at_focus();
+            if let Some(go) = &mut self.grid_overview {
+                go.focused_window = id;
+            }
+        }
+
+        rearrange_restarted
+    }
+
+    // ===== ported from shorin: fix_floating_state_for_active =====
+    pub fn fix_floating_state_for_active(&mut self) {
+        if let Some(id) = self.grid_focused_window_id() {
+            if self.floating.has_window(&id) {
+                self.activate_floating_space();
+            } else {
+                self.floating_is_active = FloatingActive::No;
+            }
+        }
+    }
+
+
+    // ===== ported from shorin: advance_grid_overview_animations =====
+    pub fn advance_grid_overview_animations(&mut self) {
+        let mut go = match self.grid_overview.take() {
+            Some(go) => go,
+            None => return,
+        };
+
+        go.advance_animations();
+        if go.progress.is_none() && !go.open {
+            self.last_grid_layout = Some(go.save_layout());
+            return;
+        }
+
+        self.grid_overview = Some(go);
+    }
+
+
+    // ===== ported from shorin: are_grid_overview_animations_ongoing =====
+    pub fn are_grid_overview_animations_ongoing(&self) -> bool {
+        self.grid_overview
+            .as_ref()
+            .map_or(false, |g| g.are_animations_ongoing())
+    }
+
+
+    // ===== ported from shorin: grid_overview_items =====
+    fn grid_overview_items(&self) -> Vec<(GridItem<W>, GridSource)> {
+        let mut items: Vec<_> = self
+            .scrolling
+            .grid_overview_items()
+            .into_iter()
+            .map(|(item, size)| (item, GridSource { size, pos: None }))
+            .collect();
+        items.extend(
+            self.floating
+                .tiles_with_offsets()
+                .filter(|(tile, _)| !self.tile_ignores_grid_overview(tile))
+                .map(|(tile, pos)| {
+                    let item = GridItem::Floating {
+                        window_id: tile.window().id().clone(),
+                    };
+                    let source = GridSource {
+                        size: tile.tile_size(),
+                        pos: Some(pos),
+                    };
+                    (item, source)
+                }),
+        );
+        items
+    }
+
+
+    // ===== ported from shorin: grid_item_for_window =====
+    fn grid_item_for_window(&self, id: &W::Id) -> Option<GridItem<W>> {
+        if let Some(tile) = self.floating.tiles().find(|tile| tile.window().id() == id) {
+            if self.tile_ignores_grid_overview(tile) {
+                return None;
+            }
+
+            return Some(GridItem::Floating {
+                window_id: id.clone(),
+            });
+        }
+
+        self.scrolling.grid_item_for_window(id)
+    }
+
+
+    // ===== ported from shorin: window_is_in_grid_overview =====
+    pub fn window_is_in_grid_overview(&self, id: &W::Id) -> bool {
+        self.is_grid_overview_open() && self.grid_item_for_window(id).is_some()
+    }
+
+
+    // ===== ported from shorin: active_ignored_floating_window_in_grid =====
+    pub fn active_ignored_floating_window_in_grid(&self) -> Option<&W> {
+        if !self.is_grid_overview_open() {
+            return None;
+        }
+
+        let active = self.active_window()?;
+        (self.floating.has_window(active.id()) && self.grid_item_for_window(active.id()).is_none())
+            .then_some(active)
+    }
+
+
+    // ===== ported from shorin: tile_ignores_grid_overview =====
+    fn tile_ignores_grid_overview(&self, tile: &Tile<W>) -> bool {
+        // A minimized window has nowhere else to be seen and restored than the grid, so it gets
+        // a cell like any other minimized window, and keeps it once restored from there until
+        // the grid opens again.
+        let win = tile.window();
+        false // TODO(07): window-rule ignore-grid-overview not ported yet
+            && !win.is_minimized()
+            && !self
+                .grid_overview
+                .as_ref()
+                .is_some_and(|go| go.window_was_restored(win.id()))
+    }
+
+
+    // ===== ported from shorin: grid_item_normal_render_pos =====
+    fn grid_item_normal_render_pos(
+        &self,
+        item: &GridItem<W>,
+        use_target_view_pos: bool,
+    ) -> Option<Point<f64, Logical>> {
+        match item {
+            GridItem::Column { .. } | GridItem::Tab { .. } => {
+                let preview = if use_target_view_pos {
+                    self.scrolling.grid_preview_at_target(item)
+                } else {
+                    self.scrolling.grid_preview(item)
+                };
+                preview.map(|preview| preview.normal_pos)
+            }
+            GridItem::Floating { window_id } => self
+                .floating
+                .tiles_with_render_positions()
+                .find_map(|(tile, pos)| (tile.window().id() == window_id).then_some(pos)),
+        }
+    }
+
+
+    // ===== ported from shorin: grid_item_visible_when_closing =====
+    fn grid_item_visible_when_closing(&self, _item: &GridItem<W>) -> bool {
+        // Minimized windows fly back to their positions like everything else, and only become
+        // invisible once the grid has fully closed.
+        true
+    }
+
+
+    // ===== ported from shorin: grid_item_renders_on_top_when_grid_closing =====
+    fn grid_item_renders_on_top_when_grid_closing(&self, item: &GridItem<W>) -> bool {
+        match item {
+            GridItem::Column { col_idx, .. } => self
+                .scrolling
+                .columns()
+                .nth(*col_idx)
+                .is_some_and(|col| col.pending_sizing_mode().is_fullscreen()),
+            GridItem::Tab {
+                col_idx, window_id, ..
+            } => {
+                let Some(col) = self.scrolling.columns().nth(*col_idx) else {
+                    return false;
+                };
+                if !col.pending_sizing_mode().is_fullscreen() {
+                    return false;
+                }
+
+                let active_idx = self.scrolling.column_active_tile_idx(*col_idx);
+                col.tiles()
+                    .nth(active_idx)
+                    .is_some_and(|(tile, _)| tile.window().id() == window_id)
+            }
+            GridItem::Floating { .. } => false,
+        }
+    }
+
+    #[cfg(test)]
+
+    // ===== ported from shorin: grid_item_renders_on_top_when_grid_closing_for_tests =====
+    pub fn grid_item_renders_on_top_when_grid_closing_for_tests(&self, item: &GridItem<W>) -> bool {
+        self.grid_item_renders_on_top_when_grid_closing(item)
+    }
+
+
+    // ===== ported from shorin: grid_item_visual_transform =====
+    fn grid_item_visual_transform(
+        &self,
+        go: &GridOverview<W>,
+        item: &GridItem<W>,
+        info: &GridEntryInfo,
+    ) -> (Point<f64, Logical>, f64) {
+        let fallback_pos = self
+            .grid_item_normal_render_pos(item, !go.open)
+            .unwrap_or(info.target_pos);
+        go.entry_visual_transform(item, info, fallback_pos)
+    }
+
+    /// Transform used when drawing a grid item.
+    ///
+    /// This is the same as [`Self::grid_item_visual_transform`], except that the fallback
+    /// position is always taken at the current view position. Minimized windows use this path
+    /// too: when the grid closes they fly back to their place while their alpha animation
+    /// fades them out.
+
+    // ===== ported from shorin: grid_item_render_visual_transform =====
+    pub(super) fn grid_item_render_visual_transform(
+        &self,
+        go: &GridOverview<W>,
+        item: &GridItem<W>,
+        info: &GridEntryInfo,
+    ) -> (Point<f64, Logical>, f64) {
+        let fallback_pos = self
+            .grid_item_normal_render_pos(item, false)
+            .unwrap_or(info.target_pos);
+        go.entry_visual_transform(item, info, fallback_pos)
+    }
+
+
+    // ===== ported from shorin: grid_window_visual_transform =====
+    pub(super) fn grid_window_visual_transform(
+        &self,
+        window: &W::Id,
+    ) -> Option<(Point<f64, Logical>, f64)> {
+        let go = self.grid_overview.as_ref().filter(|go| go.open)?;
+        let (target_pos, target_scale) = self.grid_window_target_visual_transform(window)?;
+        Some(go.window_visual_transform(window, target_pos, target_scale))
+    }
+
+
+    // ===== ported from shorin: grid_window_target_visual_transform =====
+    fn grid_window_target_visual_transform(
+        &self,
+        window: &W::Id,
+    ) -> Option<(Point<f64, Logical>, f64)> {
+        let go = self.grid_overview.as_ref().filter(|go| go.open)?;
+        let item = self.grid_item_for_window(window)?;
+        let (_, info) = go
+            .layout
+            .entries
+            .iter()
+            .find(|(entry, _)| entry.matches_animation_key(&item))?;
+        let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, &item, info);
+
+        match item {
+            GridItem::Column { .. } | GridItem::Tab { .. } => {
+                let preview = self.scrolling.grid_preview_with_stable_origin(&item)?;
+                let preview_tile = preview
+                    .tiles
+                    .into_iter()
+                    .find(|tile| tile.tile.window().id() == window)?;
+                let target_pos = visual_pos + preview_tile.pos.upscale(visual_scale);
+                Some((target_pos, visual_scale))
+            }
+            GridItem::Floating { .. } => Some((visual_pos, visual_scale)),
+        }
+    }
+
+
+    // ===== ported from shorin: set_grid_focus_for_window =====
+    pub fn set_grid_focus_for_window(&mut self, id: &W::Id) -> bool {
+        let Some(item) = self.grid_item_for_window(id) else {
+            return false;
+        };
+        if let Some(go) = &mut self.grid_overview {
+            go.focus_is_fallback = false;
+        }
+
+        let column_tile_focus = if let GridItem::Column { col_idx, .. } = &item {
+            self.scrolling
+                .columns()
+                .nth(*col_idx)
+                .and_then(|col| col.position(id).map(|tile_idx| (*col_idx, tile_idx)))
+        } else {
+            None
+        };
+
+        let Some(go) = self.grid_overview.as_mut() else {
+            return false;
+        };
+
+        let Some(idx) = go.find_grid_index_for_item(&item) else {
+            return false;
+        };
+
+        go.set_focus(idx);
+        if let Some((col_idx, tile_idx)) = column_tile_focus {
+            go.set_column_tile_focus(col_idx, tile_idx, id.clone());
+        } else {
+            go.set_focused_window_id(id.clone());
+        }
+        go.focused_window = Some(id.clone());
+        true
+    }
+
+
+    // ===== ported from shorin: sync_grid_focus_to_active_window =====
+    pub(super) fn sync_grid_focus_to_active_window(&mut self) {
+        let Some(id) = self.active_window().map(|w| w.id().clone()) else {
+            return;
+        };
+
+        self.set_grid_focus_for_window(&id);
+    }
+
+
+
+
+    pub fn has_minimized_window(&self, id: &W::Id) -> bool {
+        self.windows().any(|w| w.id() == id && w.is_minimized())
+    }
+
+    fn grid_action_window(&self) -> Option<W::Id> {
+        self.grid_focused_window_id()
+            .filter(|id| self.windows().any(|w| w.id() == id))
+    }
+
+    fn activate_floating_space(&mut self) {
+        self.floating_is_active = FloatingActive::Yes;
+    }
+
+    // Simplified variant of shorin's activate_window_from_grid (no saved view offset yet).
+    pub fn activate_window_from_grid(&mut self, window: &W::Id) -> bool {
+        if self.floating.activate_window(window) {
+            self.activate_floating_space();
+            true
+        } else if self.scrolling.activate_window(window) {
+            self.floating_is_active = FloatingActive::No;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn render_grid_overview<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+        base_xray_pos: XrayPos,
+        focus_ring: bool,
+        is_active_workspace: bool,
+        render_pass: GridRenderPass,
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        let scale = self.scale.fractional_scale();
+        let overview_zoom = base_xray_pos.zoom;
+        let mindbg = std::env::var_os("NIRI_MINDBG").is_some();
+
+        let go = match &self.grid_overview {
+            Some(g) => g,
+            None => return,
+        };
+        let layout = &go.layout;
+        let focus = go.focus;
+        let is_closing = !go.open;
+        let is_opening = go
+            .progress
+            .as_ref()
+            .is_some_and(|progress| go.open && progress.is_moving());
+        let should_render_grid_item =
+            |item: &GridItem<W>| !is_closing || self.grid_item_visible_when_closing(item);
+
+        if matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused)
+            && self.is_floating_visible()
+        {
+            let active_floating_id = (focus_ring && self.floating_is_active())
+                .then(|| self.floating.active_window())
+                .flatten()
+                .map(|win| win.id());
+            for (tile, tile_pos) in self
+                .floating
+                .tiles_with_render_positions()
+                .filter(|(tile, _)| self.tile_ignores_grid_overview(tile))
+            {
+                let xray_pos = base_xray_pos.offset(tile_pos);
+                let render_focus_ring = active_floating_id == Some(tile.window().id());
+                tile.render(
+                    ctx.r(),
+                    tile_pos,
+                    xray_pos,
+                    render_focus_ring,
+                    &mut |elem| {
+                        let elem: FloatingSpaceRenderElement<R> = elem.into();
+                        push(elem.into());
+                    },
+                );
+            }
+        }
+
+        // The focus rings go above every cell: a sliding ring passes over other cells and over
+        // the one it slides to. They are hollow, so they never cover their own window.
+        if matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused) {
+            // The tab indicators sit in the band of the focus rings, so they go above them.
+            go.render_tab_indicators(ctx.renderer, &mut |elem| {
+                let elem: ScrollingSpaceRenderElement<R> = elem.into();
+                push(elem.into())
+            });
+            go.render_tab_indicator_slots(ctx.renderer, &mut |elem| push(elem.into()));
+            go.render_focus_rings(ctx.renderer, &mut |elem| push(elem.into()));
+        }
+
+        {
+            let render_tile = |ctx: &mut RenderCtx<R>,
+                               push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+                               tile: &Tile<W>,
+                               tile_rel_pos: Point<f64, Logical>,
+                               item_visual_pos: Point<f64, Logical>,
+                               item_visual_scale: f64,
+                               suppress_decorations: bool,
+                               suppress_shadow: bool,
+                               ignore_alpha_animation: bool| {
+                let geo = base_xray_pos.pos_in_backdrop.upscale(overview_zoom);
+                let tile_visual_pos = item_visual_pos + tile_rel_pos.upscale(item_visual_scale);
+                let xray_pos = XrayPos::new(
+                    geo + tile_visual_pos.upscale(overview_zoom),
+                    item_visual_scale * overview_zoom,
+                );
+
+                let mut push_grid_elem = |elem: TileRenderElement<R>| {
+                    if suppress_shadow && matches!(&elem, TileRenderElement::Shadow(_)) {
+                        return;
+                    }
+                    if suppress_decorations {
+                        match elem {
+                            TileRenderElement::FocusRing(_) | TileRenderElement::Border(_) => {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let elem: ScrollingSpaceRenderElement<R> = elem.into();
+                    let origin = Point::<i32, smithay::utils::Physical>::from((0, 0));
+                    let elem =
+                        OverviewRescaleRenderElement::from_element(elem, origin, item_visual_scale);
+                    let phys_pos = item_visual_pos.to_physical_precise_round(scale);
+                    let elem =
+                        RelocateRenderElement::from_element(elem, phys_pos, Relocate::Relative);
+                    push(elem.into());
+                };
+
+                // The grid draws the focus rings itself, see GridOverview::update_focus_rings().
+                if ignore_alpha_animation {
+                    tile.render_ignoring_alpha_animation(
+                        ctx.r(),
+                        tile_rel_pos,
+                        xray_pos,
+                        false,
+                        &mut push_grid_elem,
+                    );
+                } else {
+                    tile.render(ctx.r(), tile_rel_pos, xray_pos, false, &mut push_grid_elem);
+                }
+            };
+
+            let render_tab_indicator =
+                |ctx: &mut RenderCtx<R>,
+                 push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+                 tab_indicator: &TabIndicator,
+                 tab_indicator_rel_pos: Point<f64, Logical>,
+                 item_visual_pos: Point<f64, Logical>,
+                 item_visual_scale: f64| {
+                    let mut push_grid_elem =
+                        |elem: super::tab_indicator::TabIndicatorRenderElement| {
+                            let elem: ScrollingSpaceRenderElement<R> = elem.into();
+                            let origin = Point::<i32, smithay::utils::Physical>::from((0, 0));
+                            let elem = OverviewRescaleRenderElement::from_element(
+                                elem,
+                                origin,
+                                item_visual_scale,
+                            );
+                            let phys_pos = item_visual_pos.to_physical_precise_round(scale);
+                            let elem = RelocateRenderElement::from_element(
+                                elem,
+                                phys_pos,
+                                Relocate::Relative,
+                            );
+                            push(elem.into());
+                        };
+
+                    tab_indicator.render(ctx.renderer, tab_indicator_rel_pos, &mut push_grid_elem);
+                };
+
+            let tab_is_active = |col_idx: usize, window_id: &W::Id| {
+                let active_idx = self.scrolling.column_active_tile_idx(col_idx);
+                self.scrolling
+                    .columns()
+                    .nth(col_idx)
+                    .and_then(|col| col.tiles().nth(active_idx))
+                    .map_or(false, |(tile, _)| tile.window().id() == window_id)
+            };
+            let is_active_tab_item = |item: &GridItem<W>| match item {
+                GridItem::Tab {
+                    col_idx, window_id, ..
+                } => tab_is_active(*col_idx, window_id),
+                _ => false,
+            };
+            let is_inactive_tab_item = |item: &GridItem<W>| {
+                matches!(item, GridItem::Tab { .. }) && !is_active_tab_item(item)
+            };
+            let renders_on_top_when_closing = |item: &GridItem<W>| {
+                is_closing && self.grid_item_renders_on_top_when_grid_closing(item)
+            };
+            let is_flying_window = |id: &W::Id| go.flying_in_windows.contains(id);
+            let is_flying_item = |item: &GridItem<W>| match item {
+                GridItem::Column { col_idx, .. } => {
+                    self.scrolling.columns().nth(*col_idx).is_some_and(|col| {
+                        col.tiles()
+                            .any(|(tile, _)| is_flying_window(tile.window().id()))
+                    })
+                }
+                GridItem::Tab { window_id, .. } | GridItem::Floating { window_id } => {
+                    is_flying_window(window_id)
+                }
+            };
+            let item_is_minimized = |item: &GridItem<W>| {
+                self.windows()
+                    .any(|win| win.id() == item.window_id() && win.is_minimized())
+            };
+            let is_active_focused = |is_focused: bool| is_active_workspace && is_focused;
+            let pass_allows = |item: &GridItem<W>, is_focused: bool| match render_pass {
+                GridRenderPass::All => true,
+                GridRenderPass::NonFocused => {
+                    !is_active_focused(is_focused) && !is_flying_item(item)
+                }
+                GridRenderPass::Flying => is_flying_item(item) && !is_active_focused(is_focused),
+                GridRenderPass::Focused => is_active_focused(is_focused),
+            };
+
+            let mut render_grid_item = |ctx: &mut RenderCtx<R>,
+                                        item: &GridItem<W>,
+                                        info: &GridEntryInfo,
+                                        is_focused: bool| {
+                if !pass_allows(item, is_focused) {
+                    return;
+                }
+
+                let (visual_pos, visual_scale) =
+                    self.grid_item_render_visual_transform(go, item, info);
+
+                let is_tab = matches!(item, GridItem::Tab { .. });
+                let is_active_tab = is_active_tab_item(item);
+                let suppress_decorations = is_closing && is_tab && !is_focused;
+                let suppress_shadow = suppress_decorations && !is_active_tab;
+
+                // Darken minimized thumbnails. Elements are queued front-to-back, so pushing the
+                // layer before the cell's windows puts it over them.
+                go.render_minimized_dim(ctx.renderer, item.window_id(), &mut |elem| {
+                    push(elem.into())
+                });
+
+                match item {
+                    GridItem::Column { col_idx, .. } => {
+                        let Some(preview) = self.scrolling.grid_preview_with_stable_origin(item)
+                        else {
+                            return;
+                        };
+                        // Render lower tiles on top of upper ones. Tiles are anchored at their
+                        // top edge, so any transient overflow (e.g. a freshly merged-in window
+                        // still at its full pre-resize height) extends downwards; drawing the
+                        // lower neighbor above it hides the overflow, and the neighbor's top
+                        // edge cleanly reveals the new window as the sizes settle.
+                        for preview_tile in preview.tiles.into_iter().rev() {
+                            let target_tile_pos =
+                                visual_pos + preview_tile.pos.upscale(visual_scale);
+                            let (tile_visual_pos, tile_visual_scale) = go.window_visual_transform(
+                                preview_tile.tile.window().id(),
+                                target_tile_pos,
+                                visual_scale,
+                            );
+                            if mindbg {
+                                let t = preview_tile.tile;
+                                let ws = t.window().size();
+                                let ts = t.tile_size();
+                                let ats = t.animated_tile_size();
+                                let bl = t.window().buf_loc();
+                                let wl = t.window_loc();
+                                let req = t.window().requested_size();
+                                let exp = t.window().expected_size();
+                                let minsz = t.min_size_nonfullscreen();
+                                let maxsz = t.max_size_nonfullscreen();
+                                let ip =
+                                    tile_visual_pos - preview_tile.pos.upscale(tile_visual_scale);
+                                debug!(
+                                    target: "niri::mindbg",
+                                    "grid col={} min={} win.size={}x{} requested={:?} expected={:?} \
+                                     min_size={:.0}x{:.0} max_size={:.0}x{:.0} buf_loc={},{} \
+                                     tile_size={:.1}x{:.1} anim_tile={:.1}x{:.1} resize_anim={} \
+                                     win_loc={:.2},{:.2} target_size={:.1}x{:.1} vscale={:.4} \
+                                     tvscale={:.4} rel_pos={:.1},{:.1} item_vis_pos={:.2},{:.2} \
+                                     out_scale={}",
+                                    col_idx,
+                                    t.window().is_minimized(),
+                                    ws.w, ws.h,
+                                    req,
+                                    exp,
+                                    minsz.w, minsz.h,
+                                    maxsz.w, maxsz.h,
+                                    bl.x, bl.y,
+                                    ts.w, ts.h,
+                                    ats.w, ats.h,
+                                    t.resize_animation().is_some(),
+                                    wl.x, wl.y,
+                                    info.target_size.w, info.target_size.h,
+                                    visual_scale,
+                                    tile_visual_scale,
+                                    preview_tile.pos.x, preview_tile.pos.y,
+                                    ip.x, ip.y,
+                                    scale,
+                                );
+                            }
+                            let item_visual_pos =
+                                tile_visual_pos - preview_tile.pos.upscale(tile_visual_scale);
+                            render_tile(
+                                ctx,
+                                push,
+                                preview_tile.tile,
+                                preview_tile.pos,
+                                item_visual_pos,
+                                tile_visual_scale,
+                                false,
+                                false,
+                                !preview_tile.tile.window().is_minimized(),
+                            );
+                        }
+                    }
+                    GridItem::Tab { .. } => {
+                        let Some(preview) = self.scrolling.grid_preview_with_stable_origin(item)
+                        else {
+                            return;
+                        };
+
+                        for preview_tile in preview.tiles {
+                            let target_tile_pos =
+                                visual_pos + preview_tile.pos.upscale(visual_scale);
+                            let (tile_visual_pos, tile_visual_scale) = go.window_visual_transform(
+                                preview_tile.tile.window().id(),
+                                target_tile_pos,
+                                visual_scale,
+                            );
+                            let item_visual_pos =
+                                tile_visual_pos - preview_tile.pos.upscale(tile_visual_scale);
+                            render_tile(
+                                ctx,
+                                push,
+                                preview_tile.tile,
+                                preview_tile.pos,
+                                item_visual_pos,
+                                tile_visual_scale,
+                                suppress_decorations,
+                                suppress_shadow,
+                                !preview_tile.tile.window().is_minimized(),
+                            );
+                        }
+
+                        if is_closing {
+                            if let (Some(tab_indicator), Some(tab_indicator_pos)) =
+                                (preview.tab_indicator, preview.tab_indicator_pos)
+                            {
+                                render_tab_indicator(
+                                    ctx,
+                                    push,
+                                    tab_indicator,
+                                    tab_indicator_pos,
+                                    visual_pos,
+                                    visual_scale,
+                                );
+                            }
+                        }
+                    }
+                    GridItem::Floating { window_id } => {
+                        let Some((tile, _)) = self
+                            .floating
+                            .tiles_with_render_positions()
+                            .find(|(tile, _)| tile.window().id() == window_id)
+                        else {
+                            return;
+                        };
+
+                        let (tile_visual_pos, tile_visual_scale) =
+                            go.window_visual_transform(window_id, visual_pos, visual_scale);
+
+                        render_tile(
+                            ctx,
+                            push,
+                            tile,
+                            Point::from((0., 0.)),
+                            tile_visual_pos,
+                            tile_visual_scale,
+                            false,
+                            false,
+                            !tile.window().is_minimized(),
+                        );
+                    }
+                }
+
+                // Mark minimized cells. Elements are queued front-to-back, so pushing the
+                // highlight after the cell's windows puts it behind them, where it shows as a
+                // frame around the thumbnail. Cells of other windows are a no-op here.
+                let padding = self.options.grid_overview.minimized_highlight.padding;
+                let loc = visual_pos - Point::from((padding, padding));
+                go.render_minimized_highlight(ctx.renderer, item.window_id(), loc, &mut |elem| {
+                    push(elem.into())
+                });
+            };
+
+            if is_closing {
+                for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                    let is_focused = idx == focus;
+                    if should_render_grid_item(item)
+                        && renders_on_top_when_closing(item)
+                        && !is_flying_item(item)
+                        && !item_is_minimized(item)
+                    {
+                        render_grid_item(&mut ctx, item, info, is_focused);
+                    }
+                }
+            }
+
+            // Render elements are queued top-to-bottom. Keep floating grid items above tiling grid
+            // items while preserving the existing within-layer focus and tab ordering. A focused
+            // tiling item that is above the floating windows outside the grid stays above them
+            // here too, so it doesn't change layers as the grid opens or closes.
+            let focused_tiling_on_top = self.active_tile_above_floating();
+            // The first pass renders only that focused tiling item.
+            for (render_floating_layer, only_focused) in
+                [(false, true), (true, false), (false, false)]
+            {
+                if only_focused && !focused_tiling_on_top {
+                    continue;
+                }
+
+                let is_item_in_layer = |item: &GridItem<W>| {
+                    matches!(item, GridItem::Floating { .. }) == render_floating_layer
+                };
+                let render_focused =
+                    only_focused || render_floating_layer || !focused_tiling_on_top;
+
+                for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                    let is_focused = idx == focus;
+                    if is_focused
+                        && render_focused
+                        && should_render_grid_item(item)
+                        && is_item_in_layer(item)
+                        && !renders_on_top_when_closing(item)
+                        && !(is_closing && is_inactive_tab_item(item))
+                        && !is_flying_item(item)
+                        && !(is_closing && item_is_minimized(item))
+                    {
+                        render_grid_item(&mut ctx, item, info, true);
+                    }
+                }
+
+                if only_focused {
+                    continue;
+                }
+
+                // Keep the real active tab above its inactive tabs while they split out of or
+                // merge back into the tabbed column.
+                if is_opening || is_closing {
+                    for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                        let is_focused = idx == focus;
+                        if !is_focused
+                            && should_render_grid_item(item)
+                            && is_item_in_layer(item)
+                            && !renders_on_top_when_closing(item)
+                            && is_active_tab_item(item)
+                            && !is_flying_item(item)
+                            && !(is_closing && item_is_minimized(item))
+                        {
+                            render_grid_item(&mut ctx, item, info, false);
+                        }
+                    }
+                }
+
+                if is_closing {
+                    for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                        let is_focused = idx == focus;
+                        if is_focused
+                            && should_render_grid_item(item)
+                            && is_item_in_layer(item)
+                            && !renders_on_top_when_closing(item)
+                            && is_inactive_tab_item(item)
+                            && !is_flying_item(item)
+                            && !(is_closing && item_is_minimized(item))
+                        {
+                            render_grid_item(&mut ctx, item, info, false);
+                        }
+                    }
+                }
+
+                for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                    let is_focused = idx == focus;
+                    if is_focused || !should_render_grid_item(item) || !is_item_in_layer(item) {
+                        continue;
+                    }
+                    if renders_on_top_when_closing(item) {
+                        continue;
+                    }
+                    if is_flying_item(item) {
+                        continue;
+                    }
+                    if is_closing && item_is_minimized(item) {
+                        continue;
+                    }
+                    if (is_opening || is_closing) && is_active_tab_item(item) {
+                        continue;
+                    }
+
+                    render_grid_item(&mut ctx, item, info, false);
+                }
+            }
+
+            // Flying windows go into their own monitor-level pass. In All mode they stay at
+            // the top of this grid as before.
+            if matches!(
+                render_pass,
+                GridRenderPass::All | GridRenderPass::Flying | GridRenderPass::Focused
+            ) {
+                for render_floating_layer in [false, true] {
+                    for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                        let is_focused = idx == focus;
+                        let is_item_in_layer =
+                            matches!(item, GridItem::Floating { .. }) == render_floating_layer;
+                        if !is_flying_item(item)
+                            || !is_item_in_layer
+                            || !should_render_grid_item(item)
+                        {
+                            continue;
+                        }
+
+                        render_grid_item(&mut ctx, item, info, is_focused);
+                    }
+                }
+            }
+
+            // Fading minimized windows render at the bottom while the grid closes, so they don't
+            // cover the windows flying back over them. Elements are queued front-to-back, so they
+            // go last.
+            if is_closing {
+                for (idx, (item, info)) in layout.entries.iter().enumerate() {
+                    let is_focused = idx == focus;
+                    if item_is_minimized(item) && should_render_grid_item(item) {
+                        render_grid_item(&mut ctx, item, info, is_focused);
+                    }
+                }
+            }
+        }
+
+        // Render closing windows behind live grid tiles, preserving floating-above-tiling order.
+        // In layered mode they belong to the bottom pass only.
+        if matches!(
+            render_pass,
+            GridRenderPass::All | GridRenderPass::NonFocused
+        ) {
+            let view_rect = Rectangle::new(Point::from((0., 0.)), self.view_size);
+            if self.is_floating_visible() {
+                for closing in self.floating.closing_windows() {
+                    let elem = closing.render(ctx.r(), view_rect, Scale::from(scale));
+                    let elem: FloatingSpaceRenderElement<R> = elem.into();
+                    push(elem.into());
+                }
+            }
+            for closing in self.scrolling.closing_windows() {
+                let elem = closing.render(ctx.r(), view_rect, Scale::from(scale));
+                let elem: ScrollingSpaceRenderElement<R> = elem.into();
+                push(elem.into());
+            }
+        }
+    }
+
+
+    fn active_tile_above_floating(&self) -> bool {
+        // TODO(07): track above-floating z-order once minimize/floating parity lands.
+        false
+    }
+
 }
 
 pub(super) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {

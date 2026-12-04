@@ -85,6 +85,8 @@ pub mod opening_window;
 pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
+mod grid_overview;
+use self::grid_overview::GridDirection;
 pub mod tile;
 pub mod workspace;
 
@@ -385,6 +387,8 @@ pub struct Layout<W: LayoutElement> {
     /// This is a boolean flag that controls things like where input goes to. The actual animation
     /// is controlled by overview_progress.
     overview_open: bool,
+    /// The number of times the grid overview was opened.
+    grid_overview_open_count: u64,
     /// The overview zoom progress.
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
@@ -415,6 +419,7 @@ pub struct Options {
     pub animations: niri_config::Animations,
     pub gestures: niri_config::Gestures,
     pub overview: niri_config::Overview,
+    pub grid_overview: niri_config::GridOverview,
     pub blur: niri_config::Blur,
     // Debug flags.
     pub disable_resize_throttling: bool,
@@ -702,6 +707,7 @@ impl Options {
             animations: config.animations.clone(),
             gestures: config.gestures,
             overview: config.overview,
+            grid_overview: config.grid_overview,
             blur: config.blur,
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
@@ -734,6 +740,14 @@ impl OverviewProgress {
     fn is_animation(&self) -> bool {
         matches!(self, OverviewProgress::Animation(_))
     }
+
+    /// Whether it's on its way somewhere, by an animation or by a gesture.
+    fn is_moving(&self) -> bool {
+        matches!(
+            self,
+            OverviewProgress::Animation(_) | OverviewProgress::Gesture(_)
+        )
+    }
 }
 
 impl RenderLayer {
@@ -762,6 +776,7 @@ impl<W: LayoutElement> Layout<W> {
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
+            grid_overview_open_count: 0,
             overview_progress: None,
             options: Rc::new(options),
         }
@@ -788,6 +803,7 @@ impl<W: LayoutElement> Layout<W> {
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
+            grid_overview_open_count: 0,
             overview_progress: None,
             options: opts,
         }
@@ -1920,6 +1936,239 @@ impl<W: LayoutElement> Layout<W> {
         Some(&mut mon.workspaces[mon.active_workspace_idx])
     }
 
+    pub fn is_grid_overview_open(&self) -> bool {
+        self.grid_overview_open_in_scope()
+    }
+
+    fn grid_all_monitors(&self) -> bool {
+        self.options.grid_overview.grid_all_monitors
+    }
+
+    fn grid_overview_open_in_scope(&self) -> bool {
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &self.monitor_set
+        else {
+            return false;
+        };
+        if self.grid_all_monitors() {
+            monitors.iter().any(Monitor::is_grid_overview_open)
+        } else {
+            monitors[*active_monitor_idx].is_grid_overview_open()
+        }
+    }
+
+    fn set_grid_overview_open_in_scope(&mut self, open: bool) -> bool {
+        let all_monitors = self.grid_all_monitors();
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if all_monitors {
+            for mon in monitors {
+                changed |= mon.is_grid_overview_open() != open;
+                mon.set_grid_overview_open(open);
+            }
+        } else {
+            let mon = &mut monitors[*active_monitor_idx];
+            changed = mon.is_grid_overview_open() != open;
+            mon.set_grid_overview_open(open);
+        }
+        if open && changed {
+            self.grid_overview_open_count += 1;
+        }
+        changed
+    }
+
+    pub fn grid_overview_open_count(&self) -> u64 {
+        self.grid_overview_open_count
+    }
+
+    pub fn is_grid_overview_open_on(&self, output: &Output) -> bool {
+        if let MonitorSet::Normal { monitors, .. } = &self.monitor_set {
+            return monitors
+                .iter()
+                .any(|mon| mon.output == *output && mon.is_grid_overview_open());
+        }
+        false
+    }
+
+    fn close_grid_overview_for_monitor(&mut self, monitor_idx: usize) {
+        let all_monitors = self.grid_all_monitors();
+        let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
+            return;
+        };
+        if all_monitors {
+            for mon in monitors {
+                mon.set_grid_overview_open(false);
+            }
+        } else if let Some(mon) = monitors.get_mut(monitor_idx) {
+            mon.set_grid_overview_open(false);
+        }
+    }
+
+    fn activate_grid_focused_window_on_active_monitor(&mut self) -> bool {
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return false;
+        };
+        let Some(mon) = monitors.get_mut(*active_monitor_idx) else {
+            return false;
+        };
+        let ws_idx = mon.active_workspace_idx;
+        let Some(ws) = mon.workspaces.get_mut(ws_idx) else {
+            return false;
+        };
+        ws.activate_grid_focused_window_before_close()
+    }
+
+    pub fn toggle_grid_overview(&mut self) {
+        if self.grid_overview_open_in_scope() {
+            self.close_grid_overview();
+        } else {
+            self.set_grid_overview_open_in_scope(true);
+        }
+    }
+
+    pub fn open_grid_overview(&mut self) -> bool {
+        if self.grid_overview_open_in_scope() {
+            return false;
+        }
+        self.set_grid_overview_open_in_scope(true)
+    }
+
+    pub fn close_grid_overview(&mut self) -> bool {
+        if !self.grid_overview_open_in_scope() {
+            return false;
+        }
+        self.activate_grid_focused_window_on_active_monitor();
+        self.set_grid_overview_open_in_scope(false)
+    }
+
+    pub fn grid_focused_window_id(&self) -> Option<W::Id> {
+        self.active_workspace()
+            .and_then(|ws| ws.grid_focused_window_id())
+    }
+
+    pub fn window_is_in_open_grid_overview(&self, id: &W::Id) -> bool {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if move_.tile.window().id() == id {
+                return self.is_grid_overview_open_on(&move_.output);
+            }
+        }
+        self.workspaces()
+            .any(|(_, _, ws)| ws.window_is_in_grid_overview(id))
+    }
+
+    pub fn focus_grid_cell_for_window(&mut self, id: &W::Id) -> bool {
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return false;
+        };
+        for (idx, mon) in monitors.iter_mut().enumerate() {
+            let ws_idx = mon.active_workspace_idx;
+            let ws = &mut mon.workspaces[ws_idx];
+            if !ws.is_grid_overview_open() {
+                continue;
+            }
+            if ws.set_grid_focus_for_window(id) {
+                *active_monitor_idx = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn dismiss_grid_overview(&mut self) -> bool {
+        self.close_grid_overview()
+    }
+
+    pub fn confirm_grid_selection(&mut self) {
+        let Some(id) = self.grid_focused_window_id() else {
+            return;
+        };
+        self.confirm_grid_selection_for_window(&id);
+    }
+
+    pub fn confirm_grid_selection_for_window(&mut self, id: &W::Id) -> bool {
+        let overview_open = self.overview_open;
+        let overview_anim = self.options.animations.overview_open_close.0;
+        let target_monitor_idx = {
+            let MonitorSet::Normal {
+                monitors,
+                active_monitor_idx,
+                ..
+            } = &mut self.monitor_set
+            else {
+                return false;
+            };
+            let mut target = None;
+            for (mon_idx, mon) in monitors.iter_mut().enumerate() {
+                let Some(ws_idx) = mon
+                    .workspaces
+                    .iter()
+                    .position(|ws| ws.is_grid_overview_open() && ws.has_window(id))
+                else {
+                    continue;
+                };
+                let active_idx = mon.active_workspace_idx;
+                let ws = &mut mon.workspaces[ws_idx];
+                if !ws.set_grid_focus_for_window(id) {
+                    return false;
+                }
+                if !ws.activate_window_from_grid(id) {
+                    return false;
+                }
+                ws.set_grid_focus_for_window(id);
+                if ws_idx != active_idx {
+                    if overview_open {
+                        mon.activate_workspace_with_anim_config(ws_idx, Some(overview_anim));
+                    } else {
+                        mon.activate_workspace(ws_idx);
+                    }
+                }
+                *active_monitor_idx = mon_idx;
+                target = Some(mon_idx);
+                break;
+            }
+            target
+        };
+        let Some(target_monitor_idx) = target_monitor_idx else {
+            return false;
+        };
+        if self.overview_open {
+            self.close_overview();
+        }
+        self.close_grid_overview_for_monitor(target_monitor_idx);
+        true
+    }
+
+    pub fn grid_click_activated(&mut self) {
+        if let Some(ws) = self.active_workspace_mut() {
+            if let Some(active_id) = ws.grid_focused_window_id() {
+                ws.set_grid_focus_for_window(&active_id);
+                ws.activate_window_from_grid(&active_id);
+            }
+            ws.fix_floating_state_for_active();
+        }
+        self.close_grid_overview();
+    }
+
     pub fn windows_for_output(&self, output: &Output) -> impl Iterator<Item = &W> + '_ {
         let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
             panic!()
@@ -2230,6 +2479,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Left);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_left();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_left();
     }
 
@@ -2237,6 +2495,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Right);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_right();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_right();
     }
 
@@ -2330,6 +2597,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Down);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_down();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_down();
     }
 
@@ -2337,6 +2613,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Up);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_up();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_up();
     }
 

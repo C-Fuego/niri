@@ -202,6 +202,10 @@ impl Data {
 }
 
 impl<W: LayoutElement> FloatingSpace<W> {
+    pub fn closing_windows(&self) -> impl Iterator<Item = &ClosingWindow> + '_ {
+        self.closing_windows.iter()
+    }
+
     pub fn new(
         view_size: Size<f64, Logical>,
         working_area: Rectangle<f64, Logical>,

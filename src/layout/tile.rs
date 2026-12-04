@@ -1447,6 +1447,58 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
+    pub fn render_ignoring_alpha_animation<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        let _span = tracy_client::span!("Tile::render");
+
+        let scale = Scale::from(self.scale);
+        let mut pushed = false;
+        self.window().set_offscreen_data(None);
+
+        if let Some(open) = &self.open_animation {
+            let mut elements = Vec::new();
+            self.render_inner(
+                ctx.r(),
+                Point::new(0., 0.),
+                xray_pos,
+                focus_ring,
+                &mut |elem| elements.push(elem),
+            );
+            match open.render(
+                ctx.renderer,
+                &elements,
+                self.animated_tile_size(),
+                location,
+                scale,
+                1.,
+            ) {
+                Ok((elem, data)) => {
+                    self.window().set_offscreen_data(Some(data));
+                    push(elem.into());
+                    pushed = true;
+                }
+                Err(err) => {
+                    warn!("error rendering window opening animation: {err:?}");
+                }
+            }
+        }
+
+        if !pushed {
+            self.render_inner(ctx, location, xray_pos, focus_ring, &mut |elem| push(elem));
+        }
+    }
+
     pub fn store_unmap_snapshot_if_empty<R: NiriCaptureRenderer>(
         &mut self,
         renderer: &mut R,

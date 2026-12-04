@@ -1,3 +1,4 @@
+pub mod overview_rescale;
 use std::ptr;
 
 use anyhow::{bail, ensure, Context as _};
