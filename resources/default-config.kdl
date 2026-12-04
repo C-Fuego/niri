@@ -411,6 +411,10 @@ binds {
         release { toggle-overview; }
     }
 
+    // Open/close the Grid Overview: every window of the current workspaces laid out in a grid.
+    // Navigate with the focus keys (Mod+H/J/K/L), Enter to confirm, Esc to close.
+    Mod+G { toggle-grid-overview; }
+
     // You can also bind both press and release actions like so.
     // If the press action fires, the release action
     // is also guaranteed to fire.

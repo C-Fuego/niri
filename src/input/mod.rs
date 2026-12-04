@@ -52,7 +52,7 @@ use self::spatial_movement_grab::SpatialMovementGrab;
 use crate::dbus::freedesktop_a11y::KbMonBlock;
 use crate::layout::scrolling::ScrollDirection;
 use crate::layout::{ActivateWindow, LayoutElement as _};
-use crate::niri::{CastTarget, Niri, PointerVisibility, State};
+use crate::niri::{CastTarget, KeyboardFocus, Niri, PointerVisibility, State};
 use crate::ui::minimized_strip;
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
@@ -593,7 +593,25 @@ impl State {
                     );
                 }
 
+                // The grid takes the keys of the layout focus, except when that is a window
+                // outside the grid (an ignore-grid-overview window the user clicked).
+                let is_grid_overview_open = this.niri.layout.is_grid_overview_open()
+                    && this.niri.layout.focus().is_none_or(|mapped| {
+                        this.niri
+                            .layout
+                            .window_is_in_open_grid_overview(&mapped.window)
+                    });
+
                 if pressed && raw == Some(Keysym::Escape) {
+                    // Close grid overview on Escape.
+                    if grid_should_close_on_escape(is_grid_overview_open, &this.niri.keyboard_focus)
+                    {
+                        this.niri.layout.close_grid_overview();
+                        this.niri.suppressed_keys.insert(key_code);
+                        this.niri.queue_redraw_all();
+                        return ShouldInterceptResult::InterceptOnly;
+                    }
+
                     // Cancel certain grabs on Escape.
                     let pointer = this.niri.seat.get_pointer().unwrap();
                     if pointer
@@ -602,6 +620,21 @@ impl State {
                     {
                         pointer.unset_grab(this, serial, time);
                         this.niri.suppressed_keys.insert(key_code);
+                        return ShouldInterceptResult::InterceptOnly;
+                    }
+                }
+
+                // Return is the hardcoded grid-activation key only when pressed without
+                // modifiers. With modifiers held the configured binding must take precedence.
+                if pressed && modifiers.is_empty() && raw == Some(Keysym::Return) {
+                    if grid_should_confirm_on_return(
+                        is_grid_overview_open,
+                        &this.niri.keyboard_focus,
+                        this.niri.layout.grid_focused_window_id().is_some(),
+                    ) {
+                        this.niri.layout.confirm_grid_selection();
+                        this.niri.suppressed_keys.insert(key_code);
+                        this.niri.queue_redraw_all();
                         return ShouldInterceptResult::InterceptOnly;
                     }
                 }
@@ -638,11 +671,34 @@ impl State {
                     )
                 };
 
+                // Tapping the mod key alone toggles the grid overview when no bind takes it,
+                // like an implicit `Mod { release { toggle-grid-overview; } }` bind.
+                if pressed
+                    && matches!(res, ShouldInterceptResult::Forward)
+                    && !this.niri.pending_release_binds.contains_key(&key_code)
+                    && !is_inhibiting_shortcuts
+                    && !this.niri.window_mru_ui.is_open()
+                    && !this.niri.screenshot_ui.is_open()
+                    && this.niri.config.borrow().grid_overview.default_mod_action
+                    && raw.is_some_and(|raw| mod_key.matches_keysym(raw))
+                    && modifiers == mod_key.to_modifiers()
+                {
+                    this.niri
+                        .pending_release_binds
+                        .insert(key_code, default_mod_tap_bind());
+                }
+
                 if matches!(res, ShouldInterceptResult::Forward) {
                     // If we didn't find any bind, try other hardcoded keys.
-                    if this.niri.keyboard_focus.is_overview() && pressed {
-                        if let Some(bind) = raw.and_then(|raw| hardcoded_overview_bind(raw, *mods))
-                        {
+                    if (this.niri.keyboard_focus.is_overview() || is_grid_overview_open) && pressed {
+                        if let Some(bind) = raw.and_then(|raw| {
+                            hardcoded_grid_or_overview_bind(
+                                raw,
+                                *mods,
+                                is_grid_overview_open,
+                                &this.niri.keyboard_focus,
+                            )
+                        }) {
                             this.niri.suppressed_keys.insert(key_code);
                             return ShouldInterceptResult::InterceptAndHandle(bind);
                         }
@@ -2512,6 +2568,20 @@ impl State {
             }
             Action::CloseOverview => {
                 if self.niri.layout.close_overview() {
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::ToggleGridOverview => {
+                self.niri.layout.toggle_grid_overview();
+                self.niri.queue_redraw_all();
+            }
+            Action::OpenGridOverview => {
+                if self.niri.layout.open_grid_overview() {
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::CloseGridOverview => {
+                if self.niri.layout.close_grid_overview() {
                     self.niri.queue_redraw_all();
                 }
             }
@@ -5335,6 +5405,87 @@ fn bind_allowed_during_screenshot(bind: &Bind, pressed: bool) -> bool {
             }
         }
     }
+}
+
+/// The bind behind the `default-mod-action` grid overview toggle on a mod key tap.
+fn default_mod_tap_bind() -> Bind {
+    Bind {
+        key: Key {
+            trigger: Trigger::CompositorMod,
+            modifiers: Modifiers::COMPOSITOR,
+        },
+        action: BoundAction::Release(Action::ToggleGridOverview),
+        repeat: false,
+        cooldown: None,
+        allow_when_locked: false,
+        allow_inhibiting: true,
+        hotkey_overlay_title: None,
+    }
+}
+
+fn grid_should_close_on_escape(
+    is_grid_overview_open: bool,
+    keyboard_focus: &KeyboardFocus,
+) -> bool {
+    is_grid_overview_open && keyboard_focus.is_layout()
+}
+
+fn grid_should_confirm_on_return(
+    is_grid_overview_open: bool,
+    keyboard_focus: &KeyboardFocus,
+    has_grid_focus: bool,
+) -> bool {
+    is_grid_overview_open
+        && has_grid_focus
+        && (keyboard_focus.is_layout() || keyboard_focus.is_overview())
+}
+
+fn hardcoded_grid_or_overview_bind(
+    raw: Keysym,
+    mods: ModifiersState,
+    is_grid_overview_open: bool,
+    keyboard_focus: &KeyboardFocus,
+) -> Option<Bind> {
+    if is_grid_overview_open && (keyboard_focus.is_layout() || keyboard_focus.is_overview()) {
+        let bind = hardcoded_grid_overview_bind(raw, mods);
+        if bind.is_none() && keyboard_focus.is_overview() {
+            hardcoded_overview_bind(raw, mods)
+        } else {
+            bind
+        }
+    } else if keyboard_focus.is_overview() {
+        hardcoded_overview_bind(raw, mods)
+    } else {
+        None
+    }
+}
+
+fn hardcoded_grid_overview_bind(raw: Keysym, mods: ModifiersState) -> Option<Bind> {
+    let mods = modifiers_from_state(mods);
+    if !mods.is_empty() {
+        return None;
+    }
+
+    let action = match raw {
+        Keysym::h => Action::FocusColumnLeft,
+        Keysym::l => Action::FocusColumnRight,
+        Keysym::k => Action::FocusWindowOrWorkspaceUp,
+        Keysym::j => Action::FocusWindowOrWorkspaceDown,
+        _ => return None,
+    };
+
+    Some(Bind {
+        key: Key {
+            trigger: Trigger::Keysym(raw),
+            modifiers: Modifiers::empty(),
+        },
+        action: BoundAction::Press(action),
+        repeat: true,
+        cooldown: None,
+        allow_when_locked: false,
+        allow_inhibiting: true,
+        hotkey_overlay_title: None,
+    })
 }
 
 fn hardcoded_overview_bind(raw: Keysym, mods: ModifiersState) -> Option<Bind> {

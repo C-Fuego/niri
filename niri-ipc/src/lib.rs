@@ -972,6 +972,12 @@ pub enum Action {
     OpenOverview {},
     /// Close the Overview.
     CloseOverview {},
+    /// Toggle (open/close) the Grid Overview.
+    ToggleGridOverview {},
+    /// Open the Grid Overview.
+    OpenGridOverview {},
+    /// Close the Grid Overview.
+    CloseGridOverview {},
     /// Toggle urgent status of a window.
     ToggleWindowUrgent {
         /// Id of the window to toggle urgent.

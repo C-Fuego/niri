@@ -86,6 +86,7 @@ pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
 mod grid_overview;
+use self::grid_overview::GridDirection;
 pub mod tile;
 pub mod workspace;
 
@@ -2478,6 +2479,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Left);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_left();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_left();
     }
 
@@ -2485,6 +2495,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Right);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_right();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_right();
     }
 
@@ -2578,6 +2597,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Down);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_down();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_down();
     }
 
@@ -2585,6 +2613,15 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_navigate(GridDirection::Up);
+            return;
+        }
+        if workspace.is_grid_overview_animation() {
+            workspace.focus_up();
+            workspace.sync_grid_focus_to_active_window();
+            return;
+        }
         workspace.focus_up();
     }
 
