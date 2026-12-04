@@ -3299,6 +3299,17 @@ impl State {
             if let Some(mapped) = self.niri.window_under_cursor() {
                 let window = mapped.window.clone();
 
+                // In the grid, a left click on a cell picks it and closes the grid, like
+                // confirming the selection with the keyboard. Dragging cells comes later.
+                if button == Some(MouseButton::Left)
+                    && !pointer.is_grabbed()
+                    && self.niri.layout.window_is_in_open_grid_overview(&window)
+                {
+                    self.niri.layout.confirm_grid_selection_for_window(&window);
+                    self.niri.suppressed_buttons.insert(button_code);
+                    return;
+                }
+
                 // Check if we need to start an interactive move.
                 if button == Some(MouseButton::Left) && !pointer.is_grabbed() {
                     if is_overview_open || mod_down {
@@ -3408,6 +3419,19 @@ impl State {
 
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
+            } else if self.niri.layout.is_grid_overview_open()
+                && button == Some(MouseButton::Left)
+                && !pointer.is_grabbed()
+                && !self.niri.screenshot_ui.is_open()
+                && !self.niri.window_mru_ui.is_open()
+            {
+                // A left click on the empty space around the grid closes it.
+                let location = pointer.current_location();
+                let over_layer_shell = self.niri.contents_under(location).layer.is_some();
+                if !over_layer_shell {
+                    self.niri.layout.close_grid_overview();
+                    self.niri.queue_redraw_all();
+                }
             } else if let Some((output, ws)) = is_overview_open
                 .then(|| self.niri.workspace_under_cursor(false))
                 .flatten()

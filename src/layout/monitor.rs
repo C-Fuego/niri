@@ -1657,6 +1657,29 @@ impl<W: LayoutElement> Monitor<W> {
     pub fn window_under(&self, pos_within_output: Point<f64, Logical>) -> Option<(&W, HitType)> {
         let (ws, geo) = self.workspace_under(pos_within_output)?;
 
+        // The grid lays windows out elsewhere than the layout puts them, so hit-test the cells
+        // instead. This also drives focus-follows-mouse and clicks in the grid.
+        if ws.is_grid_overview_open() {
+            let zoom = self.overview_zoom();
+            let pos_within_workspace = if self.overview_progress.is_some() {
+                (pos_within_output - geo.loc).downscale(zoom)
+            } else {
+                pos_within_output - geo.loc
+            };
+
+            if let Some(id) = ws.grid_window_at(pos_within_workspace) {
+                let win = ws.windows().find(|w| *w.id() == id)?;
+                return Some((
+                    win,
+                    HitType::Activate {
+                        is_tab_indicator: false,
+                    },
+                ));
+            }
+
+            return None;
+        }
+
         if self.overview_progress.is_some() {
             let zoom = self.overview_zoom();
             let pos_within_workspace = (pos_within_output - geo.loc).downscale(zoom);

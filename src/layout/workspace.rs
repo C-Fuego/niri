@@ -3544,6 +3544,52 @@ impl<W: LayoutElement> Workspace<W> {
         go.entry_visual_transform(item, info, fallback_pos)
     }
 
+    // ===== ported from shorin: grid_window_at =====
+    pub fn grid_window_at(&self, pos: Point<f64, Logical>) -> Option<W::Id> {
+        let go = self.grid_overview.as_ref()?;
+        if !go.open {
+            return None;
+        }
+
+        // The focused cell first: it draws on top while cells animate over each other.
+        for pass in 0..2 {
+            for (idx, (item, info)) in go.layout.entries.iter().enumerate() {
+                if (idx == go.focus) != (pass == 0) {
+                    continue;
+                }
+
+                let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, item, info);
+                let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+                let visual_size = source_size.upscale(visual_scale);
+                let rect = Rectangle::new(visual_pos, visual_size);
+
+                if rect.contains(pos) {
+                    match item {
+                        GridItem::Column { .. } | GridItem::Tab { .. } => {
+                            if let Some(preview) =
+                                self.scrolling.grid_preview_with_stable_origin(item)
+                            {
+                                let rel = (pos - visual_pos).downscale(visual_scale.max(0.0001));
+                                // Match the render order: lower tiles draw on top of upper ones.
+                                for preview_tile in preview.tiles.into_iter().rev() {
+                                    let tile_size = preview_tile.tile.animated_tile_size();
+                                    let tile_rect = Rectangle::new(preview_tile.pos, tile_size);
+                                    if tile_rect.contains(rel) {
+                                        return Some(preview_tile.tile.window().id().clone());
+                                    }
+                                }
+                            }
+                        }
+                        GridItem::Floating { .. } => (),
+                    }
+
+                    return Some(item.window_id().clone());
+                }
+            }
+        }
+        None
+    }
+
     /// Transform used when drawing a grid item.
     ///
     /// This is the same as [`Self::grid_item_visual_transform`], except that the fallback
