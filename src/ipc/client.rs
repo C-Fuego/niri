@@ -990,6 +990,7 @@ fn find_niri_socket() -> Option<PathBuf> {
         (Some((_, _, path)), None) => Some(path),
         _ => None,
     }
+}
 
 /// Where a capture written with `agent capture --path` sits in its window, saved next to the PNG.
 #[derive(serde::Serialize, serde::Deserialize)]
