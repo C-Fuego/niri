@@ -1,9 +1,10 @@
-use std::io::{BufRead as _, ErrorKind};
+use std::io::{BufRead as _, ErrorKind, Write as _};
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::{env, slice};
 
 use anyhow::{anyhow, bail, Context};
+use base64::Engine as _;
 use niri_config::OutputName;
 use niri_ipc::socket::{Socket, SOCKET_PATH_ENV};
 use niri_ipc::{

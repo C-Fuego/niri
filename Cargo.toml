@@ -51,6 +51,7 @@ readme = "README.md"
 keywords = ["wayland", "compositor", "tiling", "smithay", "wm"]
 
 [dependencies]
+base64 = "0.22.1"
 accesskit = { version = "0.25", optional = true }
 accesskit_unix = { version = "0.23", optional = true }
 anyhow.workspace = true

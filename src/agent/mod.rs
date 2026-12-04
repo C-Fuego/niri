@@ -45,7 +45,7 @@ use crate::layout::LayoutElement as _;
 use crate::niri::{ClientState, NewClient, State};
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::{
-    encompassing_geo, render_to_vec, RenderCtx, RenderIntent, RenderTarget,
+    encompassing_geo, render_to_vec, RenderCtx, RenderTarget,
 };
 use crate::utils::spawning::spawn_with_env;
 use crate::utils::write_png_rgba8;
@@ -786,7 +786,6 @@ impl State {
             let ctx = RenderCtx {
                 renderer,
                 target: RenderTarget::ScreenCapture,
-                intent: RenderIntent::Normal,
                 xray: None,
             };
             // Render the window geometry at the origin, so element positions are in window
