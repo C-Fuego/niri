@@ -82,6 +82,8 @@ pub struct Monitor<W: LayoutElement> {
     insert_hint_render_loc: Option<InsertHintRenderLoc>,
     /// Whether the overview is open.
     pub(super) overview_open: bool,
+    /// Whether the grid overview is open on this monitor.
+    grid_overview_open: bool,
     /// Progress of the overview zoom animation, 1 is fully in overview.
     overview_progress: Option<OverviewProgress>,
     /// Clock for driving animations.
@@ -344,6 +346,7 @@ impl<W: LayoutElement> Monitor<W> {
             insert_hint_element: InsertHintElement::new(options.layout.insert_hint),
             insert_hint_render_loc: None,
             overview_open: false,
+            grid_overview_open: false,
             overview_progress: None,
             workspace_switch: None,
             clock,
@@ -440,6 +443,53 @@ impl<W: LayoutElement> Monitor<W> {
 
     pub fn add_workspace_bottom(&mut self) {
         self.add_workspace_at(self.workspaces.len());
+    }
+
+    pub(super) fn is_grid_overview_open(&self) -> bool {
+        self.grid_overview_open
+    }
+
+    pub(super) fn set_grid_overview_open(&mut self, open: bool) {
+        self.grid_overview_open = open;
+
+        if open {
+            for ws in &mut self.workspaces {
+                if ws.has_windows() {
+                    ws.open_grid_overview();
+                }
+            }
+        } else {
+            for ws in &mut self.workspaces {
+                ws.activate_grid_focused_window_before_close();
+                ws.close_grid_overview();
+            }
+        }
+    }
+
+    /// Opens or closes the grid of a workspace that came from elsewhere to match this monitor.
+    pub(super) fn sync_workspace_grid_overview(&mut self, workspace_idx: usize) {
+        let open = self.grid_overview_open;
+        let Some(ws) = self.workspaces.get_mut(workspace_idx) else {
+            return;
+        };
+        if open {
+            if ws.has_windows() {
+                ws.open_grid_overview();
+            }
+        } else {
+            ws.close_grid_overview();
+        }
+    }
+
+    pub(super) fn open_grid_for_workspace_if_needed(&mut self, workspace_idx: usize) {
+        if !self.grid_overview_open {
+            return;
+        }
+        if let Some(ws) = self.workspaces.get_mut(workspace_idx) {
+            if ws.has_windows() {
+                ws.open_grid_overview();
+            }
+        }
     }
 
     pub fn activate_workspace(&mut self, idx: usize) {
