@@ -191,6 +191,7 @@ assets = [
 
 # Local smithay with connector color state support (HDR) and the color-management
 # protocol from Smithay PR #1143. To be removed once both are upstream.
+# 依赖独立的 Smithay-fork（发布时把 file:// 换成本仓库的 GitHub URL，rev 跟着 bump）
 [patch."https://github.com/Smithay/smithay.git"]
-smithay = { path = "../smithay-spicy" }
-smithay-drm-extras = { path = "../smithay-spicy/smithay-drm-extras" }
+smithay = { git = "file:///home/ignacio/Projects/smithay-fork", rev = "92170b4b435f4d4a0e4ffbe3987979dddf227504" }
+smithay-drm-extras = { git = "file:///home/ignacio/Projects/smithay-fork", rev = "92170b4b435f4d4a0e4ffbe3987979dddf227504" }
