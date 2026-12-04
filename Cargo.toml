@@ -192,5 +192,5 @@ assets = [
 # Local smithay with connector color state support (HDR) and the color-management
 # protocol from Smithay PR #1143. To be removed once both are upstream.
 [patch."https://github.com/Smithay/smithay.git"]
-smithay = { path = "../smithay" }
-smithay-drm-extras = { path = "../smithay/smithay-drm-extras" }
+smithay = { path = "../smithay-spicy" }
+smithay-drm-extras = { path = "../smithay-spicy/smithay-drm-extras" }
