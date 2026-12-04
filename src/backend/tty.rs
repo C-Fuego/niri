@@ -2224,12 +2224,16 @@ impl Tty {
         // compositor has committed a frame resetting the gamma LUT.
         let gamma_deferred = surface.pending_gamma_change.is_some();
         if gamma_deferred && !surface.compositor.post_blend_encode_owns_gamma() {
-            let ramp = surface.pending_gamma_change.take().unwrap();
-            let ramp = ramp.as_deref();
+            let ramp: Option<Vec<u16>> = surface.pending_gamma_change.take().unwrap();
             let res = if let Some(gamma_props) = &mut surface.gamma_props {
                 gamma_props.set_gamma(&device.drm, ramp)
             } else {
-                set_gamma_for_crtc(&device.drm, crtc, ramp)
+                let gamma_length = device
+                    .drm
+                    .get_crtc(crtc)
+                    .map(|c| c.gamma_length())
+                    .unwrap_or(0);
+                set_gamma_for_crtc(&device.drm, crtc, gamma_length, ramp.as_deref())
             };
             if let Err(err) = res {
                 warn!("error applying deferred gamma change: {err:?}");
@@ -2485,10 +2489,12 @@ impl Tty {
         // blending, onto the CRTC gamma LUT. The compositor owns the gamma LUT while this is
         // enabled, so gamma-control ramps keep it disabled (see Tty::set_gamma).
         let gamma_in_use = surface.pending_gamma_change.is_some()
-            || surface
-                .gamma_props
-                .as_ref()
-                .is_some_and(|props| props.previous_blob.is_some());
+            || surface.gamma_props.as_ref().is_some_and(|props| match &props.mode {
+                GammaMode::Lut { previous_blob, .. } | GammaMode::Ctm { previous_blob, .. } => {
+                    previous_blob.is_some()
+                }
+                GammaMode::Legacy { previous_ramp, .. } => previous_ramp.is_some(),
+            });
         let post_blend =
             (blend_hdr && !gamma_in_use && self.config.borrow().debug.scanout_post_blend_encode)
                 .then(|| blend::hdr_post_blend_encode(peak_luminance));
