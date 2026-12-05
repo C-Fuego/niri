@@ -66,6 +66,30 @@ pub use crate::workspace::{Workspace, WorkspaceLayoutPart};
 
 const RECURSION_LIMIT: u8 = 10;
 
+mod legacy_minimized_windows {
+    #[derive(knuffel::DecodeScalar, Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Position {
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+
+    #[derive(knuffel::Decode, Debug, Clone, PartialEq)]
+    pub(super) struct Part {
+        #[knuffel(child)]
+        pub off: bool,
+        #[knuffel(child)]
+        pub on: bool,
+        #[knuffel(child, unwrap(argument))]
+        pub position: Option<Position>,
+        #[knuffel(child, unwrap(argument))]
+        pub size: Option<crate::FloatOrInt<16, 1024>>,
+        #[knuffel(child, unwrap(argument))]
+        pub gaps: Option<crate::FloatOrInt<0, 256>>,
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
     pub input: Input,
@@ -83,7 +107,6 @@ pub struct Config {
     pub blur: Blur,
     pub gestures: Gestures,
     pub overview: Overview,
-    pub minimized_windows: MinimizedWindows,
     pub grid_overview: GridOverview,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
@@ -207,7 +230,13 @@ where
                 "blur" => m_merge!(blur),
                 "gestures" => m_merge!(gestures),
                 "overview" => m_merge!(overview),
-                "minimized-windows" => m_merge!(minimized_windows),
+                // Keep accepting the old strip config for one compatibility cycle. The strip is
+                // removed in the placeholder model, so these options are intentionally ignored.
+                "minimized-windows" => {
+                    warn!("`minimized-windows` is deprecated and ignored; minimized windows are shown in the grid overview");
+                    let _: legacy_minimized_windows::Part =
+                        knuffel::Decode::decode_node(node, ctx)?;
+                }
                 "grid-overview" => m_merge!(grid_overview),
                 "xwayland-satellite" => m_merge!(xwayland_satellite),
                 "agent" => m_merge!(agent),
@@ -653,6 +682,22 @@ mod tests {
         Config::parse_mem(text)
             .map_err(miette::Report::new)
             .unwrap()
+    }
+
+    #[test]
+    fn deprecated_minimized_windows_config_is_still_accepted() {
+        let config = Config::parse_mem(
+            r#"
+                minimized-windows {
+                    off
+                    position "top-right"
+                    size 120
+                    gaps 12
+                }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.grid_overview, GridOverview::default());
     }
 
     #[test]
@@ -2427,12 +2472,6 @@ mod tests {
                         a: 0.3137255,
                     },
                 },
-            },
-            minimized_windows: MinimizedWindows {
-                off: false,
-                position: BottomLeft,
-                size: 96.0,
-                gaps: 8.0,
             },
             grid_overview: GridOverview {
                 gap: 16.0,
