@@ -3366,10 +3366,11 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<(&W, HitType)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.output == *output {
-                if self.overview_progress.is_some() {
-                    let zoom = self.overview_zoom();
+                let zoom = self.overview_zoom();
+                let total_scale = move_.total_scale(zoom);
+                if self.overview_progress.is_some() || (move_.visual_scale - 1.).abs() > 0.0001 {
                     let tile_pos = move_.tile_render_location(zoom);
-                    let pos_within_tile = (pos_within_output - tile_pos).downscale(zoom);
+                    let pos_within_tile = (pos_within_output - tile_pos).downscale(total_scale);
                     // During the overview animation, we cannot do input hits because we cannot
                     // really represent scaled windows properly.
                     let (win, hit) =
@@ -3858,6 +3859,7 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if output.is_none_or(|output| move_.output == *output) {
                 let pos_within_output = move_.tile_render_location(zoom);
+                let total_scale = move_.total_scale(zoom);
 
                 // We're not on any specific workspace so we can't compute a "workspace view" rect.
                 // Let's instead compute a rect relative to the output.
@@ -3868,7 +3870,7 @@ impl<W: LayoutElement> Layout<W> {
                 // workspace.
                 let view_rect =
                     Rectangle::new(pos_within_output.upscale(-1.), output_size(&move_.output))
-                        .downscale(zoom);
+                        .downscale(total_scale);
 
                 move_.tile.update_render_elements(true, view_rect);
             }
@@ -5325,9 +5327,10 @@ impl<W: LayoutElement> Layout<W> {
                 };
 
                 if let Some((tile_pos, zoom)) = tile_pos {
+                    let total_scale = data.total_scale(zoom);
                     let new_tile_pos = data.tile_render_location(zoom);
                     data.tile
-                        .animate_move_from((tile_pos - new_tile_pos).downscale(zoom));
+                        .animate_move_from((tile_pos - new_tile_pos).downscale(total_scale));
                 }
 
                 self.interactive_move = Some(InteractiveMoveState::Moving(data));
@@ -6002,18 +6005,19 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 let pos_within_output = move_.tile_render_location(zoom);
+                let total_scale = move_.total_scale(zoom);
 
                 // Computation matches update_render_elements().
                 let view_rect =
                     Rectangle::new(pos_within_output.upscale(-1.), output_size(&move_.output))
-                        .downscale(zoom);
+                        .downscale(total_scale);
                 move_.tile.update_render_elements(false, view_rect);
 
                 move_.tile.store_unmap_snapshot_if_empty(
                     renderer,
                     xray,
                     xray_has_blocked_out_layers,
-                    XrayPos::new(pos_within_output, zoom),
+                    XrayPos::new(pos_within_output, total_scale),
                 );
                 return;
             }
@@ -6169,8 +6173,9 @@ impl<W: LayoutElement> Layout<W> {
 
         let scale = Scale::from(move_.output.current_scale().fractional_scale());
         let zoom = self.overview_zoom();
+        let total_scale = move_.total_scale(zoom);
         let pos_in_backdrop = move_.tile_render_location(zoom);
-        let xray_pos = XrayPos::new(pos_in_backdrop, zoom);
+        let xray_pos = XrayPos::new(pos_in_backdrop, total_scale);
 
         move_
             .tile
@@ -6178,7 +6183,7 @@ impl<W: LayoutElement> Layout<W> {
                 push(RescaleRenderElement::from_element(
                     elem,
                     pos_in_backdrop.to_physical_precise_round(scale),
-                    zoom,
+                    total_scale,
                 ));
             });
     }
