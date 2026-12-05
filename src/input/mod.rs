@@ -3369,7 +3369,11 @@ impl State {
                     }
                 }
                 // Check if we need to start an interactive resize.
-                else if button == Some(MouseButton::Right) && !pointer.is_grabbed() && mod_down {
+                else if button == Some(MouseButton::Right)
+                    && !pointer.is_grabbed()
+                    && mod_down
+                    && !self.niri.layout.window_is_in_open_grid_overview(&window)
+                {
                     let location = pointer.current_location();
                     let (output, pos_within_output) = self.niri.output_under(location).unwrap();
                     let edges = self
@@ -3577,10 +3581,8 @@ impl State {
         //
         // Recompute rather than using self.niri.pointer_contents in order to take into account
         // making the pointer visible and unsetting the tablet cursor location.
-        let should_handle_in_overview = self
-            .niri
-            .contents_under(pointer.current_location())
-            .overview;
+        let contents = self.niri.contents_under(pointer.current_location());
+        let should_handle_in_overview = contents.overview;
 
         let is_mru_open = self.niri.window_mru_ui.is_open();
 
@@ -3590,7 +3592,33 @@ impl State {
             // Wayland. If there's no bind, reset the accumulator.
             let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();
             let modifiers = modifiers_from_state(mods);
-            let use_builtin_bindings = should_handle_in_overview || is_mru_open;
+
+            // Whether an unbound wheel scroll in the grid should switch workspaces (like the
+            // regular overview). Layer-shell surfaces and ignore-grid-overview windows keep their
+            // scrolling; modifier and bound-wheel scrolls are left alone too.
+            let pointer_over_non_grid_surface = contents.layer.is_some()
+                || contents.window.as_ref().is_some_and(|(window, _)| {
+                    !self.niri.layout.window_is_in_open_grid_overview(window)
+                });
+            let has_vertical_wheel_binds = self
+                .niri
+                .mods_with_vertical_wheel_binds
+                .contains(&modifiers);
+            let should_handle_grid_workspace_scroll = contents
+                .output
+                .as_ref()
+                .is_some_and(|output| self.niri.layout.is_grid_overview_open_on(output))
+                && !self.niri.layout.is_overview_open()
+                && !is_mru_open
+                && !(self.niri.screenshot_ui.is_open()
+                    || self.niri.is_locked()
+                    || self.niri.exit_confirm_dialog.is_open())
+                && !pointer_over_non_grid_surface
+                && modifiers.is_empty()
+                && !has_vertical_wheel_binds;
+
+            let use_builtin_bindings =
+                should_handle_in_overview || is_mru_open || should_handle_grid_workspace_scroll;
 
             if use_builtin_bindings
                 || self
@@ -3661,7 +3689,9 @@ impl State {
                 let vertical = vertical_amount_v120.unwrap_or(0.);
                 let ticks = self.niri.vertical_wheel_tracker.accumulate(vertical);
                 if ticks != 0 {
-                    let (bind_up, bind_down) = if should_handle_in_overview && modifiers.is_empty()
+                    let (bind_up, bind_down) = if (should_handle_in_overview
+                        || should_handle_grid_workspace_scroll)
+                        && modifiers.is_empty()
                     {
                         let bind_up = Some(Bind {
                             key: Key {
@@ -4143,6 +4173,15 @@ impl State {
                                 window,
                             );
                             tool.set_grab(self, grab, time, serial, Focus::Clear);
+                        } else if let Some((window, _)) = under.window.as_ref().filter(|(window, _)| {
+                            !mod_down && self.niri.layout.window_is_in_open_grid_overview(window)
+                        }) {
+                            // A tap on a grid cell picks it, like a click.
+                            self.niri.layout.confirm_grid_selection_for_window(window);
+                            self.niri.queue_redraw_all();
+                        } else if self.grid_tap_closes_grid(&under) {
+                            self.niri.layout.close_grid_overview();
+                            self.niri.queue_redraw_all();
                         } else if let Some((window, _)) = under.window {
                             self.niri.layout.activate_window(&window);
 
@@ -4696,6 +4735,21 @@ impl State {
         self.compute_absolute_location(evt, self.niri.output_for_touch())
     }
 
+    /// Whether a tap on the empty space around the grid (touch/tablet) should close it.
+    fn grid_tap_closes_grid(&self, under: &crate::niri::PointContents) -> bool {
+        under.window.is_none()
+            && under.layer.is_none()
+            && under
+                .output
+                .as_ref()
+                .is_some_and(|output| self.niri.layout.is_grid_overview_open_on(output))
+            && !self.niri.layout.is_overview_open()
+            && !self.niri.screenshot_ui.is_open()
+            && !self.niri.is_locked()
+            && !self.niri.exit_confirm_dialog.is_open()
+            && !self.niri.window_mru_ui.is_open()
+    }
+
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
@@ -4784,6 +4838,15 @@ impl State {
                     window,
                 );
                 handle.set_grab(self, grab, serial);
+            } else if let Some((window, _)) = under.window.as_ref().filter(|(window, _)| {
+                !mod_down && self.niri.layout.window_is_in_open_grid_overview(window)
+            }) {
+                // A tap on a grid cell picks it, like a click.
+                self.niri.layout.confirm_grid_selection_for_window(window);
+                self.niri.queue_redraw_all();
+            } else if self.grid_tap_closes_grid(&under) {
+                self.niri.layout.close_grid_overview();
+                self.niri.queue_redraw_all();
             } else if let Some((window, _)) = under.window {
                 self.niri.layout.activate_window(&window);
 
