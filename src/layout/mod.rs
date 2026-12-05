@@ -3938,14 +3938,6 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
-        // The grid overview doesn't render the scrolling insert hint: its cells live at other
-        // visual positions than the layout puts the windows, so the hint would fly around. A
-        // proper grid drop highlight is pending.
-        if self.is_grid_overview_open() {
-            self.interactive_move = Some(InteractiveMoveState::Moving(move_));
-            return;
-        }
-
         let _span = tracy_client::span!("Layout::update_insert_hint::update");
 
         if let Some(mon) = self.monitor_for_output_mut(&move_.output) {
@@ -3957,10 +3949,17 @@ impl<W: LayoutElement> Layout<W> {
                     let ws = &mut mon.workspaces[idx];
                     let pos_within_workspace =
                         (move_.pointer_pos_within_output - geo.loc).downscale(zoom);
-                    let position = if move_.is_floating {
-                        InsertPosition::Floating
+                    let (position, area) = if move_.is_floating {
+                        (InsertPosition::Floating, None)
+                    } else if let Some((position, area)) =
+                        ws.grid_insert_position_and_hint_area(pos_within_workspace)
+                    {
+                        (position, Some(area))
+                    } else if ws.is_grid_overview_open() {
+                        self.interactive_move = Some(InteractiveMoveState::Moving(move_));
+                        return;
                     } else {
-                        ws.scrolling_insert_position(pos_within_workspace)
+                        (ws.scrolling_insert_position(pos_within_workspace), None)
                     };
 
                     let border_width = move_.tile.effective_border_width().unwrap_or(0.);
@@ -3972,6 +3971,7 @@ impl<W: LayoutElement> Layout<W> {
                     mon.insert_hint = Some(InsertHint {
                         workspace: insert_ws,
                         position,
+                        area,
                         corner_radius,
                     });
                 }
@@ -3984,6 +3984,7 @@ impl<W: LayoutElement> Layout<W> {
                     mon.insert_hint = Some(InsertHint {
                         workspace: insert_ws,
                         position,
+                        area: None,
                         corner_radius: CornerRadius::default(),
                     });
                 }

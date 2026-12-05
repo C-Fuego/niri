@@ -150,6 +150,7 @@ pub(super) enum InsertWorkspace {
 pub(super) struct InsertHint {
     pub workspace: InsertWorkspace,
     pub position: InsertPosition,
+    pub area: Option<Rectangle<f64, Logical>>,
     pub corner_radius: CornerRadius,
 }
 
@@ -1209,7 +1210,9 @@ impl<W: LayoutElement> Monitor<W> {
                 InsertWorkspace::Existing(ws_id) => {
                     if let Some(idx) = self.idx_of_ws(ws_id) {
                         let ws = &self.workspaces[idx];
-                        if let Some(mut area) = ws.insert_hint_area(hint.position) {
+                        if let Some(mut area) =
+                            hint.area.or_else(|| ws.insert_hint_area(hint.position))
+                        {
                             let scale = ws.scale().fractional_scale();
                             let view_size = ws.view_size();
 

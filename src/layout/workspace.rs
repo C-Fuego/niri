@@ -3689,13 +3689,22 @@ impl<W: LayoutElement> Workspace<W> {
 
 
     // ===== ported from shorin: grid_insert_position =====
-    //
-    // Simplified versus shorin: no minimized placeholder cells yet (Phase 3), so a tiled window
-    // may be dropped into any cell. Hint areas are not computed.
     pub(super) fn grid_insert_position(&self, pos: Point<f64, Logical>) -> Option<InsertPosition> {
+        self.grid_insert_position_and_hint_area(pos)
+            .map(|(position, _)| position)
+    }
+
+    // ===== ported from shorin: grid_insert_position_and_hint_area =====
+    pub(super) fn grid_insert_position_and_hint_area(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(InsertPosition, Rectangle<f64, Logical>)> {
         let go = self.grid_overview.as_ref().filter(|go| go.open)?;
         let column_count = self.scrolling.columns().count();
 
+        // A tiled window dropped in the grid goes into the strip, next to a tiled cell. Floating
+        // cells sit wherever there was room, even in a gap between tiled ones, so they don't tell
+        // a place in the strip: the drop goes by the tiled cells around them instead.
         let is_tiled = |item: &GridItem<W>| !matches!(item, GridItem::Floating { .. });
 
         // The focused cell first: it draws on top while cells animate over each other.
@@ -3712,14 +3721,24 @@ impl<W: LayoutElement> Workspace<W> {
                     continue;
                 }
 
-                return Some(self.grid_insert_position_for_item(
+                let position = self.grid_insert_position_for_item(
                     item,
                     pos,
                     visual_pos,
                     visual_scale,
                     source_size,
                     column_count,
-                ));
+                );
+                let hint_area = self.grid_insert_hint_area_for_item(
+                    go,
+                    item,
+                    info,
+                    position,
+                    visual_pos,
+                    visual_scale,
+                    source_size,
+                )?;
+                return Some((position, hint_area));
             }
         }
 
@@ -3754,34 +3773,54 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
 
-        let (item, _info, visual_pos, visual_scale, source_size, dist_sq) = nearest?;
+        let (item, info, visual_pos, visual_scale, source_size, dist_sq) = nearest?;
         let max_distance = go.layout.gap.max(100.);
-        if dist_sq <= max_distance * max_distance {
-            return Some(self.grid_insert_position_for_item(
+        let position = if dist_sq <= max_distance * max_distance {
+            self.grid_insert_position_for_item(
                 item,
                 pos,
                 visual_pos,
                 visual_scale,
                 source_size,
                 column_count,
-            ));
-        }
-
-        // Far from every cell: make a new column on the pointer's side of the nearest cell.
-        let center_x = visual_pos.x + source_size.w * visual_scale / 2.;
-        match item {
-            GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
-                if pos.x < center_x {
-                    Some(InsertPosition::NewColumn(*col_idx))
-                } else {
-                    Some(InsertPosition::NewColumn(col_idx + 1))
+            )
+        } else {
+            // Far from every cell, like in the padding around the grid: make a new column on the
+            // pointer's side of the nearest cell. Without a position here, the drop used to fall
+            // back to the scrolling layout's insert position for a point in grid coordinates, an
+            // arbitrary column.
+            let center_x = visual_pos.x + source_size.w * visual_scale / 2.;
+            match item {
+                GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
+                    if pos.x < center_x {
+                        InsertPosition::NewColumn(*col_idx)
+                    } else {
+                        InsertPosition::NewColumn(col_idx + 1)
+                    }
                 }
+                GridItem::Floating { .. } => InsertPosition::NewColumn(column_count),
             }
-            GridItem::Floating { .. } => Some(InsertPosition::NewColumn(column_count)),
-        }
+        };
+        let hint_area = self.grid_insert_hint_area_for_item(
+            go,
+            item,
+            info,
+            position,
+            visual_pos,
+            visual_scale,
+            source_size,
+        )?;
+        Some((position, hint_area))
     }
 
     // ===== ported from shorin: grid_insert_position_for_item =====
+    //
+    // ADAPTATION (remove in phase 3): shorin treats a minimized cell as a placeholder column
+    // (`!col.has_visible_tiles()`) and only allows a new column on either side of it, never
+    // merging into it; its left edge is the cell's middle then. We still use the on-screen
+    // minimized strip, so no placeholder columns exist and that branch is currently unreachable.
+    // When minimization switches to the in-place placeholder model, the `is_placeholder`
+    // handling of both `Column` and `Tab` below MUST be ported verbatim.
     fn grid_insert_position_for_item(
         &self,
         item: &GridItem<W>,
@@ -3819,6 +3858,167 @@ impl<W: LayoutElement> Workspace<W> {
             }
             GridItem::Floating { .. } => InsertPosition::NewColumn(column_count),
         }
+    }
+
+    // ===== ported from shorin: grid_insert_hint_area_for_item =====
+    fn grid_insert_hint_area_for_item(
+        &self,
+        go: &GridOverview<W>,
+        item: &GridItem<W>,
+        info: &GridEntryInfo,
+        position: InsertPosition,
+        visual_pos: Point<f64, Logical>,
+        visual_scale: f64,
+        source_size: Size<f64, Logical>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        if let InsertPosition::NewColumn(column_idx) = position {
+            let insert_left = match item {
+                GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
+                    column_idx <= *col_idx
+                }
+                GridItem::Floating { .. } => false,
+            };
+            return self.grid_new_column_insert_hint_area(
+                go,
+                info,
+                column_idx,
+                insert_left,
+                visual_pos,
+                visual_scale,
+                source_size,
+            );
+        }
+
+        let source_rect = match position {
+            InsertPosition::NewColumn(_) => unreachable!(),
+            InsertPosition::InColumn(_, tile_idx) => {
+                let height = (source_size.h * 0.16).clamp(20., 150.);
+                let y = self.grid_insert_hint_source_y(item, tile_idx, height)?;
+                Rectangle::new(Point::from((0., y)), Size::from((source_size.w, height)))
+            }
+            InsertPosition::Floating => return None,
+        };
+
+        Some(Rectangle::new(
+            visual_pos + source_rect.loc.upscale(visual_scale),
+            source_rect.size.upscale(visual_scale),
+        ))
+    }
+
+    // ===== ported from shorin: grid_new_column_insert_hint_area =====
+    fn grid_new_column_insert_hint_area(
+        &self,
+        go: &GridOverview<W>,
+        info: &GridEntryInfo,
+        column_idx: usize,
+        insert_left: bool,
+        visual_pos: Point<f64, Logical>,
+        visual_scale: f64,
+        source_size: Size<f64, Logical>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let current_rect = Rectangle::new(visual_pos, source_size.upscale(visual_scale));
+        let left_rect = column_idx
+            .checked_sub(1)
+            .and_then(|idx| self.grid_column_group_edge_rect(go, idx, info.row, true));
+        let right_rect = self.grid_column_group_edge_rect(go, column_idx, info.row, false);
+
+        match (left_rect, right_rect) {
+            (Some(left_rect), Some(right_rect)) => {
+                let left_right = left_rect.loc.x + left_rect.size.w;
+                let gap = (right_rect.loc.x - left_right).max(0.);
+                let width = (gap + left_rect.size.w.min(right_rect.size.w) * 0.25).max(30.);
+                let center_x = (left_right + right_rect.loc.x) / 2.;
+                let top = left_rect.loc.y.min(right_rect.loc.y);
+                let bottom =
+                    (left_rect.loc.y + left_rect.size.h).max(right_rect.loc.y + right_rect.size.h);
+
+                Some(Rectangle::new(
+                    Point::from((center_x - width / 2., top)),
+                    Size::from((width, bottom - top)),
+                ))
+            }
+            (None, Some(right_rect)) => {
+                let width = (right_rect.size.w * 0.25).clamp(30., 300.);
+                Some(Rectangle::new(
+                    Point::from((right_rect.loc.x - go.layout.gap - width, right_rect.loc.y)),
+                    Size::from((width, right_rect.size.h)),
+                ))
+            }
+            (Some(left_rect), None) => {
+                let width = (left_rect.size.w * 0.25).clamp(30., 300.);
+                Some(Rectangle::new(
+                    Point::from((
+                        left_rect.loc.x + left_rect.size.w + go.layout.gap,
+                        left_rect.loc.y,
+                    )),
+                    Size::from((width, left_rect.size.h)),
+                ))
+            }
+            (None, None) => {
+                let width = (current_rect.size.w * 0.25).clamp(30., 300.);
+                let x = if insert_left {
+                    current_rect.loc.x - go.layout.gap - width
+                } else {
+                    current_rect.loc.x + current_rect.size.w + go.layout.gap
+                };
+                Some(Rectangle::new(
+                    Point::from((x, current_rect.loc.y)),
+                    Size::from((width, current_rect.size.h)),
+                ))
+            }
+        }
+    }
+
+    // ===== ported from shorin: grid_column_group_edge_rect =====
+    fn grid_column_group_edge_rect(
+        &self,
+        go: &GridOverview<W>,
+        col_idx: usize,
+        row: Option<usize>,
+        right_edge: bool,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let mut best = None;
+        for (item, info) in &go.layout.entries {
+            if item.col_idx() != Some(col_idx) || info.row != row {
+                continue;
+            }
+
+            let (pos, scale) = self.grid_item_visual_transform(go, item, info);
+            let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+            let rect = Rectangle::new(pos, source_size.upscale(scale));
+            let edge = if right_edge {
+                rect.loc.x + rect.size.w
+            } else {
+                -rect.loc.x
+            };
+
+            if best.as_ref().is_none_or(|(best_edge, _)| edge > *best_edge) {
+                best = Some((edge, rect));
+            }
+        }
+
+        best.map(|(_, rect)| rect)
+    }
+
+    // ===== ported from shorin: grid_insert_hint_source_y =====
+    fn grid_insert_hint_source_y(
+        &self,
+        item: &GridItem<W>,
+        tile_idx: usize,
+        hint_height: f64,
+    ) -> Option<f64> {
+        let preview = self.scrolling.grid_preview_with_stable_origin(item)?;
+        let mut last_bottom = 0.;
+        for preview_tile in preview.tiles {
+            let top = preview_tile.pos.y;
+            let bottom = top + preview_tile.tile.tile_size().h;
+            if tile_idx <= preview_tile.tile_idx {
+                return Some((top - hint_height / 2.).max(0.));
+            }
+            last_bottom = bottom;
+        }
+
+        Some((last_bottom - hint_height).max(0.))
     }
 
     // ===== ported from shorin: grid_in_column_tile_insert_idx =====
