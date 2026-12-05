@@ -63,5 +63,12 @@
 - **唯一允许的差异**是我们仓库架构不同导致的适配：渲染器泛型 `R: NiriRenderer`、Vulkan/HDR 栈、最小化 strip 池模型（阶段 3 才换成 placeholder）。适配只改"怎么写"，不改"做什么"。每处适配必须在代码里注明原因。
 - **先对账，后动手。** 移植一个功能前，先用 `git log` / `git show` 把 shorin 里该功能涉及的**所有**提交在**所有**共享文件（layout、monitor、workspace、scrolling、input、niri、handlers、ipc、protocols、config）里的改动逐段列出来，再逐项核对我们这边有没有。不得等用户实机撞到症状再逐个补。
 - **新增的整块文件**（如 grid_overview.rs）与它在共享文件里的**调用方/接线点**视为同一个功能，必须一起完成。函数写好了没人调用 = 没有移植。
-- 已知因简化而欠账的项，必须记入待办并最终补齐：`activate_window_from_grid` 的 saved-view 完整版（scrolling 层 `activate_window_from_grid`/`activate_column_from_grid`）、`grid_item_visible_when_closing` 的最小化区分、最小化窗口在格子里的实时预览帧回调、grid 集成测试与文档。
+- 已知因简化而欠账的项，必须记入待办并最终补齐：`activate_window_from_grid` 的 saved-view 完整版（scrolling 层 `activate_window_from_grid`/`activate_column_from_grid`）、最小化窗口在格子里的实时预览帧回调、grid 集成测试与文档。
 - 提交说明里如实写明哪些部分按 shorin 原样移植、哪些做了架构适配；不得把"部分移植"写成"完成"。
+
+### 审计记录：按铁律排除的上游死函数
+
+以下函数在 shorin 最终树里没有任何生产调用方，因此不移植，也不为了「有调用方」而接到错误的调用点：
+
+- `Layout::activate_window_silent` / `Workspace::activate_window_silent`
+- `ScrollingSpace::grid_item_visible_when_closing` 的最小化区分（只被 shorin 的一个测试调用）。`Workspace::grid_item_visible_when_closing` 在 shorin 里同样恒返回 `true`，我们与之一致，之前把它记为欠账是误记。

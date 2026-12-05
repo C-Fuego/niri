@@ -21,7 +21,7 @@ use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
 use super::focus_ring::FocusRingRenderElement;
 use super::tab_indicator::{TabIndicator, TabInfo};
 use super::scrolling::{
-    Column, ColumnWidth, ScrollDirection, ScrollingPart, ScrollingSpace,
+    Column, ColumnWidth, MoveTargets, ScrollDirection, ScrollingPart, ScrollingSpace,
     ScrollingSpaceRenderElement,
 };
 use super::shadow::Shadow;
@@ -742,6 +742,19 @@ impl<W: LayoutElement> Workspace<W> {
             self.lower_tiles_below_floating();
         }
 
+        // Placing a window next to a minimized one is impossible; e.g. a dialog can open while
+        // its parent is minimized. Fall back to automatic placement.
+        let target = match target {
+            WorkspaceAddWindowTarget::NextTo(next_to)
+                if self
+                    .windows()
+                    .any(|win| win.id() == next_to && win.is_minimized()) =>
+            {
+                WorkspaceAddWindowTarget::Auto
+            }
+            target => target,
+        };
+
         match target {
             WorkspaceAddWindowTarget::Auto => {
                 // Don't steal focus from an active fullscreen window.
@@ -752,7 +765,7 @@ impl<W: LayoutElement> Workspace<W> {
                 if is_floating && tile.window().pending_sizing_mode().is_normal() {
                     self.floating.add_tile(tile, activate);
 
-                    if activate || self.scrolling.is_empty() {
+                    if activate || self.scrolling.active_window().is_none() {
                         self.activate_floating_space();
                     }
                 } else {
@@ -794,7 +807,8 @@ impl<W: LayoutElement> Workspace<W> {
                 }
             }
             WorkspaceAddWindowTarget::NextTo(next_to) => {
-                let activate = activate.map_smart(|| self.active_window().unwrap().id() == next_to);
+                let activate = activate
+                    .map_smart(|| self.active_window().is_some_and(|win| win.id() == next_to));
 
                 let floating_has_window = self.floating.has_window(next_to);
 
@@ -822,7 +836,7 @@ impl<W: LayoutElement> Workspace<W> {
                         self.floating.add_tile(tile, activate);
                     }
 
-                    if activate || self.scrolling.is_empty() {
+                    if activate || self.scrolling.active_window().is_none() {
                         self.activate_floating_space();
                     }
                 } else if floating_has_window {
@@ -885,12 +899,12 @@ impl<W: LayoutElement> Workspace<W> {
 
     fn update_focus_floating_tiling_after_removing(&mut self, removed_from_floating: bool) {
         if removed_from_floating {
-            if self.floating.is_empty() {
+            if self.floating.active_window().is_none() {
                 self.floating_is_active = FloatingActive::No;
             }
         } else {
-            // Scrolling should remain focused if both are empty.
-            if self.scrolling.is_empty() && !self.floating.is_empty() {
+            // Scrolling should remain focused if both have no visible windows.
+            if self.scrolling.active_window().is_none() && self.floating.active_window().is_some() {
                 self.activate_floating_space();
             }
         }
@@ -898,12 +912,23 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn remove_tile(&mut self, id: &W::Id, transaction: Transaction) -> RemovedTile<W> {
         let mut from_floating = false;
-        let removed = if self.floating.has_window(id) {
+        let mut removed = if self.floating.has_window(id) {
             from_floating = true;
             self.floating.remove_tile(id)
         } else {
             self.scrolling.remove_tile(id, transaction)
         };
+
+        // A minimized window that is moved somewhere gets restored on the way. (Closing it
+        // discards the tile anyway.)
+        if removed.tile.window().is_minimized() {
+            removed.tile.window_mut().set_minimized(false);
+            removed.tile.window_mut().set_minimized_suspend_ready(false);
+            removed.tile.window_mut().set_suspended(false);
+            removed.tile.minimized_at = None;
+            // It may be fading out with the grid closing; restored, it shows right away.
+            removed.tile.ensure_alpha_animates_to_1();
+        }
 
         if let Some(output) = &self.output {
             removed.tile.window().output_leave(output);
@@ -917,6 +942,11 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn remove_active_column(&mut self) -> Option<Column<W>> {
         let from_floating = self.floating_is_active.get();
         if from_floating {
+            return None;
+        }
+
+        // A placeholder column is not interactable.
+        if self.scrolling.active_window().is_none() {
             return None;
         }
 
@@ -1185,46 +1215,104 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    /// Which columns strip moves may land on.
+    ///
+    /// The grid overview shows minimized windows as their own cells, so moves started from it have
+    /// to step over the placeholder columns they live in instead of skipping them.
+    fn move_targets(&self) -> MoveTargets {
+        if self.is_grid_overview_open() {
+            MoveTargets::AllColumns
+        } else {
+            MoveTargets::Interactive
+        }
+    }
+
+    /// The grid-focused window, when it is a minimized one.
+    ///
+    /// Such a window can never be the strip's active column, so moves of its cell go through the
+    /// placeholder reorder path and it stays minimized. The active column belongs to a different
+    /// window, so moves that cannot be expressed that way must be no-ops rather than act on it.
+    fn grid_minimized_focus(&self) -> Option<W::Id> {
+        if !self.is_grid_overview_open() {
+            return None;
+        }
+        let id = self.grid_focused_window_id()?;
+        self.has_minimized_window(&id).then_some(id)
+    }
+
     pub fn move_left(&mut self) -> bool {
+        if let Some(id) = self.grid_minimized_focus() {
+            return self
+                .scrolling
+                .move_minimized_column_in_direction(&id, ScrollDirection::Left);
+        }
         if self.floating_is_active.get() {
             self.floating.move_left();
             true
         } else {
-            self.scrolling.move_left()
+            let targets = self.move_targets();
+            self.scrolling.move_left(targets)
         }
     }
 
     pub fn move_right(&mut self) -> bool {
+        if let Some(id) = self.grid_minimized_focus() {
+            return self
+                .scrolling
+                .move_minimized_column_in_direction(&id, ScrollDirection::Right);
+        }
         if self.floating_is_active.get() {
             self.floating.move_right();
             true
         } else {
-            self.scrolling.move_right()
+            let targets = self.move_targets();
+            self.scrolling.move_right(targets)
         }
     }
 
     pub fn move_column_to_first(&mut self) {
+        if let Some(id) = self.grid_minimized_focus() {
+            self.scrolling.move_minimized_column_to(&id, 0);
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.move_column_to_first();
+        let targets = self.move_targets();
+        self.scrolling.move_column_to_first(targets);
     }
 
     pub fn move_column_to_last(&mut self) {
+        if let Some(id) = self.grid_minimized_focus() {
+            let last = self.scrolling.columns().count().saturating_sub(1);
+            self.scrolling.move_minimized_column_to(&id, last);
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.move_column_to_last();
+        let targets = self.move_targets();
+        self.scrolling.move_column_to_last(targets);
     }
 
     pub fn move_column_to_index(&mut self, index: usize) {
+        if let Some(id) = self.grid_minimized_focus() {
+            self.scrolling
+                .move_minimized_column_to(&id, index.saturating_sub(1));
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.move_column_to_index(index);
+        let targets = self.move_targets();
+        self.scrolling.move_column_to_index(index, targets);
     }
 
     pub fn move_down(&mut self) -> bool {
+        // A minimized cell is alone in its placeholder column: there is nothing to move within it.
+        if self.grid_minimized_focus().is_some() {
+            return false;
+        }
         if self.floating_is_active.get() {
             self.floating.move_down();
             true
@@ -1234,6 +1322,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn move_up(&mut self) -> bool {
+        if self.grid_minimized_focus().is_some() {
+            return false;
+        }
         if self.floating_is_active.get() {
             self.floating.move_up();
             true
@@ -1275,10 +1366,16 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn swap_window_in_direction(&mut self, direction: ScrollDirection) {
+        if let Some(id) = self.grid_minimized_focus() {
+            self.scrolling
+                .move_minimized_column_in_direction(&id, direction);
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.swap_window_in_direction(direction);
+        let targets = self.move_targets();
+        self.scrolling.swap_window_in_direction(direction, targets);
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
@@ -1670,11 +1767,11 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn switch_focus_floating_tiling(&mut self) {
-        if self.floating.is_empty() {
-            // If floating is empty, keep focus on scrolling.
+        if self.floating.active_window().is_none() {
+            // If floating has no visible windows, keep focus on scrolling.
             return;
-        } else if self.scrolling.is_empty() {
-            // If floating isn't empty but scrolling is, keep focus on floating.
+        } else if self.scrolling.active_window().is_none() {
+            // If floating has visible windows but scrolling doesn't, keep focus on floating.
             return;
         }
 
@@ -2144,6 +2241,7 @@ impl<W: LayoutElement> Workspace<W> {
             if let Some(rv) = self
                 .floating
                 .tiles_with_render_positions()
+                .filter(|(tile, _)| !tile.window().is_minimized())
                 .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
             {
                 return Some(rv);
@@ -2223,6 +2321,11 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn activate_window(&mut self, window: &W::Id) -> bool {
+        // Activating a minimized window restores it first.
+        if self.has_minimized_window(window) {
+            self.set_window_minimized(window, false);
+        }
+
         if self.floating.activate_window(window) {
             self.activate_floating_space();
             true
@@ -2235,6 +2338,11 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn activate_window_without_raising(&mut self, window: &W::Id) -> bool {
+        // A minimized window can't be activated without restoring it, and this must not restore.
+        if self.has_minimized_window(window) {
+            return false;
+        }
+
         if self.floating.activate_window_without_raising(window) {
             self.activate_floating_space();
             true
@@ -2419,19 +2527,36 @@ impl<W: LayoutElement> Workspace<W> {
         assert!(Rc::ptr_eq(&self.options, self.floating.options()));
         self.floating.verify_invariants();
 
-        if self.floating.is_empty() {
+        let floating_has_visible = self.floating.active_window().is_some();
+        let scrolling_has_visible = self.scrolling.active_window().is_some();
+        if !floating_has_visible {
             assert!(
                 !self.floating_is_active.get(),
-                "when floating is empty it must never be active"
+                "when floating has no visible windows it must never be active"
             );
-        } else if self.scrolling.is_empty() {
+        } else if !scrolling_has_visible {
             assert!(
                 self.floating_is_active.get(),
-                "when scrolling is empty but floating isn't, floating should be active"
+                "when scrolling has no visible windows but floating does, \
+                 floating should be active"
             );
         }
 
         for (tile, tile_pos, visible) in self.tiles_with_render_positions() {
+            // Minimized tiles hold a dim alpha for their grid overview thumbnail and are
+            // exempt from the visibility-related alpha invariants below.
+            if tile.window().is_minimized() {
+                assert!(
+                    tile.minimized_at.is_some(),
+                    "minimized windows must have a minimize timestamp"
+                );
+                continue;
+            }
+            assert!(
+                tile.minimized_at.is_none(),
+                "non-minimized windows must not have a minimize timestamp"
+            );
+
             if Some(tile.window().id()) != move_win_id {
                 assert_eq!(tile.interactive_move_offset, Point::from((0., 0.)));
             }
@@ -2604,7 +2729,8 @@ impl<W: LayoutElement> Workspace<W> {
             let config = self.options.animations.grid_overview_open_close.0;
             for tile in self.tiles_mut() {
                 if tile.window().is_minimized() {
-                    // TODO(07): set_suspended once minimize lands
+                    tile.window_mut().set_minimized_suspend_ready(false);
+                    tile.window_mut().set_suspended(false);
                     tile.animate_alpha(0., 1., config);
                 }
             }
@@ -2632,6 +2758,33 @@ impl<W: LayoutElement> Workspace<W> {
     ///
     /// Called on client commits. Deferring suspension to commit time makes sure the client
     /// has acked and committed the last configure before it stops rendering.
+    pub fn suspend_minimized_hidden(&mut self, id: &W::Id) {
+        if self.is_grid_overview_open() {
+            return;
+        }
+        for win in self.windows_mut() {
+            if win.id() == id && win.is_minimized() {
+                // Don't suspend until the window has actually resized to what we requested (e.g.
+                // the default-size configure when expelling out of a multi-window column).
+                // Suspending mid-resize would freeze a callback-paced client (Chromium/VS Code)
+                // before it commits the new size, leaving it stuck at the old (e.g. half) size in
+                // the grid thumbnail. Allow a small slack so clients that quantize their size
+                // (e.g. terminals sizing to whole cells) still settle and get suspended.
+                const SLACK: i32 = 8;
+                let settled = win.expected_size().is_none_or(|exp| {
+                    let cur = win.size();
+                    (exp.w - cur.w).abs() < SLACK && (exp.h - cur.h).abs() < SLACK
+                });
+                if settled {
+                    // ADAPTATION: shorin suspends the window right here. This fork arbitrates
+                    // the hint centrally in `Niri::refresh_window_states` (lock, DPMS and
+                    // screencast exemptions), so the workspace only marks the window ready and
+                    // the arbiter suspends it on the next refresh.
+                    win.set_minimized_suspend_ready(true);
+                }
+            }
+        }
+    }
 
     // ===== ported from shorin: close_grid_overview =====
     pub fn close_grid_overview(&mut self) -> bool {
@@ -3629,10 +3782,16 @@ impl<W: LayoutElement> Workspace<W> {
 
     // ===== ported from shorin: update_grid_minimized_highlights =====
     /// Sizes the highlights drawn behind the cells of minimized windows.
+    ///
+    /// Minimized windows are only ever on screen in the grid overview, where nothing else sets
+    /// them apart from normal windows. The highlight is sized in screen space so it keeps the same
+    /// thickness no matter how far the grid scales the cells down.
     fn update_grid_minimized_highlights(&mut self) {
         let config = self.options.grid_overview.minimized_highlight;
         let scale = self.scale.fractional_scale();
 
+        // Every cell is passed along, not just the minimized ones: a cell that was just restored
+        // still has a highlight fading out, and it keeps following that cell's size.
         let mut entries = Vec::new();
         if !config.off {
             if let Some(go) = &self.grid_overview {
@@ -4021,13 +4180,6 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     // ===== ported from shorin: grid_insert_position_for_item =====
-    //
-    // ADAPTATION (remove in phase 3): shorin treats a minimized cell as a placeholder column
-    // (`!col.has_visible_tiles()`) and only allows a new column on either side of it, never
-    // merging into it; its left edge is the cell's middle then. We still use the on-screen
-    // minimized strip, so no placeholder columns exist and that branch is currently unreachable.
-    // When minimization switches to the in-place placeholder model, the `is_placeholder`
-    // handling of both `Column` and `Tab` below MUST be ported verbatim.
     fn grid_insert_position_for_item(
         &self,
         item: &GridItem<W>,
@@ -4042,9 +4194,24 @@ impl<W: LayoutElement> Workspace<W> {
 
         match item {
             GridItem::Column { col_idx, .. } => {
-                if source_pos.x < edge {
+                // A minimized cell is a placeholder column. Merging a window into it would leave
+                // the minimized tile inside a visible column, which renders as a single cell, so
+                // the minimized window would lose its own cell and disappear from the grid. Only
+                // allow inserting a new column on either side of it.
+                let is_placeholder = self
+                    .scrolling
+                    .columns()
+                    .nth(*col_idx)
+                    .is_some_and(|col| !col.has_visible_tiles());
+                let left_edge = if is_placeholder {
+                    source_size.w / 2.
+                } else {
+                    edge
+                };
+
+                if source_pos.x < left_edge {
                     InsertPosition::NewColumn(*col_idx)
-                } else if source_pos.x > source_size.w - edge {
+                } else if is_placeholder || source_pos.x > source_size.w - edge {
                     InsertPosition::NewColumn(col_idx + 1)
                 } else {
                     let tile_idx = self.grid_in_column_tile_insert_idx(item, source_pos.y);
@@ -4054,7 +4221,21 @@ impl<W: LayoutElement> Workspace<W> {
             GridItem::Tab {
                 col_idx, tile_idx, ..
             } => {
-                if source_pos.x < edge {
+                // A minimized window that was alone in a tabbed column (or any minimized window
+                // with tabbed default-column-display) is a tabbed placeholder column. As above,
+                // it must never be merged into.
+                let is_placeholder = self
+                    .scrolling
+                    .columns()
+                    .nth(*col_idx)
+                    .is_some_and(|col| !col.has_visible_tiles());
+                if is_placeholder {
+                    if source_pos.x < source_size.w / 2. {
+                        InsertPosition::NewColumn(*col_idx)
+                    } else {
+                        InsertPosition::NewColumn(col_idx + 1)
+                    }
+                } else if source_pos.x < edge {
                     InsertPosition::NewColumn(*col_idx)
                 } else if source_pos.x > source_size.w - edge {
                     InsertPosition::NewColumn(col_idx + 1)
@@ -4330,20 +4511,99 @@ impl<W: LayoutElement> Workspace<W> {
         self.windows().any(|w| w.id() == id && w.is_minimized())
     }
 
+    /// Minimizes or restores a window in place.
+    pub fn set_window_minimized(&mut self, id: &W::Id, minimize: bool) -> bool {
+        // Read before the layout changes: the grid focus is resolved through the items, and
+        // minimizing shifts those underneath it.
+        let prev_grid_focus = self.grid_focused_window_id();
+
+        let in_floating = self.floating.has_window(id);
+        let changed = if in_floating {
+            self.floating.set_window_minimized(id, minimize)
+        } else {
+            self.scrolling.set_window_minimized(id, minimize)
+        };
+
+        if !changed {
+            return false;
+        }
+
+        // Restoring lifts the suspended hint right away. Suspending is deferred until the
+        // client's next commit (Layout::suspend_minimized_hidden): clients like Chromium stop
+        // rendering once suspended, which would leave the minimize configure (e.g. the
+        // default-size resize when expelling out of a multi-window column) un-acked forever.
+        if !minimize {
+            if let Some(win) = self.windows_mut().find(|win| win.id() == id) {
+                win.set_minimized_suspend_ready(false);
+                win.set_suspended(false);
+            }
+            // A restore while the grid is closing would otherwise let the thumbnail's fade-out
+            // carry on over the restored window, making it vanish and then pop back.
+            if let Some(tile) = self.tiles_mut().find(|tile| tile.window().id() == id) {
+                tile.ensure_alpha_animates_to_1();
+            }
+        }
+
+        // Keep focus on the side that still has a visible active window.
+        if minimize {
+            if in_floating && self.floating.active_window().is_none() {
+                self.floating_is_active = FloatingActive::No;
+            } else if !in_floating
+                && self.scrolling.active_window().is_none()
+                && self.floating.active_window().is_some()
+            {
+                self.activate_floating_space();
+            }
+        } else if in_floating && self.scrolling.active_window().is_none() {
+            // Restoring brought back the only visible floating window.
+            self.activate_floating_space();
+        } else if !in_floating && self.floating.active_window().is_none() {
+            self.floating_is_active = FloatingActive::No;
+        }
+
+        if self.is_grid_overview_open() {
+            if !minimize {
+                if let Some(go) = &mut self.grid_overview {
+                    go.record_restored_window(id.clone());
+                }
+            }
+
+            // Minimizing leaves the grid focus alone: the cell is still right there, only marked
+            // now, and pressing minimize again restores it. Following the strip's activation
+            // instead — which minimizing hands to some neighbor — flung the focus across the grid.
+            // Restoring focuses the restored window, as activating it from the grid does.
+            let focus = if minimize {
+                prev_grid_focus
+            } else {
+                Some(id.clone())
+            };
+            // Minimizing and restoring insert/remove a column, which animates the neighbors in the
+            // strip. Nothing of the strip is on screen while the grid is up, but the grid reads the
+            // columns' render offsets to know where a cell flies back to, so a still-running offset
+            // would send the neighbors to their pre-change spots and then drag them back. Drop
+            // those animations; the grid's own rearrange animation shows the change.
+            self.refresh_grid_overview_after_action(focus.as_ref(), true, Vec::new());
+        } else if !minimize {
+            // Restored windows appear with the open animation. With the grid overview open the
+            // grid close animation carries the window into place instead.
+            self.start_open_animation(id);
+        }
+
+        true
+    }
+
     fn grid_action_window(&self) -> Option<W::Id> {
         self.grid_focused_window_id()
             .filter(|id| self.windows().any(|w| w.id() == id))
     }
 
     // ===== ported from shorin: activate_window_from_grid =====
-    // ADAPTATION: shorin first restores a minimized window here via
-    // `Workspace::set_window_minimized`. Our fork still uses the strip-pool model for
-    // minimization (Layout::minimized + Layout::unminimize_window), so the workspace has no
-    // in-place minimize to call, and minimized windows aren't part of any workspace (hence they
-    // never become grid cells until the phase-3 placeholder model lands). Layout restores
-    // minimized windows through its own activation paths. The saved-view-offset logic below is
-    // ported in full.
     pub fn activate_window_from_grid(&mut self, window: &W::Id) -> bool {
+        // Selecting a minimized window in the grid restores it, then activates it as usual.
+        if self.has_minimized_window(window) {
+            self.set_window_minimized(window, false);
+        }
+
         let previous_window = self
             .grid_overview
             .as_ref()

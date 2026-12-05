@@ -19,6 +19,7 @@ mod grid_scroll;
 mod floating;
 mod fullscreen;
 mod layer_shell;
+mod minimized_suspend;
 mod remove_output;
 mod shader_runtime;
 mod suspended;

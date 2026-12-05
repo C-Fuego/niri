@@ -53,11 +53,8 @@ fn focusing_a_window_in_the_grid_closes_it() {
     );
 }
 
-// 阶段3（shorin in-place placeholder 最小化模型）专用用例，原样保留待阶段3启用。
-// 当前仓库仍是 spicy minimized 池模型：最小化窗口移入 Layout.minimized 池、
-// 不在任何 workspace/grid 中（无 Layout::set_window_minimized/is_window_minimized），
-// “格子里聚焦最小化占位即还原”的语义在阶段3前不存在，故 cfg 排除编译，不删用例。
-#[cfg(any())]
+// 阶段3 P2 已切换到 shorin in-place placeholder 最小化模型：最小化窗口留在 workspace 的占位
+// 列里，Layout::set_window_minimized / is_window_minimized 均已存在，原 cfg(any()) 门控解除。
 #[test]
 fn focusing_a_minimized_window_in_the_grid_restores_it() {
     let (mut f, first) = set_up();

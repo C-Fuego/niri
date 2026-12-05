@@ -2382,58 +2382,59 @@ impl State {
             Action::MinimizeWindow => {
                 let focus = self.niri.layout.focus().map(|m| m.window.clone());
                 if let Some(window) = focus {
-                    self.niri.layout.minimize_window(&window);
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    // The grid overview is where minimized windows live, so there the key doubles
+                    // as a toggle: pressing it on an already-minimized cell puts the window back
+                    // into the layout, in place, with the grid staying open on it.
+                    if self.niri.layout.is_grid_overview_open()
+                        && self.niri.layout.is_window_minimized(&window)
+                    {
+                        self.unminimize_window(&window, false);
+                    } else {
+                        self.minimize_window(&window);
+                    }
                 }
             }
             Action::MinimizeWindowById(id) => {
                 let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
                 let window = window.map(|(_, m)| m.window.clone());
                 if let Some(window) = window {
-                    self.niri.layout.minimize_window(&window);
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    self.minimize_window(&window);
                 }
             }
             Action::UnminimizeWindow => {
-                // Without an id, restore the most recently minimized window. Order by the
-                // minimize sequence number, not by the pool Vec tail (shorin input/mod.rs
-                // Action::UnminimizeWindow): the sequence survives pool reorders and stays
-                // correct once the pool is gone (stage 3 in-place placeholder model).
                 let window = self.niri.layout.last_minimized_window();
                 if let Some(window) = window {
-                    self.niri.layout.unminimize_window(&window);
-                    self.niri.layout.activate_window(&window);
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    self.unminimize_window(&window, true);
                 }
             }
             Action::UnminimizeWindowById(id) => {
                 let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
                 let window = window.map(|(_, m)| m.window.clone());
                 if let Some(window) = window {
-                    self.niri.layout.unminimize_window(&window);
-                    self.niri.layout.activate_window(&window);
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    self.unminimize_window(&window, true);
                 }
             }
             Action::ToggleWindowMinimized => {
                 let focus = self.niri.layout.focus().map(|m| m.window.clone());
                 if let Some(window) = focus {
-                    self.niri.layout.toggle_window_minimized(&window);
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    if self.niri.layout.is_window_minimized(&window) {
+                        // Restoring from inside the grid overview keeps it open on the window.
+                        let activate = !self.niri.layout.is_grid_overview_open();
+                        self.unminimize_window(&window, activate);
+                    } else {
+                        self.minimize_window(&window);
+                    }
                 }
             }
             Action::ToggleWindowMinimizedById(id) => {
                 let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
                 let window = window.map(|(_, m)| m.window.clone());
                 if let Some(window) = window {
-                    self.niri.layout.toggle_window_minimized(&window);
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    if self.niri.layout.is_window_minimized(&window) {
+                        self.unminimize_window(&window, true);
+                    } else {
+                        self.minimize_window(&window);
+                    }
                 }
             }
             Action::ToggleWindowFloating => {
@@ -3180,9 +3181,10 @@ impl State {
                                 .map(|m| m.window.clone());
 
                             if let Some(window) = window {
-                                self.niri.layout.unminimize_window(&window);
-                                self.niri.layout.activate_window(&window);
-                                self.niri.queue_redraw_all();
+                                // TRANSITION (P4): the strip stays until the user confirms its
+                                // removal; its click-restore goes through the placeholder-model
+                                // State wrapper (restore + activate).
+                                self.unminimize_window(&window, true);
                             }
 
                             self.niri.suppressed_buttons.insert(button_code);

@@ -890,30 +890,32 @@ impl XdgShellHandler for State {
     }
 
     fn minimize_request(&mut self, toplevel: ToplevelSurface) {
-        let Some((mapped, _)) = self
-            .niri
-            .layout
-            .find_window_and_output_mut(toplevel.wl_surface())
-        else {
-            // Minimizing an unmapped window doesn't mean anything: it isn't in the layout yet, and
-            // it will open unminimized. A configure is not required in response to this request.
-            return;
-        };
-
+        // We advertise the minimize wm capability, so handle the client's request for real.
+        //
+        // No configure is required in response to set_minimized, but minimizing sends one anyway
+        // for the suspended state.
+        //
         // Fullscreen games minimize themselves whenever they lose focus, which would make them
         // vanish from the layout on every window switch. The `block-minimize` window rule opts
-        // them out.
-        if mapped.is_blocking_minimize() {
-            trace!("ignoring client minimize request due to block-minimize window rule");
-            return;
+        // them out. ADAPTATION (fork-specific, user-confirmed): the rule only guards this path —
+        // the client's own set_minimized request — and not keybinds, IPC or foreign-toplevel
+        // minimization, which go through State::minimize_window directly.
+        if let Some((mapped, _)) = self
+            .niri
+            .layout
+            .find_window_and_output(toplevel.wl_surface())
+        {
+            if mapped.is_blocking_minimize() {
+                trace!("ignoring client minimize request due to block-minimize window rule");
+                return;
+            }
+
+            let window = mapped.window.clone();
+            self.minimize_window(&window);
         }
 
-        let window = mapped.window.clone();
-
-        if self.niri.layout.minimize_window(&window) {
-            // The minimized window may have had focus.
-            self.niri.queue_redraw_all();
-        }
+        // For unmapped windows the request is ignored: the initial map decides the window's state
+        // via the open-minimized window rule instead.
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {

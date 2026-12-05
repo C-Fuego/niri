@@ -225,6 +225,13 @@ const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 // should be ~1.995 seconds.
 const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
 
+/// Frame callback interval for minimized windows that are visible in the open grid overview (or
+/// waiting for their settling minimize commit), 30 fps.
+///
+/// ADAPTATION: shorin reuses the screencast picker's `PREVIEW_FRAME_INTERVAL` constant; our fork
+/// doesn't have the screencast picker, so the same interval lives here.
+const MINIMIZED_PREVIEW_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
+
 /// Parts of the seat keyboard state that get reset when its keymap is replaced.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SavedKeyboardState {
@@ -2670,6 +2677,70 @@ impl State {
         });
     }
 
+    /// Minimizes a window, playing the window-close animation for the disappearing tile.
+    ///
+    /// Ported from shorin (src/niri.rs State::minimize_window): the state-layer wrapper pairs
+    /// the layout's placeholder minimize with an unmap snapshot and a close animation, so the
+    /// tile visually "closes" into its workspace's placeholder cell.
+    pub fn minimize_window(&mut self, window: &Window) {
+        if self.niri.layout.is_window_minimized(window) {
+            return;
+        }
+
+        let surface = window.toplevel().expect("no X11 support").wl_surface();
+        let Some((_, output)) = self.niri.layout.find_window_and_output(surface) else {
+            return;
+        };
+        let output = output.cloned();
+
+        // Play the window-close animation for the disappearing window; the layout handles the
+        // neighbors sliding in.
+        self.store_unmap_snapshot(window, output.as_ref());
+
+        let transaction = crate::utils::transaction::Transaction::new();
+        let blocker = transaction.blocker();
+        crate::with_primary_renderer_any!(self.backend, |renderer| {
+            self.niri
+                .layout
+                .start_close_animation_for_window(renderer, window, blocker);
+        });
+
+        let active_window = self.niri.layout.focus().map(|m| &m.window);
+        let was_active = active_window == Some(window);
+
+        self.niri.layout.set_window_minimized(window, true);
+
+        // ADAPTATION: our Transaction::register_deadline_timer also takes the display handle.
+        if !transaction.is_last() {
+            transaction
+                .register_deadline_timer(&self.niri.event_loop, &self.niri.display_handle);
+        }
+
+        if was_active {
+            self.maybe_warp_cursor_to_focus();
+        }
+
+        // FIXME: granular.
+        self.niri.queue_redraw_all();
+    }
+
+    /// Restores a minimized window, optionally focusing it.
+    pub fn unminimize_window(&mut self, window: &Window, activate: bool) {
+        if !self.niri.layout.is_window_minimized(window) {
+            return;
+        }
+
+        self.niri.layout.unminimize_window(window, activate);
+
+        if activate {
+            self.niri.layer_shell_on_demand_focus = None;
+            self.maybe_warp_cursor_to_focus();
+        }
+
+        // FIXME: granular.
+        self.niri.queue_redraw_all();
+    }
+
     #[cfg(not(feature = "xdp-gnome-screencast"))]
     pub fn set_dynamic_cast_target(&mut self, _target: CastTarget) {}
 
@@ -5100,6 +5171,16 @@ impl Niri {
         let is_locked = self.is_locked();
         let suspend_all = is_locked || !self.monitors_active;
 
+        // Outputs whose grid overview is open: minimized windows are visible there as live
+        // preview cells, so an output cast of such an output must keep them streaming.
+        #[cfg(feature = "xdp-gnome-screencast")]
+        let grid_preview_outputs: Vec<Output> = self
+            .layout
+            .outputs()
+            .filter(|output| self.layout.is_grid_overview_open_on(output))
+            .cloned()
+            .collect();
+
         #[cfg(feature = "xdp-gnome-screencast")]
         let casts = &self.casting.casts;
 
@@ -5107,17 +5188,35 @@ impl Niri {
         self.layout.with_windows_mut(|mapped, _output| {
             mapped.update_tiled_state(config.prefer_no_csd);
 
-            // Minimized windows aren't rendered anywhere, so let them stop drawing. A window cast
-            // still exempts them below, same as for a locked screen.
+            // A minimized window stops drawing once its workspace marked it settled
+            // (Workspace::suspend_minimized_hidden) — that is, it has caught up with its
+            // minimize configures and the grid overview is not showing its live preview.
+            // A minimized window that has not had its settling commit yet stays unsuspended
+            // (callback-paced clients like Chromium would otherwise never commit the resize),
+            // and so does one that is currently showing in the grid.
+            //
+            // ADAPTATION: shorin's workspace sets the suspended hint itself. Here the workspace
+            // only marks the readiness bit and this arbiter decides, so lock, DPMS and
+            // screencast exemptions below can override it.
             #[allow(unused_mut)]
-            let mut suspended = suspend_all || mapped.is_minimized();
+            let mut suspended =
+                suspend_all || (mapped.is_minimized() && mapped.minimized_suspend_ready());
             #[cfg(feature = "xdp-gnome-screencast")]
             if suspended {
                 let id = mapped.id().get();
                 let exempt = casts.iter().any(|cast| match &cast.target {
                     CastTarget::Window { id: cast_id } => *cast_id == id,
                     CastTarget::Output { output: weak, .. } => {
-                        !is_locked && _output.is_some_and(|o| weak == &o.downgrade())
+                        !is_locked
+                            && _output.is_some_and(|o| {
+                                weak == &o.downgrade()
+                                    // A minimized window shows in an output cast only as a grid
+                                    // overview cell, so keep it streaming only while the grid
+                                    // overview is actually open on that output. Other windows
+                                    // keep the old exemption unchanged.
+                                    && (!mapped.is_minimized()
+                                        || grid_preview_outputs.contains(o))
+                            })
                     }
                     CastTarget::Nothing => false,
                 });
@@ -6288,6 +6387,7 @@ impl Niri {
     pub fn send_frame_callbacks(&mut self, output: &Output) {
         let _span = tracy_client::span!("Niri::send_frame_callbacks");
 
+        let mindbg = std::env::var_os("NIRI_MINDBG").is_some();
         let state = self.output_state.get(output).unwrap();
         let sequence = state.frame_callback_sequence;
 
@@ -6326,7 +6426,44 @@ impl Niri {
 
         let frame_callback_time = get_monotonic_time();
 
+        // While the grid overview is open, minimized windows show live previews in it, so they
+        // need frame callbacks despite not being part of the output's scanout.
+        //
+        // ADAPTATION: shorin has no lock/DPMS check here (its grid cannot be on screen while the
+        // session is locked and it has no monitors-off state to worry about). Our fork suspends
+        // windows under lock/DPMS centrally, so guard the preview branch with the same conditions
+        // to keep it from bypassing that suspension.
+        let minimized_grid_previews = !self.is_locked()
+            && self.monitors_active
+            && self.layout.is_grid_overview_open_on(output);
+
         for mapped in self.layout.windows_for_output_mut(output) {
+            // Fast-track callbacks also flow to minimized windows that haven't been suspended
+            // yet: their client may still be responding to the minimize configure (e.g. the
+            // default-size resize when expelling out of a multi-window column), and
+            // callback-paced clients like Chromium won't commit it on idle throttling alone.
+            // The commit suspends them (suspend_minimized_hidden), dropping them back to the
+            // regular throttling.
+            if mapped.is_minimized() && (minimized_grid_previews || !mapped.is_suspended()) {
+                if mindbg {
+                    debug!(
+                        target: "niri::mindbg",
+                        "frame->min id={:?} out={} suspended={} grid_preview={} size={:?}",
+                        mapped.id(),
+                        output.name(),
+                        mapped.is_suspended(),
+                        minimized_grid_previews,
+                        mapped.window.geometry().size,
+                    );
+                }
+                mapped.send_frame(
+                    output,
+                    frame_callback_time,
+                    Some(MINIMIZED_PREVIEW_FRAME_INTERVAL),
+                    |_, _| None,
+                );
+                continue;
+            }
             mapped.send_frame(
                 output,
                 frame_callback_time,

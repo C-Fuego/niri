@@ -96,8 +96,21 @@ pub struct Mapped {
     /// Whether this window is floating.
     is_floating: bool,
 
-    /// Whether this window is minimized, i.e. held outside the layout.
+    /// Whether this window is minimized.
     is_minimized: bool,
+
+    /// Whether we're currently sending the suspended state to this window.
+    is_suspended: bool,
+
+    /// Whether a hidden minimized window has caught up enough to be suspended.
+    ///
+    /// ADAPTATION: shorin sets the xdg-toplevel suspended state directly from `Workspace`. Our
+    /// lock/DPMS/screencast arbitration in `Niri::refresh_window_states` owns the final state, so
+    /// this separate readiness bit tells that arbitration when minimization may contribute to it.
+    /// It is cleared when minimizing or restoring, and when the grid opens for live previews. Only
+    /// `Workspace::suspend_minimized_hidden` sets it, after a caught-up commit from a genuinely
+    /// hidden window whose committed and expected sizes differ by less than 8 logical pixels.
+    minimized_suspend_ready: bool,
 
     /// Whether this window is a target of a window cast.
     is_window_cast_target: bool,
@@ -296,6 +309,8 @@ impl Mapped {
             is_active_in_column: true,
             is_floating: false,
             is_minimized: false,
+            is_suspended: false,
+            minimized_suspend_ready: false,
             is_window_cast_target: false,
             #[cfg(feature = "agent")]
             agent_cursor: None,
@@ -390,6 +405,18 @@ impl Mapped {
 
     pub fn is_minimized(&self) -> bool {
         self.is_minimized
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.is_suspended
+    }
+
+    pub fn minimized_suspend_ready(&self) -> bool {
+        self.minimized_suspend_ready
+    }
+
+    pub fn set_minimized_suspend_ready(&mut self, ready: bool) {
+        self.minimized_suspend_ready = ready;
     }
 
     /// Whether the window is fullscreen, i.e. filling its whole output.
@@ -621,20 +648,6 @@ impl Mapped {
 
     pub fn update_tiled_state(&self, prefer_no_csd: bool) {
         update_tiled_state(self.toplevel(), prefer_no_csd, self.rules.tiled_state);
-    }
-
-    /// Sets the pending xdg-toplevel suspended state.
-    ///
-    /// Smithay drops the state for clients below xdg_wm_base v6. The configure is sent by the
-    /// regular refresh machinery, which dedups unchanged state.
-    pub fn set_suspended(&self, suspended: bool) {
-        self.toplevel().with_pending_state(|state| {
-            if suspended {
-                state.states.set(xdg_toplevel::State::Suspended);
-            } else {
-                state.states.unset(xdg_toplevel::State::Suspended);
-            }
-        });
     }
 
     pub fn is_windowed_fullscreen(&self) -> bool {
@@ -1057,20 +1070,49 @@ impl LayoutElement for Mapped {
     }
 
     fn set_minimized(&mut self, minimized: bool) {
-        if self.is_minimized == minimized {
-            return;
-        }
-
+        let changed = self.is_minimized != minimized;
         self.is_minimized = minimized;
-        self.need_to_recompute_rules = true;
+        self.need_to_recompute_rules |= changed;
 
-        // A minimized window is not visible anywhere, so let it stop rendering. This mirrors what
-        // we do for windows hidden by a screen lock or by DPMS.
-        self.set_suspended(minimized);
+        if changed {
+            // ADAPTATION: suspension is arbitrated centrally in our fork. Entering minimized and
+            // restoring both invalidate the previous commit's readiness; a hidden minimized window
+            // becomes ready again only through `Workspace::suspend_minimized_hidden`.
+            self.minimized_suspend_ready = false;
+        }
     }
 
     fn is_minimized(&self) -> bool {
         self.is_minimized
+    }
+
+    // ADAPTATION: `Workspace<W: LayoutElement>` must reach this state through the trait; forward
+    // to the concrete accessors used by our central suspend arbitration.
+    fn minimized_suspend_ready(&self) -> bool {
+        Mapped::minimized_suspend_ready(self)
+    }
+
+    fn set_minimized_suspend_ready(&mut self, ready: bool) {
+        Mapped::set_minimized_suspend_ready(self, ready);
+    }
+
+    /// Sets the pending xdg-toplevel suspended state.
+    ///
+    /// Smithay drops the state for clients below xdg_wm_base v6. The configure is sent by the
+    /// regular refresh machinery, which dedups unchanged state.
+    fn set_suspended(&mut self, suspended: bool) {
+        if self.is_suspended == suspended {
+            return;
+        }
+        self.is_suspended = suspended;
+
+        self.toplevel().with_pending_state(|state| {
+            if suspended {
+                state.states.set(xdg_toplevel::State::Suspended);
+            } else {
+                state.states.unset(xdg_toplevel::State::Suspended);
+            }
+        });
     }
 
     fn is_blocking_minimize(&self) -> bool {

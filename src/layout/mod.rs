@@ -248,9 +248,34 @@ pub trait LayoutElement {
     fn set_activated(&mut self, active: bool);
     fn set_active_in_column(&mut self, active: bool);
     fn set_floating(&mut self, floating: bool);
-    /// Sets whether the element is minimized (taken out of the layout).
+    /// Sets whether the element is minimized.
+    ///
+    /// In the placeholder model the element stays in its workspace; the workspace keeps its own
+    /// placeholder cell and the grid overview shows it.
     fn set_minimized(&mut self, minimized: bool);
     fn is_minimized(&self) -> bool;
+
+    /// Sets the xdg-toplevel suspended state hint on the window.
+    ///
+    /// Minimized windows are suspended so that clients stop rendering; the hint is lifted while
+    /// the grid overview shows their live preview.
+    fn set_suspended(&mut self, suspended: bool) {
+        let _ = suspended;
+    }
+
+    /// Whether a hidden minimized window has caught up with its configure and may be suspended.
+    ///
+    /// ADAPTATION: shorin's Workspace decides the suspended hint itself. This fork arbitrates the
+    /// hint centrally in `Niri::refresh_window_states` (lock, DPMS and screencasts), so the
+    /// workspace only marks readiness here and the arbiter decides.
+    fn minimized_suspend_ready(&self) -> bool {
+        false
+    }
+
+    fn set_minimized_suspend_ready(&mut self, ready: bool) {
+        let _ = ready;
+    }
+
     /// Whether a `block-minimize` window rule prevents the client from minimizing itself.
     fn is_blocking_minimize(&self) -> bool;
     fn set_bounds(&self, bounds: Size<i32, Logical>);
@@ -370,13 +395,6 @@ pub struct Layout<W: LayoutElement> {
     last_active_workspace_id: HashMap<String, WorkspaceId>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
-    /// Windows that are minimized, and therefore not part of any workspace.
-    ///
-    /// Minimized windows keep their tile so that restoring them preserves the size and the
-    /// floating state they had. They are not rendered and do not receive frame callbacks, but they
-    /// are still found by the `find_window_*` methods, since the client is very much alive and
-    /// keeps committing to its surfaces.
-    minimized: Vec<MinimizedTile<W>>,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
     /// Clock for driving animations.
@@ -537,24 +555,6 @@ pub struct RemovedTile<W: LayoutElement> {
     is_full_width: bool,
     /// Whether the tile was floating.
     is_floating: bool,
-}
-
-/// A window that was minimized out of the layout.
-#[derive(Debug)]
-pub struct MinimizedTile<W: LayoutElement> {
-    /// The tile, kept intact so that restoring preserves size and floating state.
-    tile: Tile<W>,
-    /// Width of the column the tile was in.
-    width: ColumnWidth,
-    /// Whether the column the tile was in was full-width.
-    is_full_width: bool,
-    /// Whether the tile was floating.
-    is_floating: bool,
-    /// Workspace the tile was on, so that it can be restored there.
-    ///
-    /// The workspace may be gone by the time the window is restored, in which case we fall back to
-    /// the active workspace.
-    workspace_id: WorkspaceId,
 }
 
 /// Whether to activate a newly added window.
@@ -788,7 +788,6 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
-            minimized: Vec::new(),
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
@@ -816,7 +815,6 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
-            minimized: Vec::new(),
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
@@ -1240,22 +1238,6 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         transaction: Transaction,
     ) -> Option<RemovedTile<W>> {
-        // A minimized window is not in any workspace, but it can still be closed by the client or
-        // by the user, so it has to be removable.
-        if let Some(idx) = self
-            .minimized
-            .iter()
-            .position(|min| min.tile.window().id() == window)
-        {
-            let min = self.minimized.remove(idx);
-            return Some(RemovedTile {
-                tile: min.tile,
-                width: min.width,
-                is_full_width: min.is_full_width,
-                is_floating: min.is_floating,
-            });
-        }
-
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting { window_id, .. } => {
@@ -1373,167 +1355,73 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
-    /// Minimizes a window, taking it out of its workspace and into the minimized pool.
+    /// Whether this window is minimized and currently invisible (its workspace's grid overview is
+    /// closed, so not even a thumbnail of it is on screen).
+    pub fn is_window_minimized_hidden(&self, id: &W::Id) -> bool {
+        self.workspaces()
+            .any(|(_, _, ws)| !ws.is_grid_overview_open() && ws.has_minimized_window(id))
+    }
+
+    /// Marks a hidden minimized window as suspended, on client commit.
     ///
-    /// Returns `true` if the window was in the layout and got minimized. Windows that are already
-    /// minimized, or that aren't in the layout at all, return `false`.
-    pub fn minimize_window(&mut self, window: &W::Id) -> bool {
-        if self.is_window_minimized(window) {
-            return false;
+    /// Suspension is deferred to commit time so that the configure from a minimize (e.g. the
+    /// default-size resize when expelling out of a multi-window column) gets acked and
+    /// committed before the client stops rendering.
+    pub fn suspend_minimized_hidden(&mut self, id: &W::Id) {
+        for ws in self.workspaces_mut() {
+            ws.suspend_minimized_hidden(id);
+        }
+    }
+
+    pub fn set_window_minimized(&mut self, id: &W::Id, minimize: bool) {
+        // Can't minimize a window that is being interactively moved (including a move that
+        // hasn't crossed the drag threshold yet).
+        match &self.interactive_move {
+            Some(InteractiveMoveState::Moving(move_)) if move_.tile.window().id() == id => {
+                return;
+            }
+            Some(InteractiveMoveState::Starting { window_id, .. }) if window_id == id => {
+                return;
+            }
+            _ => {}
         }
 
-        // Remember the workspace before removing, since removing can delete an empty workspace.
-        let Some(workspace_id) = self
-            .workspaces()
-            .find(|(_, _, ws)| ws.has_window(window))
-            .map(|(_, _, ws)| ws.id())
-        else {
-            // The window may be mid-interactive-move, in which case it has no workspace. Fall back
-            // to the active one so that restoring still has somewhere sensible to go.
-            let Some(ws) = self.active_workspace() else {
-                return false;
-            };
-            let workspace_id = ws.id();
-            return self.minimize_window_to(window, workspace_id);
-        };
-
-        self.minimize_window_to(window, workspace_id)
+        for ws in self.workspaces_mut() {
+            if ws.has_window(id) {
+                ws.set_window_minimized(id, minimize);
+                return;
+            }
+        }
     }
 
-    fn minimize_window_to(&mut self, window: &W::Id, workspace_id: WorkspaceId) -> bool {
-        let Some(removed) = self.remove_window(window, Transaction::new()) else {
-            return false;
-        };
-
-        let RemovedTile {
-            mut tile,
-            width,
-            is_full_width,
-            is_floating,
-        } = removed;
-
-        tile.stop_move_animations();
-
-        let win = tile.window_mut();
-        win.set_activated(false);
-        win.set_minimized(true);
-        win.send_pending_configure();
-
-        // Stamp the most-recently-minimized ordering sequence (shorin tile.rs next_minimize_seq).
-        // shorin stamps it at each minimize site (scrolling/floating set_window_minimized); in the
-        // pool model every minimize funnels through this single entry, so stamping here covers all
-        // of them. It is cleared in unminimize_window(); closing a minimized window drops the tile
-        // together with the sequence. ADAPTATION: stage 3 P2 (in-place placeholder) moves this back
-        // to the per-workspace minimize sites.
-        tile.minimized_at = Some(tile::next_minimize_seq());
-
-        self.minimized.push(MinimizedTile {
-            tile,
-            width,
-            is_full_width,
-            is_floating,
-            workspace_id,
-        });
-
-        true
+    pub fn toggle_window_minimized(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            self.unminimize_window(id, true);
+        } else {
+            self.set_window_minimized(id, true);
+        }
     }
 
-    /// Restores a minimized window, putting it back on its original workspace and activating it.
-    ///
-    /// Returns the output the window was restored to, if any.
-    pub fn unminimize_window(&mut self, window: &W::Id) -> Option<&Output> {
-        let idx = self
-            .minimized
-            .iter()
-            .position(|min| min.tile.window().id() == window)?;
-
-        let MinimizedTile {
-            mut tile,
-            width,
-            is_full_width,
-            is_floating,
-            workspace_id,
-        } = self.minimized.remove(idx);
-
-        tile.window_mut().set_minimized(false);
-        tile.minimized_at = None;
-
-        match &mut self.monitor_set {
-            MonitorSet::Normal {
-                monitors,
-                active_monitor_idx,
-                ..
-            } => {
-                // Restore to the original workspace if it's still around, otherwise to the active
-                // monitor.
-                let (mon_idx, target) = match monitors
-                    .iter()
-                    .position(|mon| mon.workspaces.iter().any(|ws| ws.id() == workspace_id))
-                {
-                    Some(mon_idx) => (
-                        mon_idx,
-                        MonitorAddWindowTarget::Workspace {
-                            id: workspace_id,
-                            column_idx: None,
-                        },
-                    ),
-                    None => (*active_monitor_idx, MonitorAddWindowTarget::Auto),
-                };
-
-                let mon = &mut monitors[mon_idx];
-                mon.add_tile(
-                    tile,
-                    target,
-                    ActivateWindow::Yes,
-                    true,
-                    width,
-                    is_full_width,
-                    is_floating,
-                    None,
-                );
-
-                *active_monitor_idx = mon_idx;
-                Some(&monitors[mon_idx].output)
-            }
-            MonitorSet::NoOutputs { workspaces } => {
-                let ws_idx = workspaces
-                    .iter()
-                    .position(|ws| ws.id() == workspace_id)
-                    .unwrap_or(0);
-
-                if workspaces.is_empty() {
-                    workspaces.push(Workspace::new_no_outputs(
-                        self.clock.clone(),
-                        self.options.clone(),
-                    ));
-                }
-
-                workspaces[ws_idx].add_tile(
-                    tile,
-                    WorkspaceAddWindowTarget::Auto,
-                    ActivateWindow::Yes,
-                    width,
-                    is_full_width,
-                    is_floating,
-                    None,
-                );
-
-                None
-            }
+    /// Restores a minimized window, optionally focusing it (switching the active monitor and
+    /// workspace if necessary).
+    pub fn unminimize_window(&mut self, id: &W::Id, activate: bool) {
+        if activate {
+            // Activation restores minimized windows on its way.
+            self.activate_window(id);
+        } else {
+            self.set_window_minimized(id, false);
         }
     }
 
     /// Id of the most recently minimized window across all workspaces.
-    ///
-    /// ADAPTATION (pool model): shorin scans the workspace tiles for `minimized_at`; here minimized
-    /// tiles live in the `minimized` pool (their `Tile` carries the sequence number), so the scan
-    /// runs over the pool. Stage 3 P2 (in-place placeholder) switches back to the workspace scan.
     pub fn last_minimized_window(&self) -> Option<W::Id> {
         let mut best: Option<(W::Id, u64)> = None;
-        for min in &self.minimized {
-            if let Some(at) = min.tile.minimized_at {
-                if best.as_ref().is_none_or(|(_, best_at)| at > *best_at) {
-                    best = Some((min.tile.window().id().clone(), at));
+        for (_, _, ws) in self.workspaces() {
+            for tile in ws.tiles() {
+                if let Some(at) = tile.minimized_at {
+                    if best.as_ref().is_none_or(|(_, best_at)| at > *best_at) {
+                        best = Some((tile.window().id().clone(), at));
+                    }
                 }
             }
         }
@@ -1541,25 +1429,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Restores the most recently minimized window.
-    ///
-    /// Ported from shorin for parity; there it is driven by the layout tests (the input
-    /// `Action::UnminimizeWindow` calls [`Self::last_minimized_window`] and the per-window
-    /// unminimize path, same as here).
     pub fn unminimize_last_window(&mut self) {
         if let Some(id) = self.last_minimized_window() {
-            // ADAPTATION: shorin calls the two-param `unminimize_window(&id, true)` (activate);
-            // our pool-model `unminimize_window` still takes one param and always activates.
-            // Stage 3 P2 changes this to the two-param signature.
-            self.unminimize_window(&id);
-        }
-    }
-
-    /// Minimizes the window if it isn't minimized, restores it if it is.
-    pub fn toggle_window_minimized(&mut self, window: &W::Id) {
-        if self.is_window_minimized(window) {
-            self.unminimize_window(window);
-        } else {
-            self.minimize_window(window);
+            self.unminimize_window(&id, true);
         }
     }
 
@@ -1724,14 +1596,6 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        // Minimized windows are not on any output, but they must remain findable, since the client
-        // is still alive and we still need to answer its requests.
-        for min in &self.minimized {
-            if min.tile.window().is_wl_surface(wl_surface) {
-                return Some((min.tile.window(), None));
-            }
-        }
-
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -1761,12 +1625,6 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().is_wl_surface(wl_surface) {
                 return Some((move_.tile.window_mut(), Some(&move_.output)));
-            }
-        }
-
-        for min in &mut self.minimized {
-            if min.tile.window().is_wl_surface(wl_surface) {
-                return Some((min.tile.window_mut(), None));
             }
         }
 
@@ -1826,17 +1684,6 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        // A minimized window is in no workspace, but it can still have popups: XWayland apps in
-        // particular keep creating and repositioning them while minimized. Constrain those to the
-        // window's own size; they aren't visible anyway.
-        if let Some(min) = self
-            .minimized
-            .iter()
-            .find(|min| min.tile.window().id() == window)
-        {
-            return Rectangle::from_size(min.tile.window_size());
-        }
-
         self.workspaces()
             .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
             .unwrap_or_else(|| {
@@ -1893,16 +1740,15 @@ impl<W: LayoutElement> Layout<W> {
             return true;
         };
 
-        // Minimized windows are in no workspace. They can't be under the pointer either, but don't
-        // panic if we somehow get asked about one.
-        let Some((mon, ws_idx)) = monitors.iter().find_map(|mon| {
-            mon.workspaces
-                .iter()
-                .position(|ws| ws.has_window(window))
-                .map(|ws_idx| (mon, ws_idx))
-        }) else {
-            return true;
-        };
+        let (mon, ws_idx) = monitors
+            .iter()
+            .find_map(|mon| {
+                mon.workspaces
+                    .iter()
+                    .position(|ws| ws.has_window(window))
+                    .map(|ws_idx| (mon, ws_idx))
+            })
+            .unwrap();
 
         // During a gesture, focus-follows-mouse does not cause any unintended workspace switches.
         if let Some(WorkspaceSwitch::Gesture(_)) = mon.workspace_switch {
@@ -1918,15 +1764,6 @@ impl<W: LayoutElement> Layout<W> {
                 return;
             }
         }
-
-        // Activating a minimized window restores it. Docks and taskbars ask to activate a window
-        // to bring it up, and there's no separate unminimize request in most of the paths that
-        // land here (niri IPC FocusWindow, xdg-activation, ext-workspace), so without this a dock
-        // click on a minimized window would silently do nothing.
-        //
-        // Note that focus-follows-mouse goes through activate_window_without_raising() instead,
-        // which deliberately does not restore: a minimized window is never under the pointer.
-        self.unminimize_window(window);
 
         let MonitorSet::Normal {
             monitors,
@@ -2349,13 +2186,6 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window(), Some(&move_.output), None, layout);
         }
 
-        // Minimized windows still need to show up over IPC, so that taskbars can list them and
-        // offer to restore them.
-        for min in &self.minimized {
-            let layout = min.tile.ipc_layout_template();
-            f(min.tile.window(), None, Some(min.workspace_id), layout);
-        }
-
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -2379,10 +2209,6 @@ impl<W: LayoutElement> Layout<W> {
     pub fn with_windows_mut(&mut self, mut f: impl FnMut(&mut W, Option<&Output>)) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             f(move_.tile.window_mut(), Some(&move_.output));
-        }
-
-        for min in &mut self.minimized {
-            f(min.tile.window_mut(), None);
         }
 
         match &mut self.monitor_set {
@@ -3433,6 +3259,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn center_window(&mut self, id: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = id {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
@@ -3440,11 +3272,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            // A minimized window is in no workspace, so there is nothing to position.
-            let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) else {
-                return;
-            };
-            Some(ws)
+            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -3590,41 +3418,6 @@ impl<W: LayoutElement> Layout<W> {
         use approx::assert_abs_diff_eq;
 
         let zoom = self.overview_zoom();
-
-        // A minimized window must be in the pool exactly once, must not also be in a workspace,
-        // and must agree with its own minimized flag.
-        for (idx, min) in self.minimized.iter().enumerate() {
-            let win = min.tile.window();
-            assert_eq!(self.clock, min.tile.clock);
-            assert!(
-                win.is_minimized(),
-                "a window in the minimized pool must have its minimized flag set"
-            );
-
-            let dupes = self
-                .minimized
-                .iter()
-                .enumerate()
-                .any(|(other, m)| other != idx && m.tile.window().id() == win.id());
-            assert!(!dupes, "a window must not be in the minimized pool twice");
-
-            let in_workspace = self.workspaces().any(|(_, _, ws)| ws.has_window(win.id()));
-            assert!(
-                !in_workspace,
-                "a minimized window must not also be in a workspace"
-            );
-
-            min.tile.verify_invariants();
-        }
-
-        for (_, _, ws) in self.workspaces() {
-            for win in ws.windows() {
-                assert!(
-                    !win.is_minimized(),
-                    "a window in a workspace must not have its minimized flag set"
-                );
-            }
-        }
 
         let mut move_win_id = None;
         if let Some(state) = &self.interactive_move {
@@ -4271,6 +4064,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -4294,6 +4093,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -4341,6 +4146,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -4364,6 +4175,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -4387,6 +4204,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -4562,6 +4385,12 @@ impl<W: LayoutElement> Layout<W> {
         y: PositionChange,
         animate: bool,
     ) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = id {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
@@ -4569,11 +4398,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            // A minimized window is in no workspace, so there is nothing to position.
-            let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) else {
-                return;
-            };
-            Some(ws)
+            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -4869,6 +4694,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_fullscreen(&mut self, id: &W::Id, is_fullscreen: bool) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         // Check if this is a request to unset the windowed fullscreen state.
         if !is_fullscreen {
             let mut handled = false;
@@ -4900,6 +4728,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_fullscreen(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return;
@@ -4917,6 +4748,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_windowed_fullscreen(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
         if window.pending_sizing_mode().is_fullscreen() {
             // Remove the real fullscreen.
@@ -4937,6 +4771,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_maximized(&mut self, id: &W::Id, maximize: bool) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return;
@@ -4954,6 +4791,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_maximized(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return;
@@ -5288,6 +5128,11 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         start_pos_within_output: Point<f64, Logical>,
     ) -> bool {
+        // Grabbing a minimized window (possible in the grid overview) restores and activates
+        // it first.
+        if self.is_window_minimized(&window_id) {
+            self.set_window_minimized(&window_id, false);
+        }
         if self.interactive_move.is_some() {
             return false;
         }
@@ -5995,6 +5840,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+        // Minimized windows have no on-screen presence to interact with.
+        if self.is_window_minimized(&window) {
+            return false;
+        }
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -6482,16 +6331,6 @@ impl<W: LayoutElement> Layout<W> {
             ongoing_scrolling_dnd.get_or_insert(!move_.is_floating);
         }
 
-        // Minimized windows are not in any workspace, so nothing else will refresh them. They must
-        // still get their pending configures sent, or a client waiting on one would hang forever.
-        for min in &mut self.minimized {
-            let win = min.tile.window_mut();
-            win.set_activated(false);
-            win.set_interactive_resize(None);
-            win.send_pending_configure();
-            win.refresh();
-        }
-
         if let Some(InteractiveMoveState::Starting { window_id, .. }) = &self.interactive_move {
             ongoing_scrolling_dnd.get_or_insert_with(|| {
                 let (_, _, ws) = self
@@ -6607,13 +6446,11 @@ impl<W: LayoutElement> Layout<W> {
             .map(|move_| (self.monitor_for_output(&move_.output), move_.tile.window()))
             .into_iter();
 
-        let minimized = self.minimized.iter().map(|min| (None, min.tile.window()));
-
         let rest = self
             .workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
 
-        moving_window.chain(minimized).chain(rest)
+        moving_window.chain(rest)
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
@@ -6622,14 +6459,23 @@ impl<W: LayoutElement> Layout<W> {
 
     /// Whether the window is currently minimized.
     pub fn is_window_minimized(&self, window: &W::Id) -> bool {
-        self.minimized
-            .iter()
-            .any(|min| min.tile.window().id() == window)
+        self.windows()
+            .any(|(_, win)| win.id() == window && win.is_minimized())
     }
 
     /// Iterates over the currently minimized windows, most recently minimized last.
+    ///
+    /// TRANSITION (P4): the minimized-strip still consumes this for its thumbnails and click
+    /// restore. In the placeholder model minimized tiles live in their workspaces, so collect
+    /// them here and sort by the `minimized_at` sequence; removed together with the strip in P4.
     pub fn minimized_windows(&self) -> impl Iterator<Item = &W> + '_ {
-        self.minimized.iter().map(|min| min.tile.window())
+        let mut tiles: Vec<(u64, &Tile<W>)> = self
+            .workspaces()
+            .flat_map(|(_, _, ws)| ws.tiles())
+            .filter_map(|tile| tile.minimized_at.map(|at| (at, tile)))
+            .collect();
+        tiles.sort_by_key(|(at, _)| *at);
+        tiles.into_iter().map(|(_, tile)| tile.window())
     }
 
     pub fn is_overview_open(&self) -> bool {
