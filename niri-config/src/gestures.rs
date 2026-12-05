@@ -318,3 +318,85 @@ where
 }
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn parse_hot_corners(text: &str) -> HotCorners {
+        let part: GesturesPart = knuffel::parse("test.kdl", text)
+            .map_err(miette::Report::new)
+            .unwrap();
+        part.hot_corners.unwrap()
+    }
+
+    #[test]
+    fn hot_corner_without_action_defaults_to_overview() {
+        let hot_corners = parse_hot_corners(
+            r#"
+            hot-corners {
+                top-left
+            }
+            "#,
+        );
+
+        assert_eq!(hot_corners.top_left, Some(HotCornerAction::Overview));
+        assert_eq!(hot_corners.bottom_left, None);
+    }
+
+    #[test]
+    fn hot_corner_can_bind_grid_overview_with_child_action() {
+        let hot_corners = parse_hot_corners(
+            r#"
+            hot-corners {
+                bottom-left { grid-overview; }
+            }
+            "#,
+        );
+
+        assert_eq!(hot_corners.top_left, None);
+        assert_eq!(hot_corners.bottom_left, Some(HotCornerAction::GridOverview));
+    }
+
+    #[test]
+    fn hot_corner_can_bind_grid_overview_with_string_argument() {
+        let hot_corners = parse_hot_corners(
+            r#"
+            hot-corners {
+                bottom-left "grid-overview"
+            }
+            "#,
+        );
+
+        assert_eq!(hot_corners.top_left, None);
+        assert_eq!(hot_corners.bottom_left, Some(HotCornerAction::GridOverview));
+    }
+
+    #[test]
+    fn hot_corner_defaults_to_top_left_and_bottom_left() {
+        let hot_corners = HotCorners::default().with_default_corners();
+
+        assert_eq!(hot_corners.top_left, Some(HotCornerAction::Overview));
+        assert_eq!(hot_corners.top_right, None);
+        assert_eq!(hot_corners.bottom_left, Some(HotCornerAction::GridOverview));
+        assert_eq!(hot_corners.bottom_right, None);
+    }
+
+    #[test]
+    fn explicit_hot_corner_disables_implicit_defaults() {
+        let hot_corners = parse_hot_corners(
+            r#"
+            hot-corners {
+                top-right { overview; }
+            }
+            "#,
+        )
+        .with_default_corners();
+
+        assert_eq!(hot_corners.top_left, None);
+        assert_eq!(hot_corners.top_right, Some(HotCornerAction::Overview));
+        assert_eq!(hot_corners.bottom_left, None);
+        assert_eq!(hot_corners.bottom_right, None);
+    }
+}

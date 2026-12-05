@@ -3323,15 +3323,25 @@ impl State {
 
             // Grid cells close on a middle click; windows outside the grid don't, be it on a
             // monitor without the grid, or an ignore-grid-overview window over it.
-            if button == Some(MouseButton::Middle)
-                && !pointer.is_grabbed()
-                && !mod_down
-                && self.niri.window_under_cursor().is_some_and(|mapped| {
-                    self.niri
-                        .layout
-                        .window_is_in_open_grid_overview(&mapped.window)
-                })
-            {
+            let window_under_is_in_grid = self.niri.window_under_cursor().is_some_and(|mapped| {
+                self.niri
+                    .layout
+                    .window_is_in_open_grid_overview(&mapped.window)
+            });
+
+            // ADAPTATION: this repository has no magnifier, so the magnifier center can never be
+            // dragged by a middle click; pass false instead of
+            // `self.niri.can_drag_magnifier_center()`.
+            let magnifier_can_drag = false;
+
+            if should_close_window_on_middle_click(
+                button,
+                window_under_is_in_grid,
+                is_overview_open,
+                pointer.is_grabbed(),
+                mod_down,
+                magnifier_can_drag,
+            ) {
                 if let Some(mapped) = self.niri.window_under_cursor() {
                     mapped.toplevel().send_close();
                     self.niri.suppressed_buttons.insert(button_code);
@@ -3493,20 +3503,20 @@ impl State {
 
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
-            } else if self.niri.layout.is_grid_overview_open()
-                && !self.niri.layout.is_overview_open()
-                && button == Some(MouseButton::Left)
-                && !pointer.is_grabbed()
-                && !self.niri.screenshot_ui.is_open()
-                && !self.niri.window_mru_ui.is_open()
-                && !self.niri.is_locked()
-                && !self.niri.exit_confirm_dialog.is_open()
-            {
-                // A left click on the empty space around the grid closes it. A click on another
-                // output first focuses that output, like the regular overview does.
+            } else if grid_should_handle_empty_click(
+                self.niri.layout.is_grid_overview_open(),
+                is_overview_open,
+                button,
+                pointer.is_grabbed(),
+                self.niri.screenshot_ui.is_open()
+                    || self.niri.is_locked()
+                    || self.niri.exit_confirm_dialog.is_open()
+                    || self.niri.window_mru_ui.is_open(),
+            ) {
                 let output_under_cursor = self.niri.output_under_cursor();
                 let active_output = self.niri.layout.active_output().cloned();
-                if let Some(output) = output_under_cursor.filter(|o| active_output.as_ref() != Some(o))
+                if let Some(output) =
+                    output_under_cursor.filter(|output| active_output.as_ref() != Some(output))
                 {
                     self.niri.layout.focus_output(&output);
                     self.niri.queue_redraw_all();
@@ -3630,6 +3640,7 @@ impl State {
         let contents = self.niri.contents_under(pointer.current_location());
         let should_handle_in_overview = contents.overview;
 
+        let is_overview_open = self.niri.layout.is_overview_open();
         let is_mru_open = self.niri.window_mru_ui.is_open();
 
         // Handle wheel scroll bindings.
@@ -3638,31 +3649,27 @@ impl State {
             // Wayland. If there's no bind, reset the accumulator.
             let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();
             let modifiers = modifiers_from_state(mods);
-
-            // Whether an unbound wheel scroll in the grid should switch workspaces (like the
-            // regular overview). Layer-shell surfaces and ignore-grid-overview windows keep their
-            // scrolling; modifier and bound-wheel scrolls are left alone too.
-            let pointer_over_non_grid_surface = contents.layer.is_some()
-                || contents.window.as_ref().is_some_and(|(window, _)| {
-                    !self.niri.layout.window_is_in_open_grid_overview(window)
-                });
             let has_vertical_wheel_binds = self
                 .niri
                 .mods_with_vertical_wheel_binds
                 .contains(&modifiers);
-            let should_handle_grid_workspace_scroll = contents
-                .output
-                .as_ref()
-                .is_some_and(|output| self.niri.layout.is_grid_overview_open_on(output))
-                && !self.niri.layout.is_overview_open()
-                && !is_mru_open
-                && !(self.niri.screenshot_ui.is_open()
+            let should_handle_grid_workspace_scroll = grid_should_handle_workspace_wheel(
+                contents
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| self.niri.layout.is_grid_overview_open_on(output)),
+                is_overview_open,
+                is_mru_open,
+                self.niri.screenshot_ui.is_open()
                     || self.niri.is_locked()
-                    || self.niri.exit_confirm_dialog.is_open())
-                && !pointer_over_non_grid_surface
-                && modifiers.is_empty()
-                && !has_vertical_wheel_binds;
-
+                    || self.niri.exit_confirm_dialog.is_open(),
+                contents.layer.is_some()
+                    || contents.window.as_ref().is_some_and(|(window, _)| {
+                        !self.niri.layout.window_is_in_open_grid_overview(window)
+                    }),
+                modifiers,
+                has_vertical_wheel_binds,
+            );
             let use_builtin_bindings =
                 should_handle_in_overview || is_mru_open || should_handle_grid_workspace_scroll;
 
@@ -3726,19 +3733,38 @@ impl State {
                 self.niri.horizontal_wheel_tracker.reset();
             }
 
-            if use_builtin_bindings
-                || self
-                    .niri
-                    .mods_with_vertical_wheel_binds
-                    .contains(&modifiers)
-            {
+            if use_builtin_bindings || has_vertical_wheel_binds {
                 let vertical = vertical_amount_v120.unwrap_or(0.);
                 let ticks = self.niri.vertical_wheel_tracker.accumulate(vertical);
                 if ticks != 0 {
-                    let (bind_up, bind_down) = if (should_handle_in_overview
-                        || should_handle_grid_workspace_scroll)
-                        && modifiers.is_empty()
+                    let (bind_up, bind_down) = if should_handle_in_overview && modifiers.is_empty()
                     {
+                        let bind_up = Some(Bind {
+                            key: Key {
+                                trigger: Trigger::WheelScrollUp,
+                                modifiers: Modifiers::empty(),
+                            },
+                            action: BoundAction::Press(Action::FocusWorkspaceUpUnderMouse),
+                            repeat: true,
+                            cooldown: Some(Duration::from_millis(50)),
+                            allow_when_locked: false,
+                            allow_inhibiting: false,
+                            hotkey_overlay_title: None,
+                        });
+                        let bind_down = Some(Bind {
+                            key: Key {
+                                trigger: Trigger::WheelScrollDown,
+                                modifiers: Modifiers::empty(),
+                            },
+                            action: BoundAction::Press(Action::FocusWorkspaceDownUnderMouse),
+                            repeat: true,
+                            cooldown: Some(Duration::from_millis(50)),
+                            allow_when_locked: false,
+                            allow_inhibiting: false,
+                            hotkey_overlay_title: None,
+                        });
+                        (bind_up, bind_down)
+                    } else if should_handle_grid_workspace_scroll {
                         let bind_up = Some(Bind {
                             key: Key {
                                 trigger: Trigger::WheelScrollUp,
@@ -4823,11 +4849,16 @@ impl State {
                 .output
                 .as_ref()
                 .is_some_and(|output| self.niri.layout.is_grid_overview_open_on(output))
-            && !self.niri.layout.is_overview_open()
-            && !self.niri.screenshot_ui.is_open()
-            && !self.niri.is_locked()
-            && !self.niri.exit_confirm_dialog.is_open()
-            && !self.niri.window_mru_ui.is_open()
+            && grid_should_handle_empty_click(
+                true,
+                self.niri.layout.is_overview_open(),
+                Some(MouseButton::Left),
+                false,
+                self.niri.screenshot_ui.is_open()
+                    || self.niri.is_locked()
+                    || self.niri.exit_confirm_dialog.is_open()
+                    || self.niri.window_mru_ui.is_open(),
+            )
     }
 
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
@@ -5645,6 +5676,63 @@ fn grid_should_confirm_on_return(
         && (keyboard_focus.is_layout() || keyboard_focus.is_overview())
 }
 
+/// Whether a click outside any grid cell should close the grid overview (or focus the output
+/// under the pointer).
+///
+/// The lock screen and compositor UIs take such clicks for themselves: with the screen locked,
+/// clicking the password field used to close the grid behind it and activate its focused window.
+fn grid_should_handle_empty_click(
+    is_grid_overview_open: bool,
+    is_overview_open: bool,
+    button: Option<MouseButton>,
+    pointer_is_grabbed: bool,
+    is_compositor_ui_open: bool,
+) -> bool {
+    is_grid_overview_open
+        && !is_overview_open
+        && button == Some(MouseButton::Left)
+        && !pointer_is_grabbed
+        && !is_compositor_ui_open
+}
+
+/// Whether an unbound wheel scroll in the grid overview should switch workspaces.
+///
+/// `is_grid_overview_open` is about the output under the pointer. Surfaces that aren't part of
+/// the grid keep their scrolling: layer-shell surfaces such as bars, matching how a click on them
+/// doesn't close the grid overview, and `ignore-grid-overview` windows.
+fn grid_should_handle_workspace_wheel(
+    is_grid_overview_open: bool,
+    is_overview_open: bool,
+    is_mru_open: bool,
+    is_compositor_ui_open: bool,
+    pointer_over_non_grid_surface: bool,
+    modifiers: Modifiers,
+    has_wheel_binds: bool,
+) -> bool {
+    is_grid_overview_open
+        && !is_overview_open
+        && !is_mru_open
+        && !is_compositor_ui_open
+        && !pointer_over_non_grid_surface
+        && modifiers.is_empty()
+        && !has_wheel_binds
+}
+
+fn should_close_window_on_middle_click(
+    button: Option<MouseButton>,
+    window_is_in_grid: bool,
+    is_overview_open: bool,
+    pointer_is_grabbed: bool,
+    mod_down: bool,
+    magnifier_can_drag: bool,
+) -> bool {
+    button == Some(MouseButton::Middle)
+        && !pointer_is_grabbed
+        && !mod_down
+        && (window_is_in_grid || is_overview_open)
+        && !magnifier_can_drag
+}
+
 fn hardcoded_grid_or_overview_bind(
     raw: Keysym,
     mods: ModifiersState,
@@ -5709,6 +5797,10 @@ fn hardcoded_overview_bind(raw: Keysym, mods: ModifiersState) -> Option<Bind> {
         Keysym::Right => Action::FocusColumnRight,
         Keysym::Up => Action::FocusWindowOrWorkspaceUp,
         Keysym::Down => Action::FocusWindowOrWorkspaceDown,
+        Keysym::h => Action::FocusColumnLeft,
+        Keysym::l => Action::FocusColumnRight,
+        Keysym::k => Action::FocusWindowOrWorkspaceUp,
+        Keysym::j => Action::FocusWindowOrWorkspaceDown,
         _ => {
             return None;
         }
@@ -6149,6 +6241,278 @@ fn make_binds_iter<'a>(
 mod tests {
     use super::*;
     use crate::animation::Clock;
+
+    #[test]
+    fn grid_return_confirm_handles_overview_focus() {
+        let layout_focus = KeyboardFocus::Layout { surface: None };
+
+        assert!(grid_should_confirm_on_return(true, &layout_focus, true));
+        assert!(grid_should_confirm_on_return(
+            true,
+            &KeyboardFocus::Overview,
+            true
+        ));
+        assert!(!grid_should_confirm_on_return(
+            false,
+            &KeyboardFocus::Overview,
+            true
+        ));
+        assert!(!grid_should_confirm_on_return(
+            true,
+            &KeyboardFocus::Overview,
+            false
+        ));
+        assert!(!grid_should_confirm_on_return(
+            true,
+            &KeyboardFocus::Mru,
+            true
+        ));
+
+        assert!(grid_should_close_on_escape(true, &layout_focus));
+        assert!(!grid_should_close_on_escape(true, &KeyboardFocus::Overview));
+        assert!(!grid_should_close_on_escape(false, &layout_focus));
+    }
+
+    #[test]
+    fn grid_empty_click_is_left_for_lock_screen_and_compositor_uis() {
+        let left = Some(MouseButton::Left);
+        assert!(grid_should_handle_empty_click(
+            true, false, left, false, false
+        ));
+        assert!(!grid_should_handle_empty_click(
+            false, false, left, false, false
+        ));
+        assert!(!grid_should_handle_empty_click(
+            true, true, left, false, false
+        ));
+        assert!(!grid_should_handle_empty_click(
+            true,
+            false,
+            Some(MouseButton::Right),
+            false,
+            false
+        ));
+        assert!(!grid_should_handle_empty_click(
+            true, false, left, true, false
+        ));
+        // Lock screen, exit dialog, screenshot UI or MRU switcher.
+        assert!(!grid_should_handle_empty_click(
+            true, false, left, false, true
+        ));
+    }
+
+    #[test]
+    fn grid_workspace_wheel_is_fallback_only() {
+        assert!(grid_should_handle_workspace_wheel(
+            true,
+            false,
+            false,
+            false,
+            false,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!grid_should_handle_workspace_wheel(
+            false,
+            false,
+            false,
+            false,
+            false,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!grid_should_handle_workspace_wheel(
+            true,
+            true,
+            false,
+            false,
+            false,
+            Modifiers::empty(),
+            false,
+        ));
+        assert!(!grid_should_handle_workspace_wheel(
+            true,
+            false,
+            false,
+            false,
+            false,
+            Modifiers::SHIFT,
+            false,
+        ));
+        assert!(!grid_should_handle_workspace_wheel(
+            true,
+            false,
+            false,
+            false,
+            false,
+            Modifiers::empty(),
+            true,
+        ));
+        // Screenshot UI, lock screen or exit dialog.
+        assert!(!grid_should_handle_workspace_wheel(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Modifiers::empty(),
+            false,
+        ));
+        // Pointer over a bar, another layer-shell surface or an ignore-grid-overview window.
+        assert!(!grid_should_handle_workspace_wheel(
+            true,
+            false,
+            false,
+            false,
+            true,
+            Modifiers::empty(),
+            false,
+        ));
+    }
+
+    #[test]
+    fn grid_and_overview_hjkl_are_hardcoded_focus_binds() {
+        let no_mods = ModifiersState::default();
+        let with_mod = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        let overview_focus = KeyboardFocus::Overview;
+
+        assert!(matches!(
+            hardcoded_grid_overview_bind(Keysym::h, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusColumnLeft)
+        ));
+        assert!(matches!(
+            hardcoded_grid_overview_bind(Keysym::j, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusWindowOrWorkspaceDown)
+        ));
+        assert!(matches!(
+            hardcoded_grid_overview_bind(Keysym::k, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusWindowOrWorkspaceUp)
+        ));
+        assert!(matches!(
+            hardcoded_grid_overview_bind(Keysym::l, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusColumnRight)
+        ));
+        assert!(hardcoded_grid_overview_bind(Keysym::h, with_mod).is_none());
+
+        assert!(matches!(
+            hardcoded_overview_bind(Keysym::h, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusColumnLeft)
+        ));
+        assert!(matches!(
+            hardcoded_overview_bind(Keysym::j, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusWindowOrWorkspaceDown)
+        ));
+        assert!(matches!(
+            hardcoded_overview_bind(Keysym::k, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusWindowOrWorkspaceUp)
+        ));
+        assert!(matches!(
+            hardcoded_overview_bind(Keysym::l, no_mods)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusColumnRight)
+        ));
+        assert!(hardcoded_overview_bind(Keysym::h, with_mod).is_none());
+
+        assert!(matches!(
+            hardcoded_grid_or_overview_bind(Keysym::j, no_mods, true, &overview_focus)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusWindowOrWorkspaceDown)
+        ));
+        assert!(matches!(
+            hardcoded_grid_or_overview_bind(Keysym::k, no_mods, true, &overview_focus)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusWindowOrWorkspaceUp)
+        ));
+    }
+
+    #[test]
+    fn grid_without_a_matching_bind_falls_back_to_overview() {
+        let no_mods = ModifiersState::default();
+        let overview_focus = KeyboardFocus::Overview;
+
+        for keysym in [Keysym::Return, Keysym::Escape] {
+            assert!(matches!(
+                hardcoded_grid_or_overview_bind(keysym, no_mods, true, &overview_focus)
+                    .and_then(|bind| bind.press_action().cloned()),
+                Some(Action::ToggleOverview)
+            ));
+        }
+
+        assert!(matches!(
+            hardcoded_grid_or_overview_bind(Keysym::Left, no_mods, true, &overview_focus)
+                .and_then(|bind| bind.press_action().cloned()),
+            Some(Action::FocusColumnLeft)
+        ));
+        assert!(hardcoded_grid_or_overview_bind(
+            Keysym::Return,
+            no_mods,
+            true,
+            &KeyboardFocus::Layout { surface: None },
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn middle_click_close_is_limited_to_grid_and_overview() {
+        assert!(should_close_window_on_middle_click(
+            Some(MouseButton::Middle),
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(should_close_window_on_middle_click(
+            Some(MouseButton::Middle),
+            false,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_close_window_on_middle_click(
+            Some(MouseButton::Middle),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_close_window_on_middle_click(
+            Some(MouseButton::Middle),
+            true,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_close_window_on_middle_click(
+            Some(MouseButton::Middle),
+            true,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_close_window_on_middle_click(
+            Some(MouseButton::Left),
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+    }
 
     const CLOSE_KEYSYM: Keysym = Keysym::q;
     const CLOSE_KEY_CODE: Keycode = Keycode::new(CLOSE_KEYSYM.raw());

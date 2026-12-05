@@ -665,6 +665,22 @@ mod tests {
     }
 
     #[test]
+    fn bare_mod_bind_is_named_after_the_mod_key() {
+        // This used to show up as "Modifier".
+        assert_snapshot!(
+            check(
+                r#"binds {
+                    Mod {
+                        release { toggle-grid-overview; }
+                    }
+                }"#,
+                Action::ToggleGridOverview,
+            ),
+            @" Super : Toggle Grid Overview"
+        );
+    }
+
+    #[test]
     fn test_format_bind() {
         // Not bound.
         assert_snapshot!(check("", Action::Screenshot(true, None)), @" (not bound) : Take a Screenshot");

@@ -73,6 +73,19 @@ input {
     // confine-mouse-to-fullscreen
 }
 
+// Gesture configuration.
+// The top-left hot corner toggles the overview by default, and the bottom-left
+// hot corner toggles the grid overview by default.
+// gestures {
+//     hot-corners {
+//         // off
+//         top-left
+//         // top-right
+//         bottom-left { grid-overview; }
+//         // bottom-right
+//     }
+// }
+
 // You can configure outputs by their name, which you can find
 // by running `niri msg outputs` while inside a niri instance.
 // The built-in laptop monitor is usually called "eDP-1".
@@ -296,6 +309,54 @@ screenshot-path "~/Pictures/Screenshots/Screenshot from %Y-%m-%d %H-%M-%S.png"
 
 // You can also set this to null to disable saving screenshots to disk.
 // screenshot-path null
+
+// Grid overview settings.
+grid-overview {
+    // Make grid overview apply to all monitors. Set this to false to only toggle it on
+    // the focused monitor.
+    grid-all-monitors true
+
+    // Gap between grid cells.
+    gap 16
+
+    // Padding around the grid. Set one value for all sides, or configure each side
+    // separately with: padding { left 80; right 80; top 80; bottom 80; }
+    padding 80
+
+    // The grid shows every window at one scale, so their sizes compare like on the
+    // workspace. This is the smallest scale it goes down to; with more windows than fit
+    // at it, they overlap instead.
+    min-scale 0.08
+
+    // The focus ring marks the focused cell and keeps its on-screen width in the grid.
+    // Make it twice as thick as the normal focus ring there, so it stands out on small cells.
+    focus-ring-width 8
+
+    // How the focus ring moves between cells: "grow" (the default), "slide" or "none".
+    // focus-ring-transition "slide"
+
+    // Uncomment to move the focus to the cell under the pointer as the mouse moves.
+    // focus-follows-mouse min-distance=8
+
+    // When true (the default), tapping the Mod key alone (press and release without
+    // pressing any other key) toggles the grid overview, even without an explicit binding.
+    // Set to false to disable this built-in behavior.
+    // default-mod-action false
+
+    // Frame drawn around the cells of minimized windows, so you can tell them apart from
+    // the normal ones. Same knobs as the recent-windows highlight.
+    // Uncomment "off" to remove it.
+    minimized-highlight {
+        // off
+        color "#999999b3"
+        urgent-color "#ff9999"
+        padding 6
+        // The frame's corners follow the window's rounded corners; set a radius to override.
+        // corner-radius 0
+        // How dark minimized windows are drawn, from 0 (not at all) to 1 (black).
+        dim 0.4
+    }
+}
 
 // Animation settings.
 // The wiki explains how to configure individual animations:

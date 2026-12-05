@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use niri_config::{CornerRadius, LayoutPart};
 use smithay::backend::renderer::element::utils::{
-    CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
+    CropRenderElement, Relocate, RelocateRenderElement,
 };
 use smithay::backend::renderer::element::RenderElement;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
+
+use crate::render_helpers::overview_rescale::OverviewRescaleRenderElement;
 
 use super::grid_overview::GridDirection;
 use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
@@ -202,7 +204,9 @@ niri_render_elements! {
 }
 
 pub type MonitorRenderElement<R> =
-    RelocateRenderElement<RescaleRenderElement<MonitorInnerRenderElement<R>>>;
+    // shorin 把 MonitorRenderElement 别名换成 OverviewRescaleRenderElement 包裹，保证 overview
+    // 缩放时所有 monitor 元素端点一致取整（shorin monitor.rs L203）。
+    RelocateRenderElement<OverviewRescaleRenderElement<MonitorInnerRenderElement<R>>>;
 
 impl WorkspaceSwitch {
     pub fn current_idx(&self) -> f64 {
@@ -1928,7 +1932,8 @@ impl<W: LayoutElement> Monitor<W> {
         self.insert_hint_element
             .render(renderer, render_loc.location, &mut |elem| {
                 let elem = MonitorInnerRenderElement::UncroppedInsertHint(elem);
-                let elem = RescaleRenderElement::from_element(elem, Point::default(), 1.);
+                let elem =
+                    OverviewRescaleRenderElement::from_element(elem, Point::default(), 1.);
                 let elem =
                     RelocateRenderElement::from_element(elem, Point::default(), Relocate::Relative);
                 push(elem);
@@ -1959,7 +1964,8 @@ impl<W: LayoutElement> Monitor<W> {
             .filter(|_| !self.options.layout.insert_hint.off);
 
         let scale_relocate = move |geo: Rectangle<f64, Logical>, elem| {
-            let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
+            let elem =
+                OverviewRescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
             RelocateRenderElement::from_element(
                 elem,
                 // The offset we get from workspaces_with_render_geo() is already
@@ -2121,6 +2127,29 @@ impl<W: LayoutElement> Monitor<W> {
                         );
                     }
                     1 => {
+                        let insert_hint_loc = insert_hint_render_loc
+                            .filter(|loc| loc.workspace == InsertWorkspace::Existing(ws.id()));
+
+                        // The insert hint goes above the scrolling windows. When scrolling tiles
+                        // are above the floating windows, put the hint on top of them.
+                        let tiles_above_floating = ws.tiles_above_floating();
+                        if tiles_above_floating {
+                            if let Some(loc) = insert_hint_loc {
+                                self.insert_hint_element.render(
+                                    ctx.renderer,
+                                    loc.location,
+                                    push!(),
+                                );
+                            }
+
+                            ws.render_scrolling_above_floating(
+                                ctx.r(),
+                                xray_pos,
+                                focus_ring,
+                                push!(),
+                            );
+                        }
+
                         ws.render_floating(
                             ctx.r(),
                             xray_pos,
@@ -2129,8 +2158,8 @@ impl<W: LayoutElement> Monitor<W> {
                             push!(),
                         );
 
-                        if let Some(loc) = insert_hint_render_loc {
-                            if loc.workspace == InsertWorkspace::Existing(ws.id()) {
+                        if !tiles_above_floating {
+                            if let Some(loc) = insert_hint_loc {
                                 self.insert_hint_element.render(
                                     ctx.renderer,
                                     loc.location,
@@ -2181,7 +2210,8 @@ impl<W: LayoutElement> Monitor<W> {
             ws.render_shadow(renderer, &mut |elem| {
                 let elem = elem.with_alpha(alpha);
                 let elem = MonitorInnerRenderElement::Shadow(elem);
-                let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
+                let elem =
+                    OverviewRescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
                 let elem = RelocateRenderElement::from_element(
                     elem,
                     geo.loc.to_physical_precise_round(scale),
@@ -2480,6 +2510,23 @@ impl<W: LayoutElement> Monitor<W> {
             "monitor must have at least one workspace"
         );
         assert!(self.active_workspace_idx < self.workspaces.len());
+
+        // shorin monitor.rs L2504：每个 workspace 的 grid 状态必须与 monitor.grid_overview_open
+        // 一致（打开的 grid 必须在开 grid 的 monitor 上；开 grid 的 monitor 上所有有窗口的
+        // workspace 都必须展示 grid）。
+        for ws in &self.workspaces {
+            if ws.is_grid_overview_open() {
+                assert!(
+                    self.grid_overview_open,
+                    "a workspace grid overview can only be open on a monitor with an open grid"
+                );
+            } else if self.grid_overview_open {
+                assert!(
+                    !ws.has_windows(),
+                    "on a monitor with an open grid, every workspace with windows must show it"
+                );
+            }
+        }
 
         if let Some(WorkspaceSwitch::Animation(anim)) = &self.workspace_switch {
             let before_idx = anim.from() as usize;

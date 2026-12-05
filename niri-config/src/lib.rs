@@ -656,6 +656,185 @@ mod tests {
     }
 
     #[test]
+    fn grid_overview_padding_parses_uniform_value() {
+        let config = do_parse(
+            r#"
+            grid-overview {
+                padding 42
+            }
+            "#,
+        );
+
+        assert_eq!(config.grid_overview.padding.left, 42.);
+        assert_eq!(config.grid_overview.padding.right, 42.);
+        assert_eq!(config.grid_overview.padding.top, 42.);
+        assert_eq!(config.grid_overview.padding.bottom, 42.);
+    }
+
+    #[test]
+    fn grid_overview_padding_parses_per_edge_values() {
+        let config = do_parse(
+            r#"
+            grid-overview {
+                padding {
+                    left 1
+                    right 2
+                    top 3
+                    bottom 4
+                }
+            }
+            "#,
+        );
+
+        assert_eq!(config.grid_overview.padding.left, 1.);
+        assert_eq!(config.grid_overview.padding.right, 2.);
+        assert_eq!(config.grid_overview.padding.top, 3.);
+        assert_eq!(config.grid_overview.padding.bottom, 4.);
+    }
+
+    #[test]
+    fn grid_overview_focus_settings_parse() {
+        let config = do_parse("");
+        assert_eq!(config.grid_overview.focus_ring_width, None);
+        assert_eq!(config.grid_overview.focus_follows_mouse, None);
+
+        let config = do_parse(
+            r#"
+            grid-overview {
+                focus-ring-width 6
+                focus-follows-mouse
+            }
+            "#,
+        );
+        assert_eq!(config.grid_overview.focus_ring_width, Some(6.));
+        let ffm = config.grid_overview.focus_follows_mouse.unwrap();
+        assert_eq!(ffm.min_distance(), 8.);
+
+        let config = do_parse(
+            r#"
+            grid-overview {
+                focus-follows-mouse min-distance=20
+            }
+            "#,
+        );
+        let ffm = config.grid_overview.focus_follows_mouse.unwrap();
+        assert_eq!(ffm.min_distance(), 20.);
+    }
+
+    #[test]
+    fn grid_overview_focus_ring_transition_parses() {
+        let config = do_parse("");
+        assert_eq!(
+            config.grid_overview.focus_ring_transition,
+            GridFocusRingTransition::Grow
+        );
+
+        for (name, expected) in [
+            ("none", GridFocusRingTransition::None),
+            ("grow", GridFocusRingTransition::Grow),
+            ("slide", GridFocusRingTransition::Slide),
+        ] {
+            let config = do_parse(&format!(
+                "grid-overview {{ focus-ring-transition \"{name}\"; }}"
+            ));
+            assert_eq!(config.grid_overview.focus_ring_transition, expected);
+        }
+
+        let config = do_parse(
+            r#"
+            animations {
+                focus-ring {
+                    duration-ms 100
+                    curve "linear"
+                }
+            }
+            "#,
+        );
+        assert_eq!(
+            config.animations.focus_ring.0.kind,
+            animations::Kind::Easing(animations::EasingParams {
+                duration_ms: 100,
+                curve: animations::Curve::Linear,
+            })
+        );
+    }
+
+    #[test]
+    fn grid_overview_minimized_highlight_parses() {
+        let config = do_parse(
+            r##"
+            grid-overview {
+                minimized-highlight {
+                    color "#ff0000"
+                    urgent-color "#00ff00"
+                    padding 12
+                    corner-radius 4
+                    dim 0.6
+                }
+            }
+            "##,
+        );
+
+        let highlight = config.grid_overview.minimized_highlight;
+        assert!(!highlight.off);
+        assert_eq!(highlight.dim, 0.6);
+        assert_eq!(highlight.color, Color::from_rgba8_unpremul(255, 0, 0, 255));
+        assert_eq!(
+            highlight.urgent_color,
+            Color::from_rgba8_unpremul(0, 255, 0, 255)
+        );
+        assert_eq!(highlight.padding, 12.);
+        assert_eq!(highlight.corner_radius, Some(4.));
+
+        let config = do_parse("");
+        assert_eq!(config.grid_overview.minimized_highlight.dim, 0.4);
+        assert_eq!(config.grid_overview.minimized_highlight.corner_radius, None);
+    }
+
+    #[test]
+    fn grid_overview_minimized_highlight_off_parses() {
+        let config = do_parse(
+            r##"
+            grid-overview {
+                minimized-highlight {
+                    off
+                }
+            }
+            "##,
+        );
+
+        assert!(config.grid_overview.minimized_highlight.off);
+    }
+
+    #[test]
+    fn grid_overview_minimized_highlight_on_overrides_earlier_off() {
+        // Like an included file turning it off, then a later one turning it back on.
+        let off = do_parse("grid-overview { minimized-highlight { off; }; }");
+        let on = GridMinimizedHighlightPart {
+            on: true,
+            ..Default::default()
+        };
+
+        let mut highlight = off.grid_overview.minimized_highlight;
+        assert!(highlight.off);
+        highlight.merge_with(&on);
+        assert!(!highlight.off);
+    }
+
+    #[test]
+    fn grid_overview_grid_all_monitors_parses() {
+        let config = do_parse(
+            r#"
+            grid-overview {
+                grid-all-monitors false
+            }
+            "#,
+        );
+
+        assert!(!config.grid_overview.grid_all_monitors);
+    }
+
+    #[test]
     fn parse_release_binds_for_supported_triggers() {
         // Keys and mouse buttons have release events, so release sections are supported.
         do_parse(
@@ -1978,6 +2157,7 @@ mod tests {
                 center_focused_column: OnOverflow,
                 always_center_single_column: false,
                 empty_workspace_above_first: false,
+                focused_window_above_floating: false,
                 default_column_display: Tabbed,
                 gaps: 8.0,
                 struts: Struts {
@@ -3156,6 +3336,11 @@ mod tests {
 
         -                0.6666666666666666,
         +                0.66667,
+
+        -        focus_ring_width: None,
+        +        focus_ring_width: Some(
+        +            8.0,
+        +        ),
         "#,
         );
     }

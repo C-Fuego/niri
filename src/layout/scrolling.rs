@@ -304,6 +304,34 @@ pub enum ScrollDirection {
     Right,
 }
 
+/// Which tiles of the scrolling space to render or hit-test.
+///
+/// With `focused-window-above-floating`, the active tile goes above the floating space while the
+/// rest of the scrolling space stays below it, so the two parts are handled separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollingPart {
+    /// Every tile.
+    All,
+    /// The tiles above the floating windows, together with the tab indicators of their columns
+    /// and the closing windows: those focused since a floating window last was, and the active
+    /// tile if `active`.
+    AboveFloating { active: bool },
+    /// The other tiles, without the closing windows.
+    BelowFloating { active: bool },
+}
+
+impl ScrollingPart {
+    /// Whether the part has a tile, given whether it is above the floating windows on its own
+    /// account and whether it is the active one.
+    fn includes(self, above_floating: bool, is_active: bool) -> bool {
+        match self {
+            ScrollingPart::All => true,
+            ScrollingPart::AboveFloating { active } => above_floating || active && is_active,
+            ScrollingPart::BelowFloating { active } => !(above_floating || active && is_active),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct MoveAnimation {
     anim: Animation,
@@ -1625,6 +1653,29 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             };
             tile_pos.x -= offset;
         }
+
+        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+    }
+
+    pub fn start_close_animation_for_window_at<R: NiriCaptureRenderer>(
+        &mut self,
+        renderer: &mut R,
+        window: &W::Id,
+        tile_size: Size<f64, Logical>,
+        tile_pos: Point<f64, Logical>,
+        blocker: TransactionBlocker,
+    ) where
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+        UniversalTextureRenderElement: RenderElement<R>,
+    {
+        let Some(snapshot) = self
+            .tiles_with_render_positions_mut(false)
+            .find(|(tile, _)| tile.window().id() == window)
+            .and_then(|(tile, _)| tile.take_unmap_snapshot())
+        else {
+            return;
+        };
 
         self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
@@ -3245,12 +3296,17 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         Some(col.tiles[col.active_tile_idx].window())
     }
 
+    /// Renders the whole scrolling space, or a part of it.
+    ///
+    /// With `focused-window-above-floating`, the tiles above the floating windows render
+    /// separately from the rest, so the caller passes the matching [`ScrollingPart`].
     pub fn render<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         xray_pos: XrayPos,
         focus_ring: bool,
         layer: RenderLayer,
+        part: ScrollingPart,
         push: &mut dyn FnMut(ScrollingSpaceRenderElement<R>),
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
@@ -3260,8 +3316,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     {
         let scale = Scale::from(self.scale);
 
-        // Draw the closing windows on top of the other windows.
-        if layer.is_normal() {
+        // Draw the closing windows on top of the other windows. When the active tile renders
+        // separately above the floating windows, they go on top of it.
+        if layer.is_normal() && !matches!(part, ScrollingPart::BelowFloating { .. }) {
             let view_rect = Rectangle::new(Point::from((self.view_pos(), 0.)), self.view_size);
             for closing in self.closing_windows.iter().rev() {
                 let elem = closing.render(ctx.r(), view_rect, scale);
@@ -3273,33 +3330,40 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return;
         }
 
-        let mut first = true;
-
         // This matches self.tiles_with_render_positions().
-        for (col, col_pos) in self.columns_with_render_positions() {
+        for (col_idx, (col, col_pos)) in self.columns_with_render_positions().enumerate() {
             // Skip columns belonging to a different render layer.
             if layer.is_normal() == col.is_moving_between_workspaces() {
-                first = false;
                 continue;
             }
 
+            // The active column comes first.
+            let is_active_col = col_idx == 0;
+
             // Draw the tab indicator on top.
-            {
+            let col_above_floating = col.tiles.iter().any(|tile| tile.above_floating);
+            if part.includes(col_above_floating, is_active_col) {
                 let pos = col_pos.to_physical_precise_round(scale).to_logical(scale);
                 col.tab_indicator
                     .render(ctx.renderer, pos, &mut |elem| push(elem.into()));
             }
 
-            for (tile, tile_off, visible) in col.tiles_in_render_order() {
+            for (tile_idx, (tile, tile_off, visible)) in col.tiles_in_render_order().enumerate() {
+                // The active tile comes first.
+                let is_active_tile = is_active_col && tile_idx == 0;
+                if !part.includes(tile.above_floating, is_active_tile) {
+                    continue;
+                }
+
                 let tile_pos = col_pos + tile_off + tile.render_offset();
                 // Round to physical pixels.
                 let tile_pos = tile_pos.to_physical_precise_round(scale).to_logical(scale);
 
                 // And now the drawing logic.
 
-                // For the active tile (which comes first), draw the focus ring.
-                let focus_ring = focus_ring && first;
-                first = false;
+                // The active tile shows its focus ring, and a tile that lost the focus shows it
+                // while it shrinks back.
+                let focus_ring = focus_ring && tile.focus_ring_visible();
 
                 // In the scrolling layout, we currently use visible only for hidden tabs in the
                 // tabbed mode. We want to animate their opacity when going in and out of tabbed
@@ -3319,12 +3383,26 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
     }
 
-    pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
+    /// Hit-tests the whole scrolling space, or a part of it.
+    ///
+    /// This matches [`ScrollingSpace::render`]'s `part`.
+    pub fn window_under(
+        &self,
+        pos: Point<f64, Logical>,
+        part: ScrollingPart,
+    ) -> Option<(&W, HitType)> {
         // This matches self.tiles_with_render_positions().
         let scale = self.scale;
-        for (col, col_pos) in self.columns_with_render_positions() {
+        for (col_idx, (col, col_pos)) in self.columns_with_render_positions().enumerate() {
+            // The active column comes first.
+            let is_active_col = col_idx == 0;
+
             // Hit the tab indicator.
-            if col.display_mode == ColumnDisplay::Tabbed && col.sizing_mode().is_normal() {
+            let col_above_floating = col.tiles.iter().any(|tile| tile.above_floating);
+            if part.includes(col_above_floating, is_active_col)
+                && col.display_mode == ColumnDisplay::Tabbed
+                && col.sizing_mode().is_normal()
+            {
                 let col_pos = col_pos.to_physical_precise_round(scale).to_logical(scale);
 
                 if let Some(idx) = col.tab_indicator.hit(
@@ -3340,8 +3418,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 }
             }
 
-            for (tile, tile_off, visible) in col.tiles_in_render_order() {
-                if !visible {
+            for (tile_idx, (tile, tile_off, visible)) in col.tiles_in_render_order().enumerate() {
+                // The active tile comes first.
+                let is_active_tile = is_active_col && tile_idx == 0;
+                if !visible || !part.includes(tile.above_floating, is_active_tile) {
                     continue;
                 }
 
@@ -4274,6 +4354,11 @@ impl WindowHeight {
 }
 
 impl<W: LayoutElement> Column<W> {
+    /// Current column width, exposed for layout action tests.
+    pub fn column_width(&self) -> &ColumnWidth {
+        &self.width
+    }
+
     // ===== ported from shorin: grid_preview_target_size =====
     fn grid_preview_target_size(&self) -> Size<f64, Logical> {
         // Use expected sizes rather than current ones, so that pending resizes (e.g. right after

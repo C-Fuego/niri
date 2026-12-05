@@ -4323,3 +4323,451 @@ proptest! {
         check_ops_with_options(options, ops);
     }
 }
+
+type GridLayoutItems = Vec<(
+    super::grid_overview::GridItem<TestWindow>,
+    super::grid_overview::GridSource,
+)>;
+
+/// A tiled window for [`grid_layout_items`]: column index and tile size.
+type GridTiledSpec = (usize, (f64, f64));
+/// A floating window for [`grid_layout_items`]: position and size.
+type GridFloatingSpec = ((f64, f64), (f64, f64));
+
+/// Grid layout items: tiled windows, with the tabs of one column sharing its index, then floating
+/// windows. Window ids count up from 1 in that order.
+fn grid_layout_items(tiled: &[GridTiledSpec], floating: &[GridFloatingSpec]) -> GridLayoutItems {
+    use super::grid_overview::{GridItem, GridSource};
+
+    let tab_counts = |col_idx: usize| tiled.iter().filter(|(c, _)| *c == col_idx).count();
+    let mut items = Vec::new();
+    let mut id = 0;
+    for (i, &(col_idx, (w, h))) in tiled.iter().enumerate() {
+        id += 1;
+        let item = if tab_counts(col_idx) > 1 {
+            let tile_idx = tiled[..i].iter().filter(|(c, _)| *c == col_idx).count();
+            GridItem::Tab {
+                col_idx,
+                tile_idx,
+                window_id: id,
+            }
+        } else {
+            GridItem::Column {
+                col_idx,
+                window_id: id,
+            }
+        };
+        let source = GridSource {
+            size: Size::from((w, h)),
+            pos: None,
+        };
+        items.push((item, source));
+    }
+    for &((x, y), (w, h)) in floating {
+        id += 1;
+        let source = GridSource {
+            size: Size::from((w, h)),
+            pos: Some(Point::from((x, y))),
+        };
+        items.push((GridItem::Floating { window_id: id }, source));
+    }
+    items
+}
+
+fn assert_grid_layout_is_sound(
+    layout: &super::grid_overview::GridLayout<TestWindow>,
+    area: Rectangle<f64, Logical>,
+    config: &niri_config::GridOverview,
+) {
+    let padding = config.padding;
+    let min_x = area.loc.x + padding.left - 0.001;
+    let min_y = area.loc.y + padding.top - 0.001;
+    let max_x = area.loc.x + area.size.w - padding.right + 0.001;
+    let max_y = area.loc.y + area.size.h - padding.bottom + 0.001;
+    for (item, info) in &layout.entries {
+        let r = info.rect();
+        assert!(
+            r.loc.x >= min_x
+                && r.loc.y >= min_y
+                && r.loc.x + r.size.w <= max_x
+                && r.loc.y + r.size.h <= max_y,
+            "{:?} at {r:?} leaves the grid",
+            item.window_id(),
+        );
+        // Every window at its own scale, never larger than it is.
+        assert!(
+            info.target_scale > 0. && info.target_scale <= 1. + 0.000001,
+            "{info:?}"
+        );
+    }
+    for (i, (a, info_a)) in layout.entries.iter().enumerate() {
+        for (b, info_b) in &layout.entries[i + 1..] {
+            let (ra, rb) = (info_a.rect(), info_b.rect());
+            // Floating windows are pushed apart until they are at least 40% of the gap apart.
+            let floating = info_a.row.is_none() || info_b.row.is_none();
+            let gap = if floating {
+                layout.gap * 0.4
+            } else {
+                layout.gap
+            } - 0.001;
+            let apart = ra.loc.x + ra.size.w + gap <= rb.loc.x
+                || rb.loc.x + rb.size.w + gap <= ra.loc.x
+                || ra.loc.y + ra.size.h + gap <= rb.loc.y
+                || rb.loc.y + rb.size.h + gap <= ra.loc.y;
+            assert!(
+                apart,
+                "{:?} at {ra:?} and {:?} at {rb:?} overlap",
+                a.window_id(),
+                b.window_id()
+            );
+        }
+    }
+}
+
+#[test]
+fn grid_layout_keeps_strip_order_and_tabs_together() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let area = Rectangle::from_size(Size::from((1920., 1080.)));
+    // Columns 0 and 1, a tabbed column 2 with three tabs, and columns 3 to 5.
+    let tiled = [
+        (0, (960., 1040.)),
+        (1, (640., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (3, (1280., 1040.)),
+        (4, (640., 1040.)),
+        (5, (960., 1040.)),
+    ];
+    let items = grid_layout_items(&tiled, &[]);
+    let layout = GridLayout::compute(&items, area, &config, None);
+    assert_grid_layout_is_sound(&layout, area, &config);
+
+    // Reading order (rows top to bottom, then left to right) is strip order.
+    let mut reading: Vec<_> = layout
+        .entries
+        .iter()
+        .map(|(item, info)| (info.row.unwrap(), info.target_pos.x, *item.window_id()))
+        .collect();
+    reading.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let ids: Vec<_> = reading.iter().map(|(_, _, id)| *id).collect();
+    assert_eq!(ids, (1..=tiled.len()).collect::<Vec<_>>());
+
+    // The three tabs share a row.
+    let row_of = |id: usize| layout.entries[id - 1].1.row;
+    assert_eq!(row_of(3), row_of(4));
+    assert_eq!(row_of(4), row_of(5));
+}
+
+#[test]
+fn grid_layout_is_sound_for_many_shapes() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let area = Rectangle::new(Point::from((0., 30.)), Size::from((1920., 1050.)));
+
+    // A small deterministic generator, so that the shapes vary without a dependency.
+    let mut seed = 0x2545_f491_u64;
+    let mut next = |max: f64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % 10_000) as f64 / 10_000. * max
+    };
+
+    for _ in 0..200 {
+        let tiled_count = next(9.) as usize;
+        let floating_count = next(6.) as usize;
+        let mut tiled = Vec::new();
+        let mut col_idx = 0;
+        for _ in 0..tiled_count {
+            // Now and then, a tab in the same column as the previous window.
+            if tiled.is_empty() || next(1.) > 0.2 {
+                col_idx = tiled.len();
+            }
+            tiled.push((col_idx, (300. + next(1500.), 400. + next(640.))));
+        }
+        let floating: Vec<_> = (0..floating_count)
+            .map(|_| {
+                let size = (150. + next(1200.), 120. + next(700.));
+                ((next(1920.) - 100., 30. + next(1050.) - 100.), size)
+            })
+            .collect();
+        if tiled.is_empty() && floating.is_empty() {
+            continue;
+        }
+
+        let items = grid_layout_items(&tiled, &floating);
+        let layout = GridLayout::compute(&items, area, &config, None);
+        assert_grid_layout_is_sound(&layout, area, &config);
+
+        // Recomputing from itself, as while the grid stays open, keeps it sound.
+        let again = GridLayout::compute(&items, area, &config, Some(&layout));
+        assert_grid_layout_is_sound(&again, area, &config);
+    }
+}
+
+#[test]
+fn grid_layout_puts_floating_windows_into_the_gap_of_a_short_row() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let area = Rectangle::from_size(Size::from((1920., 1080.)));
+    // A wide first row and a last row with one window, centered, leaving room on both sides.
+    let tiled = [
+        (0, (960., 1040.)),
+        (1, (640., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (3, (1280., 1040.)),
+    ];
+    // Down in the bottom left corner, where the short row leaves room.
+    let floating = [((40., 700.), (700., 340.))];
+    let items = grid_layout_items(&tiled, &floating);
+    let layout = GridLayout::compute(&items, area, &config, None);
+    assert_grid_layout_is_sound(&layout, area, &config);
+
+    let tiled_bounds = layout
+        .entries
+        .iter()
+        .filter(|(_, info)| info.row.is_some())
+        .map(|(_, info)| info.rect())
+        .reduce(|a, b| a.merge(b))
+        .unwrap();
+    let (_, floating) = layout.entries.last().unwrap();
+    assert!(
+        tiled_bounds.overlaps(floating.rect()),
+        "the floating window at {:?} should sit in the gap within the tiled windows at {tiled_bounds:?}",
+        floating.rect()
+    );
+}
+
+#[test]
+fn grid_layout_keeps_its_scale_for_small_changes_while_open() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let tiled = [(0, (900., 1040.)), (1, (900., 1040.)), (2, (900., 1040.))];
+    let items = grid_layout_items(&tiled, &[]);
+    let area = |grow: f64| Rectangle::from_size(Size::from((1920. * grow, 1080. * grow)));
+    let open = GridLayout::compute(&items, area(1.), &config, None);
+
+    // A little more room: fresh, the windows would grow a bit, but the open grid keeps them.
+    let fresh = GridLayout::compute(&items, area(1.03), &config, None);
+    let kept = GridLayout::compute(&items, area(1.03), &config, Some(&open));
+    assert!(fresh.scale > open.scale && fresh.scale < open.scale * 1.08);
+    approx::assert_abs_diff_eq!(kept.scale, open.scale);
+    assert_grid_layout_is_sound(&kept, area(1.03), &config);
+
+    // A lot more room, and they grow.
+    let kept = GridLayout::compute(&items, area(1.25), &config, Some(&open));
+    assert!(
+        kept.scale > open.scale * 1.08,
+        "{} {}",
+        kept.scale,
+        open.scale
+    );
+}
+
+fn floating_centers(
+    layout: &super::grid_overview::GridLayout<TestWindow>,
+) -> Vec<(usize, Point<f64, Logical>)> {
+    layout
+        .entries
+        .iter()
+        .filter(|(item, _)| matches!(item, super::grid_overview::GridItem::Floating { .. }))
+        .map(|(item, info)| {
+            let r = info.rect();
+            let center = r.loc + Point::from((r.size.w / 2., r.size.h / 2.));
+            (*item.window_id(), center)
+        })
+        .collect()
+}
+
+#[test]
+fn grid_layout_keeps_floating_windows_on_their_side_of_the_screen() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview {
+        gap: 12.,
+        padding: niri_config::GridOverviewPadding::uniform(40.),
+        ..Default::default()
+    };
+    let area = Rectangle::from_size(Size::from((1280., 720.)));
+    // Two tiled windows, and floating windows along the bottom, large top right and small top
+    // left, last opened first like the floating layout has them, as in a screenshot of the
+    // problem.
+    let tiled = [(0, (628., 704.)), (1, (628., 704.))];
+    let floating = [
+        ((230., 420.), (700., 290.)),
+        ((560., 20.), (600., 380.)),
+        ((30., 15.), (150., 210.)),
+    ];
+    let items = grid_layout_items(&tiled, &floating);
+    let layout = GridLayout::compute(&items, area, &config, None);
+    assert_grid_layout_is_sound(&layout, area, &config);
+
+    let padding = config.padding;
+    let middle: Point<f64, Logical> = Point::from((
+        (padding.left + area.size.w - padding.right) / 2.,
+        (padding.top + area.size.h - padding.bottom) / 2.,
+    ));
+    let half: Size<f64, Logical> = Size::from((
+        (area.size.w - padding.left - padding.right) / 2.,
+        (area.size.h - padding.top - padding.bottom) / 2.,
+    ));
+    for (((x, y), (w, h)), (id, shown)) in floating.iter().zip(floating_centers(&layout)) {
+        let real: Point<f64, Logical> = Point::from((x + w / 2., y + h / 2.));
+        let side = |real: f64, shown: f64, middle: f64, half: f64| {
+            let real = (real - middle) / half;
+            real.abs() <= 0.25 || (shown - middle).signum() == real.signum()
+        };
+        assert!(
+            side(real.x, shown.x, middle.x, half.w) && side(real.y, shown.y, middle.y, half.h),
+            "floating window {id} at {real:?} on the workspace shows at {shown:?}: {layout:?}"
+        );
+    }
+}
+
+#[test]
+fn grid_up_from_a_centered_last_row_goes_to_the_cell_above_it() {
+    use super::grid_overview::{GridDirection, GridItem, GridLayout, GridOverview, GridSource};
+
+    let options = Rc::new(Options::default());
+    let items: Vec<_> = (1..=7)
+        .map(|id| {
+            let item = GridItem::Column {
+                col_idx: id - 1,
+                window_id: id,
+            };
+            let source = GridSource {
+                size: Size::from((400., 400.)),
+                pos: None,
+            };
+            (item, source)
+        })
+        .collect();
+    let area = Rectangle::from_size(Size::from((1000., 1000.)));
+    let mut go = GridOverview::<TestWindow>::new(Clock::with_time(Duration::ZERO), options.clone());
+    go.layout = GridLayout::compute(&items, area, &options.grid_overview, None);
+    // Rows of 3, 3 and 1; the last cell is centered under the middle one of the row above.
+    let rows: Vec<_> = go.layout.entries.iter().map(|(_, info)| info.row).collect();
+    let r = |row| Some(row);
+    assert_eq!(rows, [r(0), r(0), r(0), r(1), r(1), r(1), r(2)]);
+
+    go.focus = 6;
+    go.navigate(GridDirection::Up, |_| 1);
+    // It used to go to the first column, by index.
+    assert_eq!(go.focus, 4);
+}
+
+#[test]
+fn grid_retarget_during_spring_overshoot_doesnt_jump() {
+    use niri_config::animations::{Kind, SpringParams};
+
+    use super::grid_overview::{GridItem, GridOverview, GridSource};
+    use super::OverviewProgress;
+
+    let mut options = Options::default();
+    options.animations.window_movement.0 = niri_config::Animation {
+        off: false,
+        kind: Kind::Spring(SpringParams {
+            damping_ratio: 0.3,
+            stiffness: 800,
+            epsilon: 0.0001,
+        }),
+    };
+    let options = Rc::new(options);
+    let mut clock = Clock::with_time(Duration::ZERO);
+    let mut go = GridOverview::<TestWindow>::new(clock.clone(), options);
+    go.open = true;
+    go.progress = Some(OverviewProgress::Open);
+
+    let area = Rectangle::from_size(Size::from((1000., 1000.)));
+    let items = |sizes: &[f64]| {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(id, w)| {
+                let source = GridSource {
+                    size: Size::from((*w, 300.)),
+                    pos: None,
+                };
+                (GridItem::Floating { window_id: id + 1 }, source)
+            })
+            .collect::<Vec<_>>()
+    };
+    go.compute_layout(&items(&[300., 300.]), area, true);
+    // A change that starts the rearrange animation.
+    go.compute_layout(&items(&[300., 900.]), area, true);
+
+    // Run the spring into its overshoot.
+    let mut t = Duration::ZERO;
+    while go.rearrange_anim.as_ref().unwrap().value() <= 1.05 {
+        t += Duration::from_millis(1);
+        assert!(t < Duration::from_secs(2), "the spring never overshot");
+        clock.set_unadjusted(t);
+    }
+
+    // The second window is the one whose cell changes.
+    let visual = |go: &GridOverview<TestWindow>| {
+        let (item, info) = &go.layout.entries[1];
+        go.entry_visual_transform(item, info, info.target_pos)
+    };
+    let before = visual(&go);
+
+    // A passive recompute, like a window committing a new size, retargets the running animation.
+    go.compute_layout(&items(&[300., 600.]), area, false);
+    let after = visual(&go);
+
+    approx::assert_abs_diff_eq!(before.0.x, after.0.x, epsilon = 0.5);
+    approx::assert_abs_diff_eq!(before.0.y, after.0.y, epsilon = 0.5);
+    approx::assert_abs_diff_eq!(before.1, after.1, epsilon = 0.001);
+}
+
+#[test]
+fn grid_column_inserted_in_the_middle_doesnt_take_over_its_neighbours_cell() {
+    use super::grid_overview::{GridItem, GridOverview, GridSource};
+    use super::OverviewProgress;
+
+    let options = Rc::new(Options::default());
+    let mut go = GridOverview::<TestWindow>::new(Clock::with_time(Duration::ZERO), options);
+    go.open = true;
+    go.progress = Some(OverviewProgress::Open);
+
+    let area = Rectangle::from_size(Size::from((1600., 1000.)));
+    let columns = |ids: &[usize]| {
+        ids.iter()
+            .enumerate()
+            .map(|(col_idx, id)| {
+                let item = GridItem::Column {
+                    col_idx,
+                    window_id: *id,
+                };
+                let source = GridSource {
+                    size: Size::from((400., 300.)),
+                    pos: None,
+                };
+                (item, source)
+            })
+            .collect::<Vec<_>>()
+    };
+    go.compute_layout(&columns(&[1, 2, 3]), area, true);
+    let old_cell_of_2 = go.find_grid_info(&2).unwrap().target_pos;
+
+    // Window 4 opens as a new column between 1 and 2.
+    go.compute_layout(&columns(&[1, 4, 2, 3]), area, true);
+
+    // The new column used to match the old column at its index, window 2's, and fly out of
+    // window 2's old cell with window 2's scale.
+    let start_of_4 = go
+        .entry_positions
+        .iter()
+        .find(|(item, _)| item.window_id() == &4)
+        .map(|(_, pos)| *pos)
+        .unwrap();
+    assert_ne!(start_of_4, old_cell_of_2);
+}

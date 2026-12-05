@@ -21,7 +21,8 @@ use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
 use super::focus_ring::FocusRingRenderElement;
 use super::tab_indicator::{TabIndicator, TabInfo};
 use super::scrolling::{
-    Column, ColumnWidth, ScrollDirection, ScrollingSpace, ScrollingSpaceRenderElement,
+    Column, ColumnWidth, ScrollDirection, ScrollingPart, ScrollingSpace,
+    ScrollingSpaceRenderElement,
 };
 use super::shadow::Shadow;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
@@ -422,6 +423,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
+        self.remember_tile_above_floating();
+        self.update_focus_rings_shown();
+
         self.scrolling
             .update_render_elements(is_active && !self.floating_is_active.get(), layer);
 
@@ -731,6 +735,12 @@ impl<W: LayoutElement> Workspace<W> {
     ) {
         self.enter_output_for_window(tile.window());
         tile.restore_to_floating = is_floating;
+        // A tile comes in below the floating windows, until it is focused here.
+        tile.above_floating = false;
+        // A new floating window shows on top of every tiled window.
+        if is_floating {
+            self.lower_tiles_below_floating();
+        }
 
         match target {
             WorkspaceAddWindowTarget::Auto => {
@@ -743,11 +753,31 @@ impl<W: LayoutElement> Workspace<W> {
                     self.floating.add_tile(tile, activate);
 
                     if activate || self.scrolling.is_empty() {
-                        self.floating_is_active = FloatingActive::Yes;
+                        self.activate_floating_space();
                     }
                 } else {
-                    self.scrolling
-                        .add_tile(None, tile, activate, width, is_full_width, anim);
+                    // Ported from shorin: when the grid is open, insert the new window into the
+                    // column right after the currently focused grid column.
+                    let grid_col_idx = self.grid_overview.as_ref().and_then(|go| {
+                        if !go.open {
+                            return None;
+                        }
+                        let (item, _) = go.layout.entries.get(go.focus)?;
+                        match item {
+                            GridItem::Column { col_idx, .. } => Some(*col_idx),
+                            GridItem::Tab { col_idx, .. } => Some(*col_idx),
+                            GridItem::Floating { .. } => None,
+                        }
+                    });
+
+                    self.scrolling.add_tile(
+                        grid_col_idx.map(|c| c + 1),
+                        tile,
+                        activate,
+                        width,
+                        is_full_width,
+                        anim,
+                    );
 
                     if activate {
                         self.floating_is_active = FloatingActive::No;
@@ -793,7 +823,7 @@ impl<W: LayoutElement> Workspace<W> {
                     }
 
                     if activate || self.scrolling.is_empty() {
-                        self.floating_is_active = FloatingActive::Yes;
+                        self.activate_floating_space();
                     }
                 } else if floating_has_window {
                     self.scrolling
@@ -861,7 +891,7 @@ impl<W: LayoutElement> Workspace<W> {
         } else {
             // Scrolling should remain focused if both are empty.
             if self.scrolling.is_empty() && !self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::Yes;
+                self.activate_floating_space();
             }
         }
     }
@@ -1602,8 +1632,9 @@ impl<W: LayoutElement> Workspace<W> {
             }
 
             self.floating.add_tile(removed.tile, target_is_active);
+            self.lower_tiles_below_floating();
             if target_is_active {
-                self.floating_is_active = FloatingActive::Yes;
+                self.activate_floating_space();
             }
         }
 
@@ -1647,11 +1678,11 @@ impl<W: LayoutElement> Workspace<W> {
             return;
         }
 
-        self.floating_is_active = if self.floating_is_active.get() {
-            FloatingActive::No
+        if self.floating_is_active.get() {
+            self.floating_is_active = FloatingActive::No;
         } else {
-            FloatingActive::Yes
-        };
+            self.activate_floating_space();
+        }
     }
 
     pub fn move_floating_window(
@@ -1665,6 +1696,8 @@ impl<W: LayoutElement> Workspace<W> {
             self.floating.has_window(id)
         }) {
             self.floating.move_window(id, x, y, animate);
+            // The grid shows floating windows around where they are.
+            self.refresh_grid_overview_layout(Vec::new());
         } else {
             // If the target tile isn't floating, set its stored floating position.
             let tile = if let Some(id) = id {
@@ -1755,13 +1788,23 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
-        let scrolling = self.scrolling.tiles_with_render_positions();
+        // The tiles above the floating windows come first. The active tile is the first one.
+        let active_above = self.active_tile_above_floating();
+        let mut above = Vec::new();
+        let mut below = Vec::new();
+        for (idx, entry) in self.scrolling.tiles_with_render_positions().enumerate() {
+            if entry.0.above_floating || active_above && idx == 0 {
+                above.push(entry);
+            } else {
+                below.push(entry);
+            }
+        }
 
         let floating = self.floating.tiles_with_render_positions();
         let visible = self.is_floating_visible();
         let floating = floating.map(move |(tile, pos)| (tile, pos, visible));
 
-        floating.chain(scrolling)
+        above.into_iter().chain(floating).chain(below)
     }
 
     pub fn tiles_with_render_positions_mut(
@@ -1827,16 +1870,60 @@ impl<W: LayoutElement> Workspace<W> {
         R::Error: Send + Sync + 'static,
         TileRenderElement<R>: RenderElement<R>,
     {
-        let scrolling_focus_ring = focus_ring && !self.floating_is_active();
+        // The tiles above the floating windows may have rendered already.
+        let part = if layer.is_normal() && self.tiles_above_floating() {
+            self.below_floating_part()
+        } else {
+            ScrollingPart::All
+        };
+
+        // Each tile knows whether its ring shows, see update_focus_rings_shown().
         self.scrolling
-            .render(ctx, xray_pos, scrolling_focus_ring, layer, &mut |elem| {
+            .render(ctx, xray_pos, focus_ring, layer, part, &mut |elem| {
                 push(elem.into())
             });
     }
 
+    /// Renders the tiles above the floating windows when they go above them.
+    ///
+    /// The closing windows of both spaces go on top of them: a floating window that just closed
+    /// was on top until focus went back to the scrolling space, and a scrolling window that just
+    /// closed was usually the active tile.
+    pub fn render_scrolling_above_floating<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        if !self.tiles_above_floating() {
+            return;
+        }
+
+        if self.is_floating_visible() {
+            let view_rect = Rectangle::from_size(self.view_size);
+            self.floating
+                .render_closing_windows(ctx.r(), view_rect, &mut |elem| push(elem.into()));
+        }
+
+        self.scrolling.render(
+            ctx,
+            xray_pos,
+            focus_ring,
+            RenderLayer::Normal,
+            self.above_floating_part(),
+            &mut |elem| push(elem.into()),
+        );
+    }
+
     pub fn render_floating<R: NiriRenderer>(
         &self,
-        ctx: RenderCtx<R>,
+        mut ctx: RenderCtx<R>,
         xray_pos: XrayPos,
         focus_ring: bool,
         layer: RenderLayer,
@@ -1852,15 +1939,17 @@ impl<W: LayoutElement> Workspace<W> {
         }
 
         let view_rect = Rectangle::from_size(self.view_size);
-        let floating_focus_ring = focus_ring && self.floating_is_active();
-        self.floating.render(
-            ctx,
-            xray_pos,
-            view_rect,
-            floating_focus_ring,
-            layer,
-            &mut |elem| push(elem.into()),
-        );
+
+        // The closing windows may have rendered above the scrolling tiles already.
+        if layer.is_normal() && !self.tiles_above_floating() {
+            self.floating
+                .render_closing_windows(ctx.r(), view_rect, &mut |elem| push(elem.into()));
+        }
+
+        self.floating
+            .render(ctx, xray_pos, focus_ring, layer, &mut |elem| {
+                push(elem.into())
+            });
     }
 
     pub fn render_shadow<R: NiriRenderer>(
@@ -1966,6 +2055,53 @@ impl<W: LayoutElement> Workspace<W> {
         TileRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
     {
+        // Ported from shorin: when the grid is open, start the closing animation at the window's
+        // grid cell instead of its normal position.
+        let grid_target = {
+            let go = self.grid_overview.as_ref().filter(|go| go.open);
+            go.and_then(|go| {
+                let item = self.grid_item_for_window(window)?;
+                let (_, info) = go
+                    .layout
+                    .entries
+                    .iter()
+                    .find(|(entry, _)| entry.matches_animation_key(&item))?;
+                let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, &item, info);
+
+                if self.floating.has_window(window) {
+                    let tile_size = self
+                        .floating
+                        .tiles()
+                        .find(|tile| tile.window().id() == window)
+                        .map(|tile| tile.tile_size().upscale(visual_scale))
+                        .unwrap_or(info.target_size);
+                    return Some((true, tile_size, visual_pos));
+                }
+
+                let preview = self.scrolling.grid_preview_with_stable_origin(&item)?;
+                let preview_tile = preview
+                    .tiles
+                    .into_iter()
+                    .find(|tile| tile.tile.window().id() == window)?;
+                let tile_size = preview_tile.tile.tile_size().upscale(visual_scale);
+                let tile_pos = visual_pos + preview_tile.pos.upscale(visual_scale);
+                Some((false, tile_size, tile_pos))
+            })
+        };
+
+        if let Some((is_floating, tile_size, tile_pos)) = grid_target {
+            if is_floating {
+                self.floating.start_close_animation_for_window_at(
+                    renderer, window, tile_size, tile_pos, blocker,
+                );
+            } else {
+                self.scrolling.start_close_animation_for_window_at(
+                    renderer, window, tile_size, tile_pos, blocker,
+                );
+            }
+            return;
+        }
+
         if self.floating.has_window(window) {
             self.floating
                 .start_close_animation_for_window(renderer, window, blocker);
@@ -1997,6 +2133,13 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
         // This logic is consistent with tiles_with_render_positions().
+        let tiles_above_floating = self.tiles_above_floating();
+        if tiles_above_floating {
+            if let Some(rv) = self.scrolling.window_under(pos, self.above_floating_part()) {
+                return Some(rv);
+            }
+        }
+
         if self.is_floating_visible() {
             if let Some(rv) = self
                 .floating
@@ -2007,7 +2150,12 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
 
-        self.scrolling.window_under(pos)
+        let part = if tiles_above_floating {
+            self.below_floating_part()
+        } else {
+            ScrollingPart::All
+        };
+        self.scrolling.window_under(pos, part)
     }
 
     pub fn resize_edges_under(&self, pos: Point<f64, Logical>) -> Option<ResizeEdge> {
@@ -2076,7 +2224,7 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn activate_window(&mut self, window: &W::Id) -> bool {
         if self.floating.activate_window(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.activate_floating_space();
             true
         } else if self.scrolling.activate_window(window) {
             self.floating_is_active = FloatingActive::No;
@@ -2088,7 +2236,7 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn activate_window_without_raising(&mut self, window: &W::Id) -> bool {
         if self.floating.activate_window_without_raising(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.activate_floating_space();
             true
         } else if self.scrolling.activate_window(window) {
             self.floating_is_active = match self.floating_is_active {
@@ -3523,6 +3671,31 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    /// Tells every tile whether its focus ring shows: the active window of the active space.
+    ///
+    /// Tiles grow their ring in and shrink it back as this changes. Not while the grid overview
+    /// shows, though: it draws its own rings, and a tile ring caught mid-way would pop when the
+    /// grid hands back to it.
+    fn update_focus_rings_shown(&mut self) {
+        let animate = self
+            .grid_overview
+            .as_ref()
+            .is_none_or(|go| !go.open && go.progress.is_none());
+        let floating_is_active = self.floating_is_active.get();
+
+        let active = self.scrolling.active_window().map(|win| win.id().clone());
+        for tile in self.scrolling.tiles_mut() {
+            let shown = !floating_is_active && Some(tile.window().id()) == active.as_ref();
+            tile.set_focus_ring_shown(shown, animate);
+        }
+
+        let active = self.floating.active_window().map(|win| win.id().clone());
+        for tile in self.floating.tiles_mut() {
+            let shown = floating_is_active && Some(tile.window().id()) == active.as_ref();
+            tile.set_focus_ring_shown(shown, animate);
+        }
+    }
+
     // ===== ported from shorin: update_grid_focus_rings =====
     fn update_grid_focus_rings(&mut self, is_active: bool) {
         let scale = self.scale.fractional_scale();
@@ -4162,10 +4335,6 @@ impl<W: LayoutElement> Workspace<W> {
             .filter(|id| self.windows().any(|w| w.id() == id))
     }
 
-    fn activate_floating_space(&mut self) {
-        self.floating_is_active = FloatingActive::Yes;
-    }
-
     // ===== ported from shorin: activate_window_from_grid =====
     // ADAPTATION: shorin first restores a minimized window here via
     // `Workspace::set_window_minimized`. Our fork still uses the strip-pool model for
@@ -4737,9 +4906,64 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
 
-    fn active_tile_above_floating(&self) -> bool {
-        // TODO(07): track above-floating z-order once minimize/floating parity lands.
-        false
+    /// Whether the active tiled window renders above the floating windows.
+    ///
+    /// This is the case with `focused-window-above-floating` when the scrolling space is active.
+    /// A scrolling window activated without raising (by focus-follows-mouse) leaves the floating
+    /// windows on top.
+    pub fn active_tile_above_floating(&self) -> bool {
+        self.options.layout.focused_window_above_floating
+            && matches!(self.floating_is_active, FloatingActive::No)
+            && self.scrolling.active_window().is_some()
+    }
+
+    /// Whether any tiled window is above the floating windows: with
+    /// `focused-window-above-floating`, the tiled windows focused since a floating window last
+    /// was stay above the floating windows, in focus order.
+    pub fn tiles_above_floating(&self) -> bool {
+        self.options.layout.focused_window_above_floating
+            && (self.active_tile_above_floating()
+                || self.scrolling.tiles().any(|tile| tile.above_floating))
+    }
+
+    /// Which tiles are above the floating windows, for rendering and hit-testing.
+    fn above_floating_part(&self) -> ScrollingPart {
+        ScrollingPart::AboveFloating {
+            active: self.active_tile_above_floating(),
+        }
+    }
+
+    fn below_floating_part(&self) -> ScrollingPart {
+        ScrollingPart::BelowFloating {
+            active: self.active_tile_above_floating(),
+        }
+    }
+
+    /// Makes the floating space active, which brings the floating windows back above all tiled
+    /// windows.
+    fn activate_floating_space(&mut self) {
+        self.floating_is_active = FloatingActive::Yes;
+        self.lower_tiles_below_floating();
+    }
+
+    fn lower_tiles_below_floating(&mut self) {
+        for tile in self.scrolling.tiles_mut() {
+            tile.above_floating = false;
+        }
+    }
+
+    /// Keeps the active tiled window above the floating windows once focus moves on to another
+    /// tiled window.
+    fn remember_tile_above_floating(&mut self) {
+        if !self.options.layout.focused_window_above_floating {
+            self.lower_tiles_below_floating();
+            return;
+        }
+        if self.active_tile_above_floating() {
+            if let Some(tile) = self.scrolling.active_tile_mut() {
+                tile.above_floating = true;
+            }
+        }
     }
 
 }

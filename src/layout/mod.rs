@@ -2148,6 +2148,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn window_is_in_open_grid_overview(&self, id: &W::Id) -> bool {
+        // A window dragged over the grid is out of the layout for the time being, but it is still
+        // a grid window rather than one sitting on top of the grid (like an ignore-grid-overview
+        // one), e.g. the wheel over it should keep switching workspaces.
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return self.is_grid_overview_open_on(&move_.output);
@@ -3600,7 +3603,13 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 InteractiveMoveState::Moving(move_) => {
                     assert_eq!(self.clock, move_.tile.clock);
-                    assert!(move_.tile.window().pending_sizing_mode().is_normal());
+                    if move_.is_floating {
+                        assert!(
+                            move_.tile.window().pending_sizing_mode().is_normal(),
+                            "interactively moved floating tile cannot be fullscreen or maximized"
+                        );
+                        assert!(!move_.is_maximized);
+                    }
 
                     move_.tile.verify_invariants();
 
@@ -3656,6 +3665,16 @@ impl<W: LayoutElement> Layout<W> {
         let mut seen_workspace_id = HashSet::new();
         let mut seen_workspace_name = Vec::<String>::new();
 
+        if let MonitorSet::Normal { monitors, .. } = &self.monitor_set {
+            if self.grid_all_monitors() {
+                let open = monitors[0].is_grid_overview_open();
+                assert!(
+                    monitors.iter().all(|mon| mon.is_grid_overview_open() == open),
+                    "with grid-all-monitors, the grid overview must be open on all monitors or none"
+                );
+            }
+        }
+
         let (monitors, &primary_idx, &active_monitor_idx) = match &self.monitor_set {
             MonitorSet::Normal {
                 monitors,
@@ -3667,6 +3686,11 @@ impl<W: LayoutElement> Layout<W> {
                     assert!(
                         workspace.has_windows_or_name(),
                         "with no outputs there cannot be empty unnamed workspaces"
+                    );
+
+                    assert!(
+                        !workspace.is_grid_overview_open(),
+                        "with no outputs there cannot be an open grid overview"
                     );
 
                     assert_eq!(self.clock, workspace.clock);
@@ -4195,6 +4219,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_width(&mut self, forwards: bool) {
+        // In the grid overview, these act on the grid focus, which is the grabbed window while it
+        // is being moved; it isn't in any workspace then.
+        if self.is_grid_overview_open() && self.interactive_move_is_moving() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -4248,6 +4277,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_full_width(&mut self) {
+        if self.is_grid_overview_open() && self.interactive_move_is_moving() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -4255,10 +4287,17 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_column_width(&mut self, change: SizeChange) {
+        if self.is_grid_overview_open() && self.interactive_move_is_moving() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
         workspace.set_column_width(change);
+    }
+
+    fn interactive_move_is_moving(&self) -> bool {
+        matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
     }
 
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
@@ -4641,6 +4680,11 @@ impl<W: LayoutElement> Layout<W> {
                 removed.is_floating,
                 None,
             );
+            // Give the window a cell in the target grid right away, rather than on its next
+            // commit, and move the grid focus to it when it became active.
+            if let Some(ws) = mon.workspaces.iter_mut().find(|ws| ws.id() == ws_id) {
+                ws.on_window_added_in_grid(&window);
+            }
             if activate.map_smart(|| false) {
                 *active_monitor_idx = new_idx;
             }
@@ -4807,7 +4851,9 @@ impl<W: LayoutElement> Layout<W> {
 
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
+                let snapshots = ws.grid_window_visual_snapshots();
                 ws.set_fullscreen(id, is_fullscreen);
+                ws.refresh_grid_overview_layout(snapshots);
                 return;
             }
         }
@@ -5388,15 +5434,26 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
-                // Fullscreen and maximized windows keep their state: grabbing a window shouldn't
-                // resize it. The pending sizing mode travels with the window, so dropping it into
-                // a new column makes that column fullscreen or maximized again.
-                let is_maximized = self
-                    .workspaces()
-                    .find_map(|(_, _, ws)| {
-                        ws.scrolling().columns().find(|col| col.contains(window))
-                    })
-                    .is_some_and(|col| col.is_pending_maximized());
+                // Remember whether this drag started in the grid before the window leaves its
+                // workspace. Ordinary drags retain the compositor's existing behavior of
+                // unfullscreening/unmaximizing first; grid drags carry the mode with the cell.
+                let started_in_grid = self.window_is_in_open_grid_overview(window);
+
+                // Fullscreen and maximized windows keep their state when grabbed from the grid.
+                let is_maximized = started_in_grid
+                    && self
+                        .workspaces()
+                        .find_map(|(_, _, ws)| {
+                            ws.scrolling().columns().find(|col| col.contains(window))
+                        })
+                        .is_some_and(|col| col.is_pending_maximized());
+
+                if !started_in_grid {
+                    if let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(window)) {
+                        ws.set_fullscreen(window, false);
+                        ws.set_maximized(window, false);
+                    }
+                }
 
                 let RemovedTile {
                     mut tile,
