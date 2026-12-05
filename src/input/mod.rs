@@ -1066,6 +1066,9 @@ impl State {
                 let focus = self.niri.layout.focus().map(|m| m.window.clone());
                 if let Some(window) = focus {
                     self.niri.layout.toggle_fullscreen(&window);
+                    if self.niri.layout.is_grid_overview_open() {
+                        self.niri.layout.confirm_grid_selection();
+                    }
                     // FIXME: granular
                     self.niri.queue_redraw_all();
                 }
@@ -1083,6 +1086,9 @@ impl State {
                 let focus = self.niri.layout.focus().map(|m| m.window.clone());
                 if let Some(window) = focus {
                     self.niri.layout.toggle_windowed_fullscreen(&window);
+                    if self.niri.layout.is_grid_overview_open() {
+                        self.niri.layout.confirm_grid_selection();
+                    }
                     // FIXME: granular
                     self.niri.queue_redraw_all();
                 }

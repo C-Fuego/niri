@@ -1876,6 +1876,12 @@ impl<W: LayoutElement> Layout<W> {
                 if ws.activate_window(window) {
                     *active_monitor_idx = monitor_idx;
 
+                    // Keep the grid focus on the active window, otherwise the grid keeps
+                    // highlighting, and Return confirms, some other window.
+                    if ws.is_grid_overview_open() {
+                        ws.set_grid_focus_for_window(window);
+                    }
+
                     // If currently in the middle of a vertical swipe between the target workspace
                     // and some other, don't switch the workspace.
                     match &mon.workspace_switch {
@@ -1923,6 +1929,28 @@ impl<W: LayoutElement> Layout<W> {
 
                     return;
                 }
+            }
+        }
+    }
+
+    /// Activates a window coming from an external source (xdg-activation, foreign-toplevel, IPC).
+    ///
+    /// In the grid, this picks the window's cell if the window just opened into the open grid;
+    /// otherwise it dismisses the grid so that activation behaves as usual.
+    pub fn activate_window_from_activation(&mut self, window: &W::Id) {
+        let keep_grid_open = self.active_workspace().is_some_and(|ws| {
+            ws.is_grid_overview_open() && ws.grid_window_was_added_while_open(window)
+        });
+
+        if self.is_grid_overview_open() && !keep_grid_open {
+            self.dismiss_grid_overview();
+        }
+
+        self.activate_window(window);
+
+        if keep_grid_open {
+            if let Some(ws) = self.active_workspace_mut() {
+                ws.set_grid_focus_for_window(window);
             }
         }
     }

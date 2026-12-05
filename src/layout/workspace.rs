@@ -1278,7 +1278,27 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.center_visible_columns();
     }
 
+    // ===== ported from shorin: implicit_grid_window =====
+    fn implicit_grid_window(&self, window: Option<&W::Id>) -> Option<W::Id> {
+        if window.is_none() && self.is_grid_overview_open() {
+            self.grid_action_window()
+        } else {
+            None
+        }
+    }
+
     pub fn toggle_width(&mut self, forwards: bool) {
+        if self.is_grid_overview_open() {
+            if let Some(id) = self.grid_action_window() {
+                if self.floating.has_window(&id) {
+                    self.floating.toggle_window_width(Some(&id), forwards);
+                } else {
+                    self.scrolling.toggle_window_width(Some(&id), forwards);
+                }
+                return;
+            }
+        }
+
         if self.floating_is_active.get() {
             self.floating.toggle_window_width(None, forwards);
         } else {
@@ -1287,6 +1307,15 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_full_width(&mut self) {
+        if self.is_grid_overview_open() {
+            if let Some(id) = self.grid_action_window() {
+                if !self.floating.has_window(&id) {
+                    self.scrolling.toggle_full_width_for_window(&id);
+                }
+                return;
+            }
+        }
+
         if self.floating_is_active.get() {
             // Leave this unimplemented for now. For good UX, this probably needs moving the tile
             // to be against the left edge of the working area while it is full-width.
@@ -1296,6 +1325,16 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_column_width(&mut self, change: SizeChange) {
+        if self.is_grid_overview_open() {
+            if let Some(id) = self.grid_action_window() {
+                if self.floating.has_window(&id) {
+                    self.floating.set_window_width(Some(&id), change, true);
+                } else {
+                    self.scrolling.set_window_width(Some(&id), change);
+                }
+                return;
+            }
+        }
         if self.floating_is_active.get() {
             self.floating.set_window_width(None, change, true);
         } else {
@@ -1304,6 +1343,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1314,6 +1356,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1324,6 +1369,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1333,6 +1381,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1343,6 +1394,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
