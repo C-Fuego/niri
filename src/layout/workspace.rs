@@ -3289,7 +3289,7 @@ impl<W: LayoutElement> Workspace<W> {
         // a cell like any other minimized window, and keeps it once restored from there until
         // the grid opens again.
         let win = tile.window();
-        false // TODO(07): window-rule ignore-grid-overview not ported yet
+        win.rules().ignore_grid_overview == Some(true)
             && !win.is_minimized()
             && !self
                 .grid_overview
