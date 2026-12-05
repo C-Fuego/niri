@@ -54,7 +54,7 @@ use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
 pub use self::monitor::MonitorRenderElement;
 use self::monitor::{Monitor, WorkspaceSwitch};
-use self::workspace::{OutputId, Workspace};
+use self::workspace::{GridWindowVisual, OutputId, Workspace};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::scrolling::ScrollDirection;
@@ -2409,6 +2409,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_left(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_left();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2416,6 +2429,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_right(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_right();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2423,6 +2449,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_first(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_column_to_first();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2430,6 +2469,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_last(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_column_to_last();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2437,6 +2489,27 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_left_or_to_output(&mut self, output: &Output) -> bool {
+        if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_move_action() {
+            let moved_within = self
+                .active_workspace_mut()
+                .is_some_and(|workspace| workspace.move_left());
+            // A minimized cell is only reordered within its workspace: moving it to another output
+            // would act on the active column, which belongs to a different window.
+            let to_output = !moved_within && !self.is_minimized(&focus_id);
+            if to_output {
+                self.move_column_to_output_unchecked(output, None, true);
+            }
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+            return to_output;
+        }
+        if self.grid_move_guard() {
+            return false;
+        }
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.move_left() {
                 return false;
@@ -2448,6 +2521,27 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_right_or_to_output(&mut self, output: &Output) -> bool {
+        if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_move_action() {
+            let moved_within = self
+                .active_workspace_mut()
+                .is_some_and(|workspace| workspace.move_right());
+            // A minimized cell is only reordered within its workspace: moving it to another output
+            // would act on the active column, which belongs to a different window.
+            let to_output = !moved_within && !self.is_minimized(&focus_id);
+            if to_output {
+                self.move_column_to_output_unchecked(output, None, true);
+            }
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+            return to_output;
+        }
+        if self.grid_move_guard() {
+            return false;
+        }
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.move_right() {
                 return false;
@@ -2459,6 +2553,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_index(&mut self, index: usize) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_column_to_index(index);
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2466,6 +2573,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down(&mut self) {
+        if self
+            .run_active_grid_move_action_preserving_move_animations(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_down();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2473,6 +2593,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up(&mut self) {
+        if self
+            .run_active_grid_move_action_preserving_move_animations(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_up();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2480,6 +2613,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2487,6 +2623,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up_or_to_workspace_up(&mut self) {
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2494,6 +2633,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_minimized(id) {
+                return;
+            }
+        }
+        if window.is_none()
+            && self
+                .run_active_grid_overview_action(|this| {
+                    if let Some(workspace) = this.active_workspace_mut() {
+                        workspace.consume_or_expel_window_left(None);
+                    }
+                })
+                .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -2517,6 +2676,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_or_expel_window_right(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_minimized(id) {
+                return;
+            }
+        }
+        if window.is_none()
+            && self
+                .run_active_grid_overview_action(|this| {
+                    if let Some(workspace) = this.active_workspace_mut() {
+                        workspace.consume_or_expel_window_right(None);
+                    }
+                })
+                .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -2760,6 +2939,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_up(&mut self, focus: bool) {
+        let activate = if focus {
+            ActivateWindow::Smart
+        } else {
+            ActivateWindow::No
+        };
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| mon.active_workspace_idx.saturating_sub(1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| {
+                        monitor.move_to_workspace_up(activate);
+                        true
+                    })
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2772,6 +2971,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_down(&mut self, focus: bool) {
+        let activate = if focus {
+            ActivateWindow::Smart
+        } else {
+            ActivateWindow::No
+        };
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| (mon.active_workspace_idx + 1).min(mon.workspaces.len() - 1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| {
+                        monitor.move_to_workspace_down(activate);
+                        true
+                    })
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2789,11 +3008,31 @@ impl<W: LayoutElement> Layout<W> {
         idx: usize,
         activate: ActivateWindow,
     ) {
+        if window.is_none()
+            && self.run_active_grid_overview_action_if_moved(
+                |mon| idx.min(mon.workspaces.len() - 1),
+                |this| {
+                    this.active_monitor()
+                        .is_some_and(|monitor| {
+                            monitor.move_to_workspace(None, idx, activate);
+                            true
+                        })
+                },
+            )
+        {
+            return;
+        }
+        // A window named explicitly (by id) is moved even with the grid open; only moves of the
+        // grid focus go through the grid action above.
+        if window.is_none() && self.grid_move_guard() {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
         }
+        let source_grid = window.and_then(|window| self.grid_snapshot_for_window(window));
 
         let monitor = if let Some(window) = window {
             match &mut self.monitor_set {
@@ -2812,9 +3051,28 @@ impl<W: LayoutElement> Layout<W> {
             monitor
         };
         monitor.move_to_workspace(window, idx, activate);
+
+        if let Some((ws_id, focus, snapshots)) = source_grid {
+            self.refresh_grid_workspace_after_action(ws_id, focus, true, snapshots);
+        }
     }
 
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| mon.active_workspace_idx.saturating_sub(1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| {
+                        monitor.move_column_to_workspace_up(activate);
+                        true
+                    })
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2822,6 +3080,21 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace_down(&mut self, activate: bool) {
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| (mon.active_workspace_idx + 1).min(mon.workspaces.len() - 1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| {
+                        monitor.move_column_to_workspace_down(activate);
+                        true
+                    })
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2829,6 +3102,21 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace(&mut self, idx: usize, activate: bool) {
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| idx.min(mon.workspaces.len() - 1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| {
+                        monitor.move_column_to_workspace(idx, activate);
+                        true
+                    })
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2871,6 +3159,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_into_column(&mut self) {
+        if self
+            .run_active_grid_overview_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.consume_into_column();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2878,6 +3179,29 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn expel_from_column(&mut self) {
+        if self.is_grid_overview_open() {
+            let preferred_focus = self
+                .active_workspace()
+                .and_then(|workspace| workspace.grid_expel_from_column_preferred_focus());
+            let Some((ws_id, focus_id, window_visual_snapshots)) =
+                self.active_grid_overview_action()
+            else {
+                return;
+            };
+            if let Some(workspace) = self.active_workspace_mut() {
+                workspace.expel_from_column();
+            }
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                preferred_focus.or(Some(focus_id)),
+                true,
+                window_visual_snapshots,
+            );
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2885,6 +3209,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn swap_window_in_direction(&mut self, direction: ScrollDirection) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.swap_window_in_direction(direction);
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2892,6 +3229,17 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
+        if self
+            .run_active_grid_overview_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.toggle_column_tabbed_display();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2899,6 +3247,17 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_column_display(&mut self, display: ColumnDisplay) {
+        if self
+            .run_active_grid_overview_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.set_column_display(display);
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3842,6 +4201,23 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_floating(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_minimized(id) {
+                return;
+            }
+        }
+        if self.grid_move_guard() {
+            let moving_target = self.interactive_move.as_ref().is_some_and(|move_| {
+                move_.moving().is_some_and(|move_| {
+                    window.is_none() || window == Some(move_.tile.window().id())
+                })
+            });
+            if !moving_target {
+                self.run_grid_window_action(window, |ws, window| ws.toggle_window_floating(window));
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 move_.is_floating = !move_.is_floating;
@@ -3905,6 +4281,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 if move_.is_floating != floating {
@@ -3912,6 +4294,12 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 return;
             }
+        }
+        if self.grid_move_guard() {
+            self.run_grid_window_action(window, |ws, window| {
+                ws.set_window_floating(window, floating)
+            });
+            return;
         }
 
         let workspace = if let Some(window) = window {
@@ -3997,6 +4385,35 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_output(
+        &mut self,
+        window: Option<&W::Id>,
+        output: &Output,
+        target_ws_idx: Option<usize>,
+        activate: ActivateWindow,
+    ) {
+        if window.is_none() {
+            if let Some((ws_id, focus_id, window_visual_snapshots)) =
+                self.active_grid_overview_action()
+            {
+                self.move_to_output_unchecked(None, output, target_ws_idx, activate);
+                self.refresh_grid_workspace_after_action(
+                    ws_id,
+                    Some(focus_id),
+                    true,
+                    window_visual_snapshots,
+                );
+                return;
+            }
+        }
+
+        let source_grid = window.and_then(|window| self.grid_snapshot_for_window(window));
+        self.move_to_output_unchecked(window, output, target_ws_idx, activate);
+        if let Some((ws_id, focus, snapshots)) = source_grid {
+            self.refresh_grid_workspace_after_action(ws_id, focus, true, snapshots);
+        }
+    }
+
+    fn move_to_output_unchecked(
         &mut self,
         window: Option<&W::Id>,
         output: &Output,
@@ -4099,6 +4516,27 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_output(
+        &mut self,
+        output: &Output,
+        target_ws_idx: Option<usize>,
+        activate: bool,
+    ) {
+        if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_overview_action()
+        {
+            self.move_column_to_output_unchecked(output, target_ws_idx, activate);
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+            return;
+        }
+
+        self.move_column_to_output_unchecked(output, target_ws_idx, activate);
+    }
+
+    fn move_column_to_output_unchecked(
         &mut self,
         output: &Output,
         target_ws_idx: Option<usize>,
@@ -5857,6 +6295,185 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn is_overview_open(&self) -> bool {
         self.overview_open
+    }
+
+    fn active_grid_overview_action(
+        &mut self,
+    ) -> Option<(WorkspaceId, W::Id, Vec<GridWindowVisual<W>>)> {
+        self.active_grid_action_target(false)
+    }
+
+    /// Like [`Self::active_grid_overview_action`], but for moves of the focused cell.
+    ///
+    /// A minimized cell can never become the strip's active column, so it must not be restored and
+    /// activated here: the workspace's move methods reorder its placeholder column in place, which
+    /// keeps it minimized.
+    fn active_grid_move_action(
+        &mut self,
+    ) -> Option<(WorkspaceId, W::Id, Vec<GridWindowVisual<W>>)> {
+        self.active_grid_action_target(true)
+    }
+
+    fn active_grid_action_target(
+        &mut self,
+        allow_minimized: bool,
+    ) -> Option<(WorkspaceId, W::Id, Vec<GridWindowVisual<W>>)> {
+        let ws = self.active_workspace_mut()?;
+        // A window outside the grid that has the focus (an ignore-grid-overview window the user
+        // clicked) takes actions as if the grid weren't open, rather than the grid's focused cell.
+        if !ws.is_grid_overview_open() || ws.active_ignored_floating_window_in_grid().is_some() {
+            return None;
+        }
+
+        let window_visual_snapshots = ws.grid_window_visual_snapshots();
+        let id = ws.grid_focused_window_id()?;
+        let keep_minimized = allow_minimized && ws.has_minimized_window(&id);
+        if !keep_minimized && !ws.activate_window_from_grid(&id) {
+            return None;
+        }
+        Some((ws.id(), id, window_visual_snapshots))
+    }
+
+    fn refresh_grid_workspace_after_action(
+        &mut self,
+        ws_id: WorkspaceId,
+        preferred_focus: Option<W::Id>,
+        stop_move_animations: bool,
+        window_visual_snapshots: Vec<GridWindowVisual<W>>,
+    ) {
+        let Some(ws) = self.workspaces_mut().find(|ws| ws.id() == ws_id) else {
+            return;
+        };
+
+        ws.refresh_grid_overview_after_action(
+            preferred_focus.as_ref(),
+            stop_move_animations,
+            window_visual_snapshots,
+        );
+    }
+
+    fn run_active_grid_overview_action<R>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        self.run_active_grid_overview_action_inner(action, true, false)
+    }
+
+    /// Like [`Self::run_active_grid_overview_action`], but for moves: a minimized focused cell is
+    /// reordered as-is instead of being restored first.
+    fn run_active_grid_move_action<R>(&mut self, action: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        self.run_active_grid_overview_action_inner(action, true, true)
+    }
+
+    /// [`Self::run_active_grid_move_action`] that keeps in-flight move animations, for moves
+    /// within a column.
+    fn run_active_grid_move_action_preserving_move_animations<R>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        self.run_active_grid_overview_action_inner(action, false, true)
+    }
+
+    /// Like [`Self::run_active_grid_overview_action`], but skips the grid refresh when the
+    /// action was a no-op (e.g. pressing move-to-workspace at the edge of the workspace list).
+    /// Refreshing a no-op move would otherwise restart the rearrange animation and make the
+    /// moved window/column jump.
+    fn run_active_grid_overview_action_if_moved(
+        &mut self,
+        target_workspace_idx: impl FnOnce(&Monitor<W>) -> usize,
+        action: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        // Moving to the workspace the window is already on does nothing. Check that before
+        // active_grid_overview_action(), which restores a minimized focused cell.
+        let Some(mon) = self.active_monitor_ref() else {
+            return false;
+        };
+        if target_workspace_idx(mon) == mon.active_workspace_idx {
+            return false;
+        }
+
+        let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_overview_action()
+        else {
+            return false;
+        };
+        let moved = action(self);
+        if moved {
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+        }
+        moved
+    }
+
+    fn run_active_grid_overview_action_inner<R>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> R,
+        stop_move_animations: bool,
+        allow_minimized: bool,
+    ) -> Option<R> {
+        let (ws_id, focus_id, window_visual_snapshots) =
+            self.active_grid_action_target(allow_minimized)?;
+        let rv = action(self);
+        self.refresh_grid_workspace_after_action(
+            ws_id,
+            Some(focus_id),
+            stop_move_animations,
+            window_visual_snapshots,
+        );
+        Some(rv)
+    }
+
+    /// Runs `action` on `window`'s workspace while the grid shows, then refreshes the grid. Without
+    /// a window, it acts on the window in the grid's focused cell, like the move binds.
+    fn run_grid_window_action(
+        &mut self,
+        window: Option<&W::Id>,
+        action: impl FnOnce(&mut Workspace<W>, Option<&W::Id>),
+    ) {
+        let Some(id) = window else {
+            self.run_active_grid_move_action(|this| {
+                if let Some(ws) = this.active_workspace_mut() {
+                    action(ws, None);
+                }
+            });
+            return;
+        };
+        let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) else {
+            return;
+        };
+        let window_visual_snapshots = ws.grid_window_visual_snapshots();
+        action(ws, Some(id));
+        ws.refresh_grid_overview_after_action(Some(id), true, window_visual_snapshots);
+    }
+
+    fn grid_move_guard(&self) -> bool {
+        // Actions on a window outside the grid that has the focus go through as if the grid
+        // weren't open.
+        self.is_grid_overview_open()
+            && self
+                .active_workspace()
+                .is_none_or(|ws| ws.active_ignored_floating_window_in_grid().is_none())
+    }
+
+    /// For a window about to leave a workspace with an open grid, that workspace and what to
+    /// refresh its grid with afterwards: the grid focus to keep (unless it's the window) and the
+    /// visuals to animate from.
+    fn grid_snapshot_for_window(
+        &self,
+        window: &W::Id,
+    ) -> Option<(WorkspaceId, Option<W::Id>, Vec<GridWindowVisual<W>>)> {
+        let ws = self
+            .workspaces()
+            .map(|(_, _, ws)| ws)
+            .find(|ws| ws.has_window(window))?;
+        if !ws.is_grid_overview_open() {
+            return None;
+        }
+        let focus = ws.grid_focused_window_id().filter(|focus| focus != window);
+        Some((ws.id(), focus, ws.grid_window_visual_snapshots()))
     }
 }
 
