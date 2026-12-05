@@ -1780,6 +1780,13 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn active_window_visual_rectangle(&self) -> Option<Rectangle<f64, Logical>> {
+        if let Some(go) = &self.grid_overview {
+            if go.is_fully_open() {
+                if let Some(info) = go.focused_info() {
+                    return Some(Rectangle::new(info.target_pos, info.target_size));
+                }
+            }
+        }
         if self.floating_is_active.get() {
             self.floating.active_window_visual_rectangle()
         } else {
@@ -1873,7 +1880,31 @@ impl<W: LayoutElement> Workspace<W> {
         )
     }
 
+    pub fn ignored_floating_window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
+        if !self.is_floating_visible() {
+            return None;
+        }
+
+        self.floating
+            .tiles_with_render_positions()
+            .find_map(|(tile, tile_pos)| {
+                if !self.tile_ignores_grid_overview(tile) {
+                    return None;
+                }
+
+                HitType::hit_tile(tile, tile_pos, pos)
+            })
+    }
+
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
+        if self
+            .grid_overview
+            .as_ref()
+            .is_some_and(|go| go.open || go.progress.is_some() || go.are_animations_ongoing())
+        {
+            return None;
+        }
+
         self.scrolling.fullscreen_window_above_top_layer()
     }
 
@@ -2018,6 +2049,9 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn update_window(&mut self, window: &W::Id, serial: Option<Serial>) {
         if !self.floating.update_window(window, serial) {
             self.scrolling.update_window(window, serial);
+        }
+        if self.is_grid_overview_open() {
+            self.recompute_grid_overview_layout(false);
         }
     }
 
@@ -4132,12 +4166,29 @@ impl<W: LayoutElement> Workspace<W> {
         self.floating_is_active = FloatingActive::Yes;
     }
 
-    // Simplified variant of shorin's activate_window_from_grid (no saved view offset yet).
+    // ===== ported from shorin: activate_window_from_grid =====
+    // ADAPTATION: shorin first restores a minimized window here via
+    // `Workspace::set_window_minimized`. Our fork still uses the strip-pool model for
+    // minimization (Layout::minimized + Layout::unminimize_window), so the workspace has no
+    // in-place minimize to call, and minimized windows aren't part of any workspace (hence they
+    // never become grid cells until the phase-3 placeholder model lands). Layout restores
+    // minimized windows through its own activation paths. The saved-view-offset logic below is
+    // ported in full.
     pub fn activate_window_from_grid(&mut self, window: &W::Id) -> bool {
+        let previous_window = self
+            .grid_overview
+            .as_ref()
+            .and_then(|go| go.saved_active_window_id.clone());
+        let previous_view_pos = self.grid_overview.as_ref().map(|go| go.saved_view_offset);
+
         if self.floating.activate_window(window) {
             self.activate_floating_space();
             true
-        } else if self.scrolling.activate_window(window) {
+        } else if self.scrolling.activate_window_from_grid(
+            window,
+            previous_window.as_ref(),
+            previous_view_pos,
+        ) {
             self.floating_is_active = FloatingActive::No;
             true
         } else {

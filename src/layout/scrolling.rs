@@ -873,6 +873,25 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
     }
 
+    // ===== ported from shorin: activate_column_from_grid =====
+    fn activate_column_from_grid(
+        &mut self,
+        idx: usize,
+        prev_idx: Option<usize>,
+        target_x: Option<f64>,
+    ) {
+        let new_view_offset = self.compute_new_view_offset_for_column(target_x, idx, prev_idx);
+        self.view_offset = ViewOffset::Static(new_view_offset);
+
+        if self.active_column_idx != idx {
+            self.active_column_idx = idx;
+        }
+
+        self.activate_prev_column_on_removal = None;
+        self.view_offset_to_restore = None;
+        self.interactive_resize = None;
+    }
+
     pub(super) fn insert_position(&self, pos: Point<f64, Logical>) -> InsertPosition {
         if self.columns.is_empty() {
             return InsertPosition::NewColumn(0);
@@ -1511,6 +1530,36 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         column.activate_window(window);
         self.activate_column(column_idx);
+
+        true
+    }
+
+    // ===== ported from shorin: activate_window_from_grid =====
+    pub fn activate_window_from_grid(
+        &mut self,
+        window: &W::Id,
+        previous_window: Option<&W::Id>,
+        previous_view_pos: Option<f64>,
+    ) -> bool {
+        let column_idx = self.columns.iter().position(|col| col.contains(window));
+        let Some(column_idx) = column_idx else {
+            return false;
+        };
+        let previous_idx = previous_window
+            .and_then(|window| self.columns.iter().position(|col| col.contains(window)));
+        let previous_window_left_workspace = previous_window.is_some() && previous_idx.is_none();
+        let (previous_idx, previous_view_pos) = if previous_window_left_workspace {
+            let previous_idx = column_idx.checked_sub(1);
+            let previous_view_pos = previous_idx
+                .map(|idx| self.column_x(idx) - self.options.layout.gaps - self.working_area.loc.x);
+            (previous_idx, previous_view_pos)
+        } else {
+            (previous_idx, previous_view_pos)
+        };
+
+        let column = &mut self.columns[column_idx];
+        column.activate_window(window);
+        self.activate_column_from_grid(column_idx, previous_idx, previous_view_pos);
 
         true
     }
