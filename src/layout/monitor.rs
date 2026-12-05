@@ -319,6 +319,8 @@ impl<W: LayoutElement> Monitor<W> {
 
             ws.set_output(Some(output.clone()));
             ws.update_config(options.clone());
+            // The grid starts closed on a new monitor.
+            ws.close_grid_overview();
 
             if ws_id_to_activate.is_some_and(|id| ws.id() == id) {
                 active_workspace_idx = idx;
@@ -362,6 +364,8 @@ impl<W: LayoutElement> Monitor<W> {
 
         for ws in &mut self.workspaces {
             ws.set_output(None);
+            // Wherever the workspace ends up, it takes on that grid state.
+            ws.close_grid_overview();
         }
 
         self.workspaces
@@ -803,6 +807,8 @@ impl<W: LayoutElement> Monitor<W> {
 
         self.workspaces.insert(idx, ws);
 
+        self.sync_workspace_grid_overview(idx);
+
         if idx <= self.active_workspace_idx {
             self.active_workspace_idx += 1;
         }
@@ -831,8 +837,12 @@ impl<W: LayoutElement> Monitor<W> {
         // Push the workspaces from the removed monitor in the end, right before the
         // last, empty, workspace.
         let empty = self.workspaces.remove(self.workspaces.len() - 1);
+        let start = self.workspaces.len();
         self.workspaces.extend(workspaces);
         self.workspaces.push(empty);
+        for idx in start..self.workspaces.len() - 1 {
+            self.sync_workspace_grid_overview(idx);
+        }
 
         // If empty_workspace_above_first is set and the first workspace is now no longer empty,
         // add a new empty workspace on top.
