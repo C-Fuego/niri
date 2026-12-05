@@ -648,7 +648,7 @@ impl State {
                 break;
             }
 
-            let active_window_id = ws.active_window().map(|win| win.id().get());
+            let active_window_id = ipc_active_window_id(ws);
             if ipc_ws.active_window_id != active_window_id {
                 events.push(Event::WorkspaceActiveWindowChanged {
                     workspace_id: id,
@@ -696,7 +696,7 @@ impl State {
                         is_urgent: ws.is_urgent(),
                         is_active: mon.is_some_and(|mon| mon.active_workspace_idx() == ws_idx),
                         is_focused: Some(id) == focused_ws_id,
-                        active_window_id: ws.active_window().map(|win| win.id().get()),
+                        active_window_id: ipc_active_window_id(ws),
                     }
                 })
                 .collect();
@@ -725,6 +725,13 @@ impl State {
 
         let mut batch_change_layouts: Vec<(u64, WindowLayout)> = Vec::new();
 
+        // While the grid overview is open, report the grid-focused window as focused so that
+        // IPC consumers (e.g. waybar's focused-window title) follow the selection.
+        let grid_focused_window = (self.niri.keyboard_focus.is_layout()
+            && layout.is_grid_overview_open())
+            .then(|| layout.focus().map(|mapped| mapped.window.clone()))
+            .flatten();
+
         // Check for window changes.
         let mut seen = HashSet::new();
         let mut focused_id = None;
@@ -732,7 +739,11 @@ impl State {
             let id = mapped.id().get();
             seen.insert(id);
 
-            if mapped.is_focused() {
+            let is_focused = match &grid_focused_window {
+                Some(win) => mapped.window == *win,
+                None => mapped.is_focused(),
+            };
+            if is_focused {
                 focused_id = Some(id);
             }
 
@@ -762,7 +773,7 @@ impl State {
                 batch_change_layouts.push((id, window_layout));
             }
 
-            if mapped.is_focused() && !ipc_win.is_focused {
+            if is_focused && !ipc_win.is_focused {
                 events.push(Event::WindowFocusChanged { id: Some(id) });
             }
 
@@ -1027,4 +1038,23 @@ impl State {
         state.apply(event.clone());
         server.send_event(event);
     }
+}
+
+/// The active window of a workspace for IPC.
+///
+/// While the grid overview is open on it, that's the window in the focused cell, which closing the
+/// grid activates, or an ignore-grid-overview window that the user clicked, so that IPC consumers
+/// that show the active window of the focused workspace follow the selection.
+fn ipc_active_window_id(ws: &crate::layout::workspace::Workspace<Mapped>) -> Option<u64> {
+    if ws.is_grid_overview_open() {
+        if let Some(win) = ws.active_ignored_floating_window_in_grid() {
+            return Some(win.id().get());
+        }
+        if let Some(window) = ws.grid_focused_window_id() {
+            if let Some(mapped) = ws.windows().find(|mapped| mapped.window == window) {
+                return Some(mapped.id().get());
+            }
+        }
+    }
+    ws.active_window().map(|win| win.id().get())
 }
