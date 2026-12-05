@@ -3938,6 +3938,14 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
+        // The grid overview doesn't render the scrolling insert hint: its cells live at other
+        // visual positions than the layout puts the windows, so the hint would fly around. A
+        // proper grid drop highlight is pending.
+        if self.is_grid_overview_open() {
+            self.interactive_move = Some(InteractiveMoveState::Moving(move_));
+            return;
+        }
+
         let _span = tracy_client::span!("Layout::update_insert_hint::update");
 
         if let Some(mon) = self.monitor_for_output_mut(&move_.output) {
