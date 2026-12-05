@@ -49,6 +49,12 @@ pub struct ClosingWindow {
     /// Position in the workspace.
     pos: Point<f64, Logical>,
 
+    /// Scale needed to fit captured contents into the target geometry.
+    ///
+    /// The Vulkan snapshot path keeps the captured texture at native size instead of pre-rendering
+    /// a scaled texture like shorin's GLES path, so the waiting frame must apply this scale too.
+    snapshot_scale: f64,
+
     /// How much the texture should be offset.
     buffer_offset: Point<f64, Logical>,
 
@@ -153,6 +159,7 @@ impl ClosingWindow {
             block_out_from: snapshot.block_out_from,
             geo_size,
             pos,
+            snapshot_scale: (geo_size.w / snapshot.size.w.max(1.)).max(0.),
             buffer_offset,
             buffer_with_blocked_out_bg_offset,
             blocked_out_buffer_offset,
@@ -209,9 +216,13 @@ impl ClosingWindow {
                 );
 
                 let elem = UniversalTextureRenderElement(elem);
-                let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
+                let elem = RescaleRenderElement::from_element(
+                    elem,
+                    Point::from((0, 0)),
+                    self.snapshot_scale,
+                );
 
-                let mut location = self.pos + offset;
+                let mut location = self.pos + offset.upscale(self.snapshot_scale);
                 location.x -= view_rect.loc.x;
                 let elem = RelocateRenderElement::from_element(
                     elem,
@@ -290,7 +301,7 @@ impl ClosingWindow {
         let elem = RescaleRenderElement::from_element(
             elem,
             (center - offset).to_physical_precise_round(scale),
-            ((1. - clamped_progress) / 5. + 0.8).max(0.),
+            (self.snapshot_scale * ((1. - clamped_progress) / 5. + 0.8)).max(0.),
         );
 
         let mut location = self.pos + offset;

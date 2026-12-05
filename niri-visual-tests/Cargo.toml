@@ -26,3 +26,11 @@ path = "src/bin/grid_focus_ring_headless.rs"
 [[bin]]
 name = "grid-layout-headless"
 path = "src/bin/grid_layout_headless.rs"
+
+[[bin]]
+name = "grid-minimized-headless"
+path = "src/bin/grid_minimized_headless.rs"
+
+[[bin]]
+name = "grid-issues-headless"
+path = "src/bin/grid_issues_headless.rs"

@@ -27,6 +27,7 @@ struct TestWindowInner {
     pending_sizing_mode: SizingMode,
     csd_shadow_width: i32,
     csd_shadow_buffer: SolidColorBuffer,
+    minimized: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,7 @@ impl TestWindow {
                 pending_sizing_mode: SizingMode::Normal,
                 csd_shadow_width: 0,
                 csd_shadow_buffer: SolidColorBuffer::new((0., 0.), [0., 0., 0., 0.3]),
+                minimized: false,
             })),
             rules: ResolvedWindowRules::default(),
         }
@@ -215,10 +217,16 @@ impl LayoutElement for TestWindow {
 
     fn set_floating(&mut self, _floating: bool) {}
 
-    fn set_minimized(&mut self, _minimized: bool) {}
+    // Real implementation, ported from shorin 4109fc7c (niri-visual-tests/src/test_window.rs).
+    // `Layout::is_window_minimized` treats `win.is_minimized()` as the source of truth in the
+    // in-place placeholder model, so the stub previously here made every minimize state read
+    // as `false`.
+    fn set_minimized(&mut self, minimized: bool) {
+        self.inner.borrow_mut().minimized = minimized;
+    }
 
     fn is_minimized(&self) -> bool {
-        false
+        self.inner.borrow().minimized
     }
 
     fn is_blocking_minimize(&self) -> bool {
