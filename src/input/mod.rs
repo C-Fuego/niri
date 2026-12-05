@@ -1832,15 +1832,19 @@ impl State {
             }
             Action::SwitchPresetColumnWidth => {
                 self.niri.layout.toggle_width(true);
+                self.leave_grid_overview_if_open();
             }
             Action::SwitchPresetColumnWidthBack => {
                 self.niri.layout.toggle_width(false);
+                self.leave_grid_overview_if_open();
             }
             Action::SwitchPresetWindowWidth => {
                 self.niri.layout.toggle_window_width(None, true);
+                self.leave_grid_overview_if_open();
             }
             Action::SwitchPresetWindowWidthBack => {
                 self.niri.layout.toggle_window_width(None, false);
+                self.leave_grid_overview_if_open();
             }
             Action::SwitchPresetWindowWidthById(id) => {
                 let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
@@ -1858,6 +1862,7 @@ impl State {
             }
             Action::SwitchPresetWindowHeight => {
                 self.niri.layout.toggle_window_height(None, true);
+                self.leave_grid_overview_if_open();
             }
             Action::SwitchPresetWindowHeightBack => {
                 self.niri.layout.toggle_window_height(None, false);
@@ -1902,11 +1907,13 @@ impl State {
             }
             Action::MaximizeColumn => {
                 self.niri.layout.toggle_full_width();
+                self.leave_grid_overview_if_open();
             }
             Action::MaximizeWindowToEdges => {
                 let focus = self.niri.layout.focus().map(|m| m.window.clone());
                 if let Some(window) = focus {
                     self.niri.layout.toggle_maximized(&window);
+                    self.leave_grid_overview_if_open();
                     // FIXME: granular
                     self.niri.queue_redraw_all();
                 }
@@ -2230,6 +2237,7 @@ impl State {
                     self.niri.queue_redraw_all();
                 } else {
                     self.niri.layout.set_column_width(change);
+                    self.leave_grid_overview_if_open();
                 }
             }
             Action::SetWindowWidth(change) => {
@@ -2240,6 +2248,7 @@ impl State {
                     self.niri.queue_redraw_all();
                 } else {
                     self.niri.layout.set_window_width(None, change);
+                    self.leave_grid_overview_if_open();
                 }
             }
             Action::SetWindowWidthById { id, change } => {
@@ -2257,6 +2266,7 @@ impl State {
                     self.niri.queue_redraw_all();
                 } else {
                     self.niri.layout.set_window_height(None, change);
+                    self.leave_grid_overview_if_open();
                 }
             }
             Action::SetWindowHeightById { id, change } => {
@@ -2268,6 +2278,7 @@ impl State {
             }
             Action::ResetWindowHeight => {
                 self.niri.layout.reset_window_height(None);
+                self.leave_grid_overview_if_open();
             }
             Action::ResetWindowHeightById(id) => {
                 let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
@@ -2277,6 +2288,8 @@ impl State {
                 }
             }
             Action::ExpandColumnToAvailableWidth => {
+                // This acts on the active column, so in the grid, confirm the selected window first.
+                self.leave_grid_overview_if_open();
                 self.niri.layout.expand_column_to_available_width();
             }
             Action::ShowHotkeyOverlay => {
@@ -4764,6 +4777,15 @@ impl State {
         evt: &impl AbsolutePositionEvent<I>,
     ) -> Option<Point<f64, Logical>> {
         self.compute_absolute_location(evt, self.niri.output_for_touch())
+    }
+
+    /// Confirms the grid selection and closes the grid, if it is open. Window actions that apply
+    /// to the selected cell exit the grid as they act.
+    fn leave_grid_overview_if_open(&mut self) {
+        if self.niri.layout.is_grid_overview_open() {
+            self.niri.layout.confirm_grid_selection();
+            self.niri.queue_redraw_all();
+        }
     }
 
     /// Whether a tap on the empty space around the grid (touch/tablet) should close it.
