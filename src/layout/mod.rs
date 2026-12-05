@@ -98,6 +98,7 @@ pub const RESIZE_ANIMATION_THRESHOLD: f64 = 10.;
 
 /// Pointer needs to move this far to pull a window from the layout.
 const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
+const GRID_INTERACTIVE_MOVE_START_THRESHOLD: f64 = 32. * 32.;
 
 /// Opacity of interactively moved tiles targeting the scrolling layout.
 const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
@@ -442,6 +443,8 @@ enum InteractiveMoveState<W: LayoutElement> {
         ///
         /// This helps the pointer remain inside the window as it resizes.
         pointer_ratio_within_window: (f64, f64),
+        /// Scale of the visual window geometry in the grid overview (1.0 elsewhere).
+        visual_scale: f64,
     },
     /// Moving; the window is no longer in the layout.
     Moving(InteractiveMoveData<W>),
@@ -465,6 +468,8 @@ struct InteractiveMoveData<W: LayoutElement> {
     ///
     /// This helps the pointer remain inside the window as it resizes.
     pub(self) pointer_ratio_within_window: (f64, f64),
+    /// Visual scale of the grabbed window, used when starting from grid overview.
+    pub(self) visual_scale: f64,
     /// Config overrides for the output where the window is currently located.
     ///
     /// Cached here to be accessible while an output is removed.
@@ -648,8 +653,13 @@ impl<W: LayoutElement> InteractiveMoveState<W> {
 }
 
 impl<W: LayoutElement> InteractiveMoveData<W> {
+    fn total_scale(&self, zoom: f64) -> f64 {
+        zoom * self.visual_scale
+    }
+
     fn tile_render_location(&self, zoom: f64) -> Point<f64, Logical> {
         let scale = Scale::from(self.output.current_scale().fractional_scale());
+        let total_scale = self.total_scale(zoom);
         let window_size = self.tile.window_size();
         let pointer_offset_within_window = Point::from((
             window_size.w * self.pointer_ratio_within_window.0,
@@ -657,7 +667,7 @@ impl<W: LayoutElement> InteractiveMoveData<W> {
         ));
         let pos = self.pointer_pos_within_output
             - (pointer_offset_within_window + self.tile.window_loc() - self.tile.render_offset())
-                .upscale(zoom);
+                .upscale(total_scale);
         // Round to physical pixels.
         pos.to_physical_precise_round(scale).to_logical(scale)
     }
@@ -1257,6 +1267,7 @@ impl<W: LayoutElement> Layout<W> {
                         // Unlock the view on the workspaces.
                         for ws in self.workspaces_mut() {
                             ws.dnd_scroll_gesture_end();
+                            ws.set_grid_grabbed_window(None);
                         }
 
                         return Some(RemovedTile {
@@ -3471,6 +3482,7 @@ impl<W: LayoutElement> Layout<W> {
                     window_id,
                     pointer_delta: _,
                     pointer_ratio_within_window: _,
+                    visual_scale: _,
                 } => {
                     assert!(
                         self.has_window(window_id),
@@ -5089,12 +5101,18 @@ impl<W: LayoutElement> Layout<W> {
             .find(|(tile, _, _)| tile.window().id() == &window_id)
             .unwrap();
         let window_offset = tile.window_loc();
+        let grid_visual_transform = ws.grid_window_visual_transform(&window_id);
+        let visual_scale = grid_visual_transform.map_or(1., |(_, scale)| scale);
 
-        let tile_pos = ws_geo.loc + tile_offset.upscale(zoom);
+        let tile_pos = if let Some((grid_tile_pos, _)) = grid_visual_transform {
+            ws_geo.loc + grid_tile_pos.upscale(zoom)
+        } else {
+            ws_geo.loc + tile_offset.upscale(zoom)
+        };
 
         let pointer_offset_within_window =
-            start_pos_within_output - tile_pos - window_offset.upscale(zoom);
-        let window_size = tile.window_size().upscale(zoom);
+            start_pos_within_output - tile_pos - window_offset.upscale(visual_scale * zoom);
+        let window_size = tile.window_size().upscale(visual_scale * zoom);
         let pointer_ratio_within_window = (
             f64::clamp(pointer_offset_within_window.x / window_size.w, 0., 1.),
             f64::clamp(pointer_offset_within_window.y / window_size.h, 0., 1.),
@@ -5104,6 +5122,7 @@ impl<W: LayoutElement> Layout<W> {
             window_id,
             pointer_delta: Point::from((0., 0.)),
             pointer_ratio_within_window,
+            visual_scale,
         });
 
         for mon in self.monitors_mut() {
@@ -5136,12 +5155,14 @@ impl<W: LayoutElement> Layout<W> {
                 window_id,
                 mut pointer_delta,
                 pointer_ratio_within_window,
+                visual_scale,
             } => {
                 if window_id != *window {
                     self.interactive_move = Some(InteractiveMoveState::Starting {
                         window_id,
                         pointer_delta,
                         pointer_ratio_within_window,
+                        visual_scale,
                     });
                     return false;
                 }
@@ -5153,12 +5174,17 @@ impl<W: LayoutElement> Layout<W> {
 
                 let (cx, cy) = (pointer_delta.x, pointer_delta.y);
                 let sq_dist = cx * cx + cy * cy;
+                let move_start_threshold = if self.window_is_in_open_grid_overview(&window_id) {
+                    GRID_INTERACTIVE_MOVE_START_THRESHOLD
+                } else {
+                    INTERACTIVE_MOVE_START_THRESHOLD
+                };
 
                 let factor = RubberBand {
                     stiffness: 1.0,
                     limit: 0.5,
                 }
-                .band(sq_dist / INTERACTIVE_MOVE_START_THRESHOLD);
+                .band(sq_dist / move_start_threshold);
 
                 let (is_floating, tile, workspace_config) = self
                     .workspaces_mut()
@@ -5181,9 +5207,10 @@ impl<W: LayoutElement> Layout<W> {
                     window_id: window_id.clone(),
                     pointer_delta,
                     pointer_ratio_within_window,
+                    visual_scale,
                 });
 
-                if !is_floating && sq_dist < INTERACTIVE_MOVE_START_THRESHOLD {
+                if !is_floating && sq_dist < move_start_threshold {
                     return true;
                 }
 
@@ -5206,19 +5233,35 @@ impl<W: LayoutElement> Layout<W> {
                         .map(|rv| (mon, rv))
                 }) {
                     if mon.output() == &output {
-                        let (_, tile_offset, _) = ws
-                            .tiles_with_render_positions()
-                            .find(|(tile, _, _)| tile.window().id() == window)
-                            .unwrap();
-
                         let zoom = mon.overview_zoom();
-                        tile_pos = Some((ws_geo.loc + tile_offset.upscale(zoom), zoom));
+                        let pos = if let Some((grid_tile_pos, _)) =
+                            ws.grid_window_visual_transform(window)
+                        {
+                            ws_geo.loc + grid_tile_pos.upscale(zoom)
+                        } else {
+                            let (_, tile_offset, _) = ws
+                                .tiles_with_render_positions()
+                                .find(|(tile, _, _)| tile.window().id() == window)
+                                .unwrap();
+                            ws_geo.loc + tile_offset.upscale(zoom)
+                        };
+                        tile_pos = Some((pos, zoom));
                     }
                 }
 
                 // Clear it before calling remove_window() to avoid running interactive_move_end()
                 // in the middle of interactive_move_update() and the confusion that causes.
                 self.interactive_move = None;
+
+                // While the grab is ongoing, the grid focus follows the grabbed window itself.
+                // Otherwise the focus ring would jump to some other cell on grab and back on
+                // drop.
+                if self.is_grid_overview_open() {
+                    let grabbed = window_id.clone();
+                    for ws in self.workspaces_mut() {
+                        ws.set_grid_grabbed_window(Some(grabbed.clone()));
+                    }
+                }
 
                 // Unset fullscreen before removing the tile. This will restore its size properly,
                 // and move it to floating if needed, so we don't have to deal with that here.
@@ -5276,6 +5319,7 @@ impl<W: LayoutElement> Layout<W> {
                     is_full_width,
                     is_floating,
                     pointer_ratio_within_window,
+                    visual_scale,
                     output_config,
                     workspace_config,
                 };
@@ -5401,6 +5445,11 @@ impl<W: LayoutElement> Layout<W> {
             unreachable!()
         };
 
+        // The grab is over; let the grid focus settle on the drop target normally.
+        for ws in self.workspaces_mut() {
+            ws.set_grid_grabbed_window(None);
+        }
+
         for mon in self.monitors_mut() {
             mon.dnd_scroll_gesture_end();
         }
@@ -5443,7 +5492,10 @@ impl<W: LayoutElement> Layout<W> {
                                     let pos_within_workspace =
                                         (move_.pointer_pos_within_output - geo.loc).downscale(zoom);
                                     let ws = &mut mon.workspaces[ws_idx];
-                                    ws.scrolling_insert_position(pos_within_workspace)
+                                    ws.grid_insert_position(pos_within_workspace)
+                                        .unwrap_or_else(|| {
+                                            ws.scrolling_insert_position(pos_within_workspace)
+                                        })
                                 };
 
                                 (position, Some(geo.loc))
@@ -5479,6 +5531,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 let win_id = move_.tile.window().id().clone();
                 let tile_render_loc = move_.tile_render_location(zoom);
+                let visual_scale = move_.visual_scale;
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon.idx_of_ws(ws_id).unwrap(),
@@ -5568,6 +5621,17 @@ impl<W: LayoutElement> Layout<W> {
                             None,
                         );
                     }
+                }
+
+                if let Some(ws) = mon.workspaces.iter_mut().find(|ws| ws.has_window(&win_id)) {
+                    // The grid moves the window on from where it was let go of, rather than
+                    // showing it in its spot right away.
+                    if let Some(offset) = offset {
+                        let pos = (tile_render_loc - offset).downscale(zoom);
+                        ws.start_grid_cell_at(&win_id, pos, visual_scale);
+                    }
+
+                    ws.on_window_added_in_grid(&win_id);
                 }
 
                 // needed because empty_workspace_above_first could have modified the idx

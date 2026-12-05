@@ -3688,6 +3688,159 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
 
+    // ===== ported from shorin: grid_insert_position =====
+    //
+    // Simplified versus shorin: no minimized placeholder cells yet (Phase 3), so a tiled window
+    // may be dropped into any cell. Hint areas are not computed.
+    pub(super) fn grid_insert_position(&self, pos: Point<f64, Logical>) -> Option<InsertPosition> {
+        let go = self.grid_overview.as_ref().filter(|go| go.open)?;
+        let column_count = self.scrolling.columns().count();
+
+        let is_tiled = |item: &GridItem<W>| !matches!(item, GridItem::Floating { .. });
+
+        // The focused cell first: it draws on top while cells animate over each other.
+        for pass in 0..2 {
+            for (idx, (item, info)) in go.layout.entries.iter().enumerate() {
+                if (idx == go.focus) != (pass == 0) || !is_tiled(item) {
+                    continue;
+                }
+
+                let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, item, info);
+                let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+                let visual_size = source_size.upscale(visual_scale);
+                if !Rectangle::new(visual_pos, visual_size).contains(pos) {
+                    continue;
+                }
+
+                return Some(self.grid_insert_position_for_item(
+                    item,
+                    pos,
+                    visual_pos,
+                    visual_scale,
+                    source_size,
+                    column_count,
+                ));
+            }
+        }
+
+        let mut nearest = None;
+        for (item, info) in go.layout.entries.iter().filter(|(item, _)| is_tiled(item)) {
+            let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, item, info);
+            let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+            let visual_size = source_size.upscale(visual_scale);
+            let rect = Rectangle::new(visual_pos, visual_size);
+
+            let dx = if pos.x < rect.loc.x {
+                rect.loc.x - pos.x
+            } else if pos.x > rect.loc.x + rect.size.w {
+                pos.x - (rect.loc.x + rect.size.w)
+            } else {
+                0.
+            };
+            let dy = if pos.y < rect.loc.y {
+                rect.loc.y - pos.y
+            } else if pos.y > rect.loc.y + rect.size.h {
+                pos.y - (rect.loc.y + rect.size.h)
+            } else {
+                0.
+            };
+            let dist_sq = dx * dx + dy * dy;
+
+            if nearest
+                .as_ref()
+                .is_none_or(|(_, _, _, _, _, best_dist_sq)| dist_sq < *best_dist_sq)
+            {
+                nearest = Some((item, info, visual_pos, visual_scale, source_size, dist_sq));
+            }
+        }
+
+        let (item, _info, visual_pos, visual_scale, source_size, dist_sq) = nearest?;
+        let max_distance = go.layout.gap.max(100.);
+        if dist_sq <= max_distance * max_distance {
+            return Some(self.grid_insert_position_for_item(
+                item,
+                pos,
+                visual_pos,
+                visual_scale,
+                source_size,
+                column_count,
+            ));
+        }
+
+        // Far from every cell: make a new column on the pointer's side of the nearest cell.
+        let center_x = visual_pos.x + source_size.w * visual_scale / 2.;
+        match item {
+            GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
+                if pos.x < center_x {
+                    Some(InsertPosition::NewColumn(*col_idx))
+                } else {
+                    Some(InsertPosition::NewColumn(col_idx + 1))
+                }
+            }
+            GridItem::Floating { .. } => Some(InsertPosition::NewColumn(column_count)),
+        }
+    }
+
+    // ===== ported from shorin: grid_insert_position_for_item =====
+    fn grid_insert_position_for_item(
+        &self,
+        item: &GridItem<W>,
+        pos: Point<f64, Logical>,
+        visual_pos: Point<f64, Logical>,
+        visual_scale: f64,
+        source_size: Size<f64, Logical>,
+        column_count: usize,
+    ) -> InsertPosition {
+        let source_pos = (pos - visual_pos).downscale(visual_scale.max(0.0001));
+        let edge = source_size.w * 0.25;
+
+        match item {
+            GridItem::Column { col_idx, .. } => {
+                if source_pos.x < edge {
+                    InsertPosition::NewColumn(*col_idx)
+                } else if source_pos.x > source_size.w - edge {
+                    InsertPosition::NewColumn(col_idx + 1)
+                } else {
+                    let tile_idx = self.grid_in_column_tile_insert_idx(item, source_pos.y);
+                    InsertPosition::InColumn(*col_idx, tile_idx)
+                }
+            }
+            GridItem::Tab {
+                col_idx, tile_idx, ..
+            } => {
+                if source_pos.x < edge {
+                    InsertPosition::NewColumn(*col_idx)
+                } else if source_pos.x > source_size.w - edge {
+                    InsertPosition::NewColumn(col_idx + 1)
+                } else {
+                    let after = source_pos.y >= source_size.h / 2.;
+                    InsertPosition::InColumn(*col_idx, tile_idx + usize::from(after))
+                }
+            }
+            GridItem::Floating { .. } => InsertPosition::NewColumn(column_count),
+        }
+    }
+
+    // ===== ported from shorin: grid_in_column_tile_insert_idx =====
+    fn grid_in_column_tile_insert_idx(&self, item: &GridItem<W>, y: f64) -> usize {
+        let Some(preview) = self.scrolling.grid_preview_with_stable_origin(item) else {
+            return 0;
+        };
+
+        for preview_tile in preview.tiles {
+            let top = preview_tile.pos.y;
+            let bottom = top + preview_tile.tile.tile_size().h;
+            if y < (top + bottom) / 2. {
+                return preview_tile.tile_idx;
+            }
+        }
+
+        self.scrolling.column_tile_count(match item {
+            GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => *col_idx,
+            GridItem::Floating { .. } => 0,
+        })
+    }
+
     // ===== ported from shorin: grid_window_target_visual_transform =====
     fn grid_window_target_visual_transform(
         &self,

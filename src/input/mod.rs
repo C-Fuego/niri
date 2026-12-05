@@ -3342,14 +3342,41 @@ impl State {
             if let Some(mapped) = self.niri.window_under_cursor() {
                 let window = mapped.window.clone();
 
-                // In the grid, a left click on a cell picks it and closes the grid, like
-                // confirming the selection with the keyboard. Dragging cells comes later.
-                if button == Some(MouseButton::Left)
+                // In grid overview, left-click can either confirm on release or start a move.
+                if self.niri.layout.window_is_in_open_grid_overview(&window)
+                    && button == Some(MouseButton::Left)
                     && !pointer.is_grabbed()
-                    && self.niri.layout.window_is_in_open_grid_overview(&window)
                 {
-                    self.niri.layout.confirm_grid_selection_for_window(&window);
-                    self.niri.suppressed_buttons.insert(button_code);
+                    let location = pointer.current_location();
+                    let start_data = PointerGrabStartData {
+                        focus: None,
+                        button: button_code,
+                        location,
+                    };
+                    let start_data = AnyStartData::Pointer(start_data);
+                    let icon = CursorIcon::Grabbing;
+                    if let Some(grab) =
+                        MoveGrab::new(self, start_data, window.clone(), false, Some(icon))
+                    {
+                        pointer.set_grab(self, grab, serial, Focus::Clear);
+                        self.niri
+                            .cursor_manager
+                            .set_cursor_image(CursorImageStatus::Named(icon));
+
+                        // Notify smithay about the button press so that pressed_buttons is
+                        // updated, allowing the grab to correctly detect when the initiating
+                        // button is released.
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button: button_code,
+                                state: button_state,
+                                serial,
+                                time: event.time(),
+                            },
+                        );
+                        pointer.frame(self);
+                    }
                     return;
                 }
 
