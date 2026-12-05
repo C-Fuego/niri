@@ -3140,18 +3140,18 @@ fn minimize_takes_window_out_of_the_layout_and_restores_it() {
 
     check_ops_on_layout(&mut layout, [Op::MinimizeWindow { id: 1 }]);
 
-    assert!(layout.is_minimized(&1), "window 1 should be minimized");
+    assert!(layout.is_window_minimized(&1), "window 1 should be minimized");
     assert!(
         !layout.workspaces().any(|(_, _, ws)| ws.has_window(&1)),
         "a minimized window must not be in any workspace"
     );
     // It's still a known window, just not a laid-out one.
     assert!(layout.has_window(&1));
-    assert!(!layout.is_minimized(&2));
+    assert!(!layout.is_window_minimized(&2));
 
     check_ops_on_layout(&mut layout, [Op::UnminimizeWindow { id: 1 }]);
 
-    assert!(!layout.is_minimized(&1));
+    assert!(!layout.is_window_minimized(&1));
     let restored_ws_id = layout
         .workspaces()
         .find(|(_, _, ws)| ws.has_window(&1))
@@ -3160,6 +3160,53 @@ fn minimize_takes_window_out_of_the_layout_and_restores_it() {
     assert_eq!(
         ws_id, restored_ws_id,
         "a restored window should return to its original workspace"
+    );
+}
+
+#[test]
+fn unminimize_last_restores_most_recent() {
+    // Ported from shorin src/layout/tests.rs unminimize_last_restores_most_recent: restore order
+    // must follow the minimize sequence numbers stamped at the minimize entry, not incidental
+    // container order.
+    let mut layout = Layout::default();
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::MinimizeWindow { id: 1 },
+            Op::MinimizeWindow { id: 2 },
+        ],
+    );
+
+    // The most recently minimized window is the one minimized last. In the pool model this must
+    // agree with the old ordering, the tail of the pool Vec (the previous source of
+    // Action::UnminimizeWindow).
+    assert_eq!(layout.last_minimized_window(), Some(2));
+    assert_eq!(
+        layout.last_minimized_window(),
+        layout.minimized_windows().last().map(|w| *w.id()),
+        "sequence-based ordering must match the old pool Vec tail ordering"
+    );
+
+    layout.unminimize_last_window();
+    layout.verify_invariants();
+
+    assert!(!layout.is_window_minimized(&2));
+    assert!(layout.is_window_minimized(&1));
+    assert_eq!(layout.last_minimized_window(), Some(1));
+    assert_eq!(
+        layout.last_minimized_window(),
+        layout.minimized_windows().last().map(|w| *w.id()),
+        "sequence-based ordering must match the old pool Vec tail ordering"
     );
 }
 
@@ -3194,7 +3241,7 @@ fn minimized_windows_are_not_in_any_workspace_but_stay_queryable() {
     );
     layout.verify_invariants();
 
-    assert!(layout.is_minimized(&1), "window should still be minimized");
+    assert!(layout.is_window_minimized(&1), "window should still be minimized");
 }
 
 #[test]
@@ -3216,14 +3263,14 @@ fn activating_a_minimized_window_restores_it() {
             Op::MinimizeWindow { id: 1 },
         ],
     );
-    assert!(layout.is_minimized(&1));
+    assert!(layout.is_window_minimized(&1));
 
     // Op::FocusWindow is Layout::activate_window, which is what niri IPC FocusWindow,
     // xdg-activation and wlr-foreign-toplevel activation all funnel into.
     check_ops_on_layout(&mut layout, [Op::FocusWindow(1)]);
 
     assert!(
-        !layout.is_minimized(&1),
+        !layout.is_window_minimized(&1),
         "activating should have restored it"
     );
     assert!(
@@ -3310,12 +3357,12 @@ fn minimized_window_survives_output_removal() {
         ],
     );
 
-    assert!(layout.is_minimized(&1));
+    assert!(layout.is_window_minimized(&1));
 
     // Restoring should fall back to a live workspace rather than dropping the window.
     check_ops_on_layout(&mut layout, [Op::UnminimizeWindow { id: 1 }]);
 
-    assert!(!layout.is_minimized(&1));
+    assert!(!layout.is_window_minimized(&1));
     assert!(
         layout.workspaces().any(|(_, _, ws)| ws.has_window(&1)),
         "a restored window must land on some workspace"
@@ -3337,7 +3384,7 @@ fn closing_a_minimized_window_removes_it_from_the_pool() {
         ],
     );
 
-    assert!(!layout.is_minimized(&1));
+    assert!(!layout.is_window_minimized(&1));
     assert!(!layout.has_window(&1));
 }
 

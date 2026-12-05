@@ -1378,7 +1378,7 @@ impl<W: LayoutElement> Layout<W> {
     /// Returns `true` if the window was in the layout and got minimized. Windows that are already
     /// minimized, or that aren't in the layout at all, return `false`.
     pub fn minimize_window(&mut self, window: &W::Id) -> bool {
-        if self.is_minimized(window) {
+        if self.is_window_minimized(window) {
             return false;
         }
 
@@ -1419,6 +1419,14 @@ impl<W: LayoutElement> Layout<W> {
         win.set_minimized(true);
         win.send_pending_configure();
 
+        // Stamp the most-recently-minimized ordering sequence (shorin tile.rs next_minimize_seq).
+        // shorin stamps it at each minimize site (scrolling/floating set_window_minimized); in the
+        // pool model every minimize funnels through this single entry, so stamping here covers all
+        // of them. It is cleared in unminimize_window(); closing a minimized window drops the tile
+        // together with the sequence. ADAPTATION: stage 3 P2 (in-place placeholder) moves this back
+        // to the per-workspace minimize sites.
+        tile.minimized_at = Some(tile::next_minimize_seq());
+
         self.minimized.push(MinimizedTile {
             tile,
             width,
@@ -1448,6 +1456,7 @@ impl<W: LayoutElement> Layout<W> {
         } = self.minimized.remove(idx);
 
         tile.window_mut().set_minimized(false);
+        tile.minimized_at = None;
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
@@ -1514,9 +1523,40 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Id of the most recently minimized window across all workspaces.
+    ///
+    /// ADAPTATION (pool model): shorin scans the workspace tiles for `minimized_at`; here minimized
+    /// tiles live in the `minimized` pool (their `Tile` carries the sequence number), so the scan
+    /// runs over the pool. Stage 3 P2 (in-place placeholder) switches back to the workspace scan.
+    pub fn last_minimized_window(&self) -> Option<W::Id> {
+        let mut best: Option<(W::Id, u64)> = None;
+        for min in &self.minimized {
+            if let Some(at) = min.tile.minimized_at {
+                if best.as_ref().is_none_or(|(_, best_at)| at > *best_at) {
+                    best = Some((min.tile.window().id().clone(), at));
+                }
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Restores the most recently minimized window.
+    ///
+    /// Ported from shorin for parity; there it is driven by the layout tests (the input
+    /// `Action::UnminimizeWindow` calls [`Self::last_minimized_window`] and the per-window
+    /// unminimize path, same as here).
+    pub fn unminimize_last_window(&mut self) {
+        if let Some(id) = self.last_minimized_window() {
+            // ADAPTATION: shorin calls the two-param `unminimize_window(&id, true)` (activate);
+            // our pool-model `unminimize_window` still takes one param and always activates.
+            // Stage 3 P2 changes this to the two-param signature.
+            self.unminimize_window(&id);
+        }
+    }
+
     /// Minimizes the window if it isn't minimized, restores it if it is.
     pub fn toggle_window_minimized(&mut self, window: &W::Id) {
-        if self.is_minimized(window) {
+        if self.is_window_minimized(window) {
             self.unminimize_window(window);
         } else {
             self.minimize_window(window);
@@ -2520,7 +2560,7 @@ impl<W: LayoutElement> Layout<W> {
                 .is_some_and(|workspace| workspace.move_left());
             // A minimized cell is only reordered within its workspace: moving it to another output
             // would act on the active column, which belongs to a different window.
-            let to_output = !moved_within && !self.is_minimized(&focus_id);
+            let to_output = !moved_within && !self.is_window_minimized(&focus_id);
             if to_output {
                 self.move_column_to_output_unchecked(output, None, true);
             }
@@ -2552,7 +2592,7 @@ impl<W: LayoutElement> Layout<W> {
                 .is_some_and(|workspace| workspace.move_right());
             // A minimized cell is only reordered within its workspace: moving it to another output
             // would act on the active column, which belongs to a different window.
-            let to_output = !moved_within && !self.is_minimized(&focus_id);
+            let to_output = !moved_within && !self.is_window_minimized(&focus_id);
             if to_output {
                 self.move_column_to_output_unchecked(output, None, true);
             }
@@ -2660,7 +2700,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
         // Layout operations are no-ops for minimized windows.
         if let Some(id) = window {
-            if self.is_minimized(id) {
+            if self.is_window_minimized(id) {
                 return;
             }
         }
@@ -2703,7 +2743,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn consume_or_expel_window_right(&mut self, window: Option<&W::Id>) {
         // Layout operations are no-ops for minimized windows.
         if let Some(id) = window {
-            if self.is_minimized(id) {
+            if self.is_window_minimized(id) {
                 return;
             }
         }
@@ -4379,7 +4419,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn toggle_window_floating(&mut self, window: Option<&W::Id>) {
         // Layout operations are no-ops for minimized windows.
         if let Some(id) = window {
-            if self.is_minimized(id) {
+            if self.is_window_minimized(id) {
                 return;
             }
         }
@@ -4459,7 +4499,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
         // Layout operations are no-ops for minimized windows.
         if let Some(id) = window {
-            if self.is_minimized(id) {
+            if self.is_window_minimized(id) {
                 return;
             }
         }
@@ -6581,7 +6621,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Whether the window is currently minimized.
-    pub fn is_minimized(&self, window: &W::Id) -> bool {
+    pub fn is_window_minimized(&self, window: &W::Id) -> bool {
         self.minimized
             .iter()
             .any(|min| min.tile.window().id() == window)

@@ -2397,13 +2397,11 @@ impl State {
                 }
             }
             Action::UnminimizeWindow => {
-                // Without an id, restore the most recently minimized window.
-                let window = self
-                    .niri
-                    .layout
-                    .minimized_windows()
-                    .last()
-                    .map(|m| m.window.clone());
+                // Without an id, restore the most recently minimized window. Order by the
+                // minimize sequence number, not by the pool Vec tail (shorin input/mod.rs
+                // Action::UnminimizeWindow): the sequence survives pool reorders and stays
+                // correct once the pool is gone (stage 3 in-place placeholder model).
+                let window = self.niri.layout.last_minimized_window();
                 if let Some(window) = window {
                     self.niri.layout.unminimize_window(&window);
                     self.niri.layout.activate_window(&window);
