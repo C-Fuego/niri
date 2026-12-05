@@ -622,6 +622,17 @@ impl<W: LayoutElement> Monitor<W> {
             workspace_idx += 1;
         }
 
+        self.open_grid_for_workspace_if_needed(workspace_idx);
+
+        if activate {
+            if let Some(id) = self.workspaces[workspace_idx]
+                .active_window()
+                .map(|window| window.id().clone())
+            {
+                self.workspaces[workspace_idx].on_window_added_in_grid(&id);
+            }
+        }
+
         if activate {
             self.activate_workspace(workspace_idx);
         }
@@ -669,6 +680,8 @@ impl<W: LayoutElement> Monitor<W> {
             workspace_idx += 1;
         }
 
+        self.open_grid_for_workspace_if_needed(workspace_idx);
+
         if allow_to_activate_workspace && activate.map_smart(|| false) {
             self.activate_workspace(workspace_idx);
         }
@@ -695,6 +708,8 @@ impl<W: LayoutElement> Monitor<W> {
 
         // Since we're adding window to an existing column, the workspace isn't empty, and
         // therefore cannot be the last one, so we never need to insert a new empty workspace.
+
+        self.open_grid_for_workspace_if_needed(workspace_idx);
 
         if allow_to_activate_workspace && activate {
             self.activate_workspace(workspace_idx);

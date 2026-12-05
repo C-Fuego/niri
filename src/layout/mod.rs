@@ -1125,6 +1125,10 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
+                if let Some(ws) = mon.workspaces.iter_mut().find(|ws| ws.has_window(&id)) {
+                    ws.on_window_added_in_grid(&id);
+                }
+
                 Some(&mon.output)
             }
             MonitorSet::NoOutputs { workspaces } => {
@@ -1199,6 +1203,8 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
+                ws.on_window_added_in_grid(&id);
+
                 None
             }
         }
@@ -1265,7 +1271,20 @@ impl<W: LayoutElement> Layout<W> {
                 for mon in monitors {
                     for (idx, ws) in mon.workspaces.iter_mut().enumerate() {
                         if ws.has_window(window) {
+                            let preserve_move_animations =
+                                ws.grid_window_close_preserves_move_animations(window);
+                            let window_visual_snapshots =
+                                ws.grid_window_visual_snapshots_for_closing_window(window);
+                            let grid_focus_successor = ws.prepare_grid_focus_for_removal(window);
+
                             let removed = ws.remove_tile(window, transaction);
+                            ws.on_window_closed_in_grid(
+                                window_visual_snapshots,
+                                !preserve_move_animations,
+                            );
+                            if let Some(id) = grid_focus_successor {
+                                ws.set_grid_focus_for_window(&id);
+                            }
 
                             // Clean up empty workspaces that are not active and not last.
                             if !ws.has_windows_or_name()
@@ -1299,7 +1318,20 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::NoOutputs { workspaces, .. } => {
                 for (idx, ws) in workspaces.iter_mut().enumerate() {
                     if ws.has_window(window) {
+                        let preserve_move_animations =
+                            ws.grid_window_close_preserves_move_animations(window);
+                        let window_visual_snapshots =
+                            ws.grid_window_visual_snapshots_for_closing_window(window);
+                        let grid_focus_successor = ws.prepare_grid_focus_for_removal(window);
+
                         let removed = ws.remove_tile(window, transaction);
+                        ws.on_window_closed_in_grid(
+                            window_visual_snapshots,
+                            !preserve_move_animations,
+                        );
+                        if let Some(id) = grid_focus_successor {
+                            ws.set_grid_focus_for_window(&id);
+                        }
 
                         // Clean up empty workspaces.
                         if !ws.has_windows_or_name() {
@@ -2879,6 +2911,31 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus(&self) -> Option<&W> {
+        if self.is_grid_overview_open() {
+            if let Some(win) = self
+                .active_workspace()
+                .and_then(|ws| ws.active_ignored_floating_window_in_grid())
+            {
+                return Some(win);
+            }
+
+            if let Some(id) = self.grid_focused_window_id() {
+                // While a cell is being dragged, the grid focus is the dragged window, which is
+                // held by the interactive move rather than by any workspace.
+                if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+                    if move_.tile.window().id() == &id {
+                        return Some(move_.tile.window());
+                    }
+                }
+
+                if let Some(win) = self
+                    .workspaces()
+                    .find_map(|(_, _, ws)| ws.windows().find(|w| *w.id() == id))
+                {
+                    return Some(win);
+                }
+            }
+        }
         self.focus_with_output().map(|(win, _out)| win)
     }
 
