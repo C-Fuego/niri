@@ -3302,6 +3302,24 @@ impl State {
                 }
             }
 
+            // Grid cells close on a middle click; windows outside the grid don't, be it on a
+            // monitor without the grid, or an ignore-grid-overview window over it.
+            if button == Some(MouseButton::Middle)
+                && !pointer.is_grabbed()
+                && !mod_down
+                && self.niri.window_under_cursor().is_some_and(|mapped| {
+                    self.niri
+                        .layout
+                        .window_is_in_open_grid_overview(&mapped.window)
+                })
+            {
+                if let Some(mapped) = self.niri.window_under_cursor() {
+                    mapped.toplevel().send_close();
+                    self.niri.suppressed_buttons.insert(button_code);
+                    return;
+                }
+            }
+
             if let Some(mapped) = self.niri.window_under_cursor() {
                 let window = mapped.window.clone();
 
@@ -3426,17 +3444,29 @@ impl State {
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
             } else if self.niri.layout.is_grid_overview_open()
+                && !self.niri.layout.is_overview_open()
                 && button == Some(MouseButton::Left)
                 && !pointer.is_grabbed()
                 && !self.niri.screenshot_ui.is_open()
                 && !self.niri.window_mru_ui.is_open()
+                && !self.niri.is_locked()
+                && !self.niri.exit_confirm_dialog.is_open()
             {
-                // A left click on the empty space around the grid closes it.
-                let location = pointer.current_location();
-                let over_layer_shell = self.niri.contents_under(location).layer.is_some();
-                if !over_layer_shell {
-                    self.niri.layout.close_grid_overview();
+                // A left click on the empty space around the grid closes it. A click on another
+                // output first focuses that output, like the regular overview does.
+                let output_under_cursor = self.niri.output_under_cursor();
+                let active_output = self.niri.layout.active_output().cloned();
+                if let Some(output) = output_under_cursor.filter(|o| active_output.as_ref() != Some(o))
+                {
+                    self.niri.layout.focus_output(&output);
                     self.niri.queue_redraw_all();
+                } else {
+                    let location = pointer.current_location();
+                    let over_layer_shell = self.niri.contents_under(location).layer.is_some();
+                    if !over_layer_shell {
+                        self.niri.layout.close_grid_overview();
+                        self.niri.queue_redraw_all();
+                    }
                 }
             } else if let Some((output, ws)) = is_overview_open
                 .then(|| self.niri.workspace_under_cursor(false))
