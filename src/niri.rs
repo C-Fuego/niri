@@ -192,8 +192,8 @@ use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::{TextureBuffer, UniversalTextureRenderElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
-    encompassing_geo, render_to_dmabuf, render_to_encompassing_texture, render_to_shm,
-    render_to_texture, render_to_vec, shaders, RenderCtx, RenderTarget,
+    encompassing_geo, render_and_download, render_to_dmabuf, render_to_encompassing_texture,
+    render_to_shm, render_to_texture, render_to_vec, shaders, RenderCtx, RenderTarget,
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
@@ -201,6 +201,7 @@ use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
+use crate::ui::pick_color_ui::PickColorUi;
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
@@ -484,6 +485,9 @@ pub struct Niri {
     pub locked_hint: Option<bool>,
 
     pub screenshot_ui: ScreenshotUi,
+    pub pick_color_ui: PickColorUi,
+    /// Set while rendering the picker's source region to prevent capturing the magnifier itself.
+    pub pick_color_capture: Cell<bool>,
     pub config_error_notification: ConfigErrorNotification,
     pub hotkey_overlay: HotkeyOverlay,
     pub exit_confirm_dialog: ExitConfirmDialog,
@@ -496,6 +500,7 @@ pub struct Niri {
 
     pub pick_window: Option<async_channel::Sender<Option<MappedId>>>,
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
+    pub pending_pick_color: Option<(Point<f64, Logical>, bool)>,
 
     pub debug_draw_opaque_regions: bool,
     pub debug_draw_damage: bool,
@@ -966,6 +971,39 @@ impl State {
                     self.signal_fifo(&output);
                 }
             }
+        }
+
+        // The grab only marks captures as requested. Do actual rendering after redraw returns,
+        // because rendering the pointer-following magnifier may query the pointer and must not
+        // run while the pointer grab is borrowed.
+        if self.niri.pick_color_ui.take_rendered() {
+            let location = self.niri.seat.get_pointer().unwrap().current_location();
+            self.update_pick_color_magnifier(location);
+            for output in self.niri.queued_outputs() {
+                if self.niri.is_queued(&output) {
+                    self.niri.redraw(&mut self.backend, &output);
+                }
+            }
+        }
+
+        if let Some((location, copy_to_clipboard)) = self.niri.pending_pick_color.take() {
+            let color = self
+                .niri
+                .output_under(location)
+                .and_then(|(output, pos)| self.niri.pick_color_ui.color_at(output, pos));
+            if copy_to_clipboard {
+                if let Some(color) = &color {
+                    crate::input::pick_color_grab::PickColorGrab::copy_to_clipboard(color, self);
+                }
+            }
+            if let Some(tx) = self.niri.pick_color.take() {
+                let _ = tx.send_blocking(color);
+            }
+            self.niri.pick_color_ui.close();
+            self.niri
+                .cursor_manager
+                .set_cursor_image(CursorImageStatus::default_named());
+            self.niri.queue_redraw_all();
         }
 
         {
@@ -2575,19 +2613,95 @@ impl State {
         }
     }
 
-    pub fn handle_pick_color(&mut self, tx: async_channel::Sender<Option<niri_ipc::PickedColor>>) {
+    pub fn update_pick_color_magnifier(&mut self, location: Point<f64, Logical>) {
+        if !self.niri.pick_color_ui.is_open() {
+            return;
+        }
+        let Some((output, pos)) = self
+            .niri
+            .output_under(location)
+            .map(|(output, pos)| (output.clone(), pos))
+        else {
+            if self.niri.pick_color_ui.clear() {
+                self.niri.queue_redraw_all();
+            }
+            return;
+        };
+        let scale = output.current_scale().fractional_scale();
+        let output_size = output
+            .current_transform()
+            .transform_size(output.current_mode().unwrap().size);
+        let half = self.niri.pick_color_ui.capture_half(scale);
+        let center = crate::ui::pick_color_ui::clamp_to_output(
+            pos.to_physical_precise_floor(scale),
+            output_size,
+        );
+        let origin = center - Point::from((half, half));
+        let side = half * 2 + 1;
+        self.niri.update_render_elements(Some(&output));
+        let niri = &self.niri;
+        let Some(pixels) = crate::with_primary_renderer_any!(self.backend, |renderer| {
+            niri.capture_pick_color_region(renderer, &output, origin, side)
+        })
+        .flatten() else {
+            return;
+        };
+        let region = crate::ui::pick_color_ui::Region {
+            output: output.clone(),
+            scale,
+            pos,
+            output_size,
+            origin,
+            side,
+            pixels,
+        };
+        let ui = &mut self.niri.pick_color_ui;
+        let changed = crate::with_primary_renderer_any!(self.backend, |renderer| {
+            ui.set_region(renderer, region)
+        })
+        .unwrap_or(false);
+        if changed {
+            self.niri.queue_redraw(&output);
+        }
+    }
+
+    pub fn handle_pick_color(
+        &mut self,
+        tx: async_channel::Sender<Option<niri_ipc::PickedColor>>,
+        copy_to_clipboard: bool,
+    ) {
+        if self.niri.is_locked()
+            || self.niri.screenshot_ui.is_open()
+            || self.niri.pick_color_ui.is_open()
+        {
+            let _ = tx.try_send(None);
+            return;
+        }
+        self.niri.pick_color_ui.open();
         let pointer = self.niri.seat.get_pointer().unwrap();
+        let location = pointer.current_location();
         let start_data = PointerGrabStartData {
             focus: None,
             button: 0,
-            location: pointer.current_location(),
+            location,
         };
-        let grab = PickColorGrab::new(start_data);
-        pointer.set_grab(self, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
+        let grab = PickColorGrab::new(start_data, copy_to_clipboard);
+        pointer.set_grab(self, grab, SERIAL_COUNTER.next_serial(), Focus::Keep);
         self.niri.pick_color = Some(tx);
         self.niri
             .cursor_manager
-            .set_cursor_image(CursorImageStatus::Named(CursorIcon::Crosshair));
+            .set_cursor_image(CursorImageStatus::Hidden);
+        let under = self.niri.contents_under(location);
+        pointer.motion(
+            self,
+            under.surface,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::now(),
+            },
+        );
+        self.update_pick_color_magnifier(location);
         self.niri.queue_redraw_all();
     }
 
@@ -2749,7 +2863,7 @@ impl State {
                 self.handle_take_screenshot(to_screenshot, include_cursor);
             }
             ScreenshotToNiri::PickColor(tx) => {
-                self.handle_pick_color(tx);
+                self.handle_pick_color(tx, false);
             }
         }
     }
@@ -3611,6 +3725,8 @@ impl Niri {
             locked_hint: None,
 
             screenshot_ui,
+            pick_color_ui: PickColorUi::new(),
+            pick_color_capture: Cell::new(false),
             config_error_notification,
             hotkey_overlay,
             exit_confirm_dialog,
@@ -3621,6 +3737,7 @@ impl Niri {
 
             pick_window: None,
             pick_color: None,
+            pending_pick_color: None,
 
             debug_draw_opaque_regions: false,
             debug_draw_damage: false,
@@ -4015,7 +4132,6 @@ impl Niri {
         if self.window_mru_ui.output() == Some(output) {
             self.cancel_mru();
         }
-
     }
 
     pub fn output_resized(&mut self, output: &Output) {
@@ -5493,6 +5609,14 @@ impl Niri {
             Kind::Unspecified,
         )
         .into();
+
+        // Draw the pick-color magnifier above the live scene, but never capture it into its own
+        // source region. Universal texture elements are required for the Vulkan renderer too.
+        if self.pick_color_ui.is_open() && !self.pick_color_capture.get() {
+            self.pick_color_ui.render_output(output, &mut |elem| {
+                push(OutputRenderElements::UniversalTexture(elem))
+            });
+        }
 
         // If the screenshot UI is open, draw it.
         if self.screenshot_ui.is_open() {
@@ -7292,6 +7416,52 @@ impl Niri {
         }
 
         self.queue_redraw_all();
+    }
+
+    pub fn capture_pick_color_region<R: NiriCaptureRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        origin: Point<i32, Physical>,
+        side: i32,
+    ) -> Option<Vec<u8>>
+    where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        WindowMruUiRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
+        // The capture path is generic over NiriCaptureRenderer, so ExportMem is in its trait
+        // bounds.
+        let scale = Scale::from(output.current_scale().fractional_scale());
+        let ctx = RenderCtx {
+            renderer,
+            target: RenderTarget::Output,
+            xray: None,
+        };
+        let was_capturing = self.pick_color_capture.replace(true);
+        let elements = self.render_to_vec(ctx, output, false);
+        self.pick_color_capture.set(was_capturing);
+
+        let mapping = render_and_download(
+            renderer,
+            Size::from((side, side)),
+            scale,
+            Transform::Normal,
+            Fourcc::Abgr8888,
+            elements.iter().rev().map(|elem| {
+                RelocateRenderElement::from_element(elem, origin.upscale(-1), Relocate::Relative)
+            }),
+        )
+        .map_err(|err| warn!("error capturing screen for color picking: {err:?}"))
+        .ok()?;
+        let pixels = renderer
+            .map_texture(&mapping)
+            .map_err(|err| warn!("error mapping color picker capture: {err:?}"))
+            .ok()?;
+        Some(pixels.to_vec())
     }
 
     pub fn capture_screenshots<'a, R: NiriCaptureRenderer>(

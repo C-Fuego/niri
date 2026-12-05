@@ -1,8 +1,7 @@
+use std::sync::Arc;
+
 use niri_ipc::PickedColor;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::ButtonState;
-use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
-use smithay::backend::renderer::ExportMem as _;
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
     GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -10,24 +9,62 @@ use smithay::input::pointer::{
     MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
 };
 use smithay::input::SeatHandler;
-use smithay::utils::{Logical, Physical, Point, Scale, Size, Transform};
+use smithay::utils::{Logical, Point};
+use smithay::wayland::selection::data_device::set_data_device_selection;
 
 use crate::niri::State;
-use crate::render_helpers::{render_and_download, RenderCtx, RenderTarget};
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 pub struct PickColorGrab {
     start_data: PointerGrabStartData<State>,
+    copy_to_clipboard: bool,
+    /// Buttons pressed during the grab. Their presses and releases never reach clients.
+    own_buttons: Vec<u32>,
+    /// The pick is over; the grab only waits for `own_buttons` to be released, so that the
+    /// releases don't reach clients and the pointer's pressed buttons stay in sync.
+    done: bool,
 }
 
 impl PickColorGrab {
-    pub fn new(start_data: PointerGrabStartData<State>) -> Self {
-        Self { start_data }
+    pub fn new(start_data: PointerGrabStartData<State>, copy_to_clipboard: bool) -> Self {
+        Self {
+            start_data,
+            copy_to_clipboard,
+            own_buttons: Vec::new(),
+            done: false,
+        }
     }
 
-    fn on_ungrab(&mut self, state: &mut State) {
+    /// Whether a button pressed before the grab started is still held, e.g. the click on a bar
+    /// button that launched the picker.
+    fn initiating_button_held(&self, handle: &PointerInnerHandle<'_, State>) -> bool {
+        handle
+            .current_pressed()
+            .iter()
+            .any(|button| !self.own_buttons.contains(button))
+    }
+
+    /// The client holding an initiating button keeps the pointer until the button is released,
+    /// like an implicit grab; everyone else loses it while picking.
+    fn focus(
+        &self,
+        handle: &PointerInnerHandle<'_, State>,
+    ) -> Option<(<State as SeatHandler>::PointerFocus, Point<f64, Logical>)> {
+        if self.initiating_button_held(handle) {
+            handle.current_focus()
+        } else {
+            None
+        }
+    }
+
+    fn finish(&mut self, state: &mut State) {
+        self.done = true;
         if let Some(tx) = state.niri.pick_color.take() {
             let _ = tx.send_blocking(None);
         }
+        state.niri.pick_color_ui.close();
         state
             .niri
             .cursor_manager
@@ -35,62 +72,21 @@ impl PickColorGrab {
         state.niri.queue_redraw_all();
     }
 
-    fn pick_color_at_point(location: Point<f64, Logical>, data: &mut State) -> Option<PickedColor> {
-        let (output, pos_within_output) = data.niri.output_under(location)?;
-        let output = output.clone();
-
-        crate::with_primary_renderer_any!(data.backend, |renderer| {
-            data.niri.update_render_elements(Some(&output));
-
-            let scale = Scale::from(output.current_scale().fractional_scale());
-            // FIXME: perhaps replace floor with round once we figure out the pointer behavior
-            // at the bottom/right edges of the monitors.
-            let pos = pos_within_output.to_physical_precise_floor(scale);
-            let size = Size::<i32, Physical>::from((1, 1));
-
-            let ctx = RenderCtx {
-                renderer,
-                // This is an interactive operation so we can render without blocking out.
-                target: RenderTarget::Output,
-                xray: None,
-            };
-            let elements = data.niri.render_to_vec(ctx, &output, false);
-
-            let mapping = match render_and_download(
-                renderer,
-                size,
-                scale,
-                Transform::Normal,
-                Fourcc::Abgr8888,
-                elements.iter().rev().map(|elem| {
-                    let offset = pos.upscale(-1);
-                    RelocateRenderElement::from_element(elem, offset, Relocate::Relative)
-                }),
-            ) {
-                Ok(mapping) => mapping,
-                Err(_) => return None,
-            };
-            let pixels = match renderer.map_texture(&mapping) {
-                Ok(pixels) => pixels,
-                Err(_) => return None,
-            };
-
-            if pixels.len() == 4 {
-                let rgb = [
-                    f64::from(pixels[0]) / 255.0,
-                    f64::from(pixels[1]) / 255.0,
-                    f64::from(pixels[2]) / 255.0,
-                ];
-                Some(PickedColor { rgb })
-            } else {
-                error!(
-                    "unexpected pixel data length: {} (expected 4)",
-                    pixels.len()
-                );
-                None
-            }
-        })
-        .flatten()
+    pub fn copy_to_clipboard(color: &PickedColor, data: &mut State) {
+        let [r, g, b] = color.rgb.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+        let text: Arc<[u8]> = Arc::from(format!("#{r:02x}{g:02x}{b:02x}").into_bytes());
+        set_data_device_selection(
+            &data.niri.display_handle,
+            &data.niri.seat,
+            vec![
+                String::from("text/plain;charset=utf-8"),
+                String::from("text/plain"),
+                String::from("UTF8_STRING"),
+                String::from("STRING"),
+                String::from("TEXT"),
+            ],
+            text,
+        );
     }
 }
 
@@ -102,7 +98,12 @@ impl PointerGrab<State> for PickColorGrab {
         _focus: Option<(<State as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        handle.motion(data, None, event);
+        let focus = self.focus(handle);
+        handle.motion(data, focus, event);
+        if !self.done {
+            data.niri.pick_color_ui.request_capture();
+            data.niri.queue_redraw_all();
+        }
     }
 
     fn relative_motion(
@@ -112,7 +113,8 @@ impl PointerGrab<State> for PickColorGrab {
         _focus: Option<(<State as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
         event: &RelativeMotionEvent,
     ) {
-        handle.relative_motion(data, None, event);
+        let focus = self.focus(handle);
+        handle.relative_motion(data, focus, event);
     }
 
     fn button(
@@ -121,28 +123,71 @@ impl PointerGrab<State> for PickColorGrab {
         handle: &mut PointerInnerHandle<'_, State>,
         event: &ButtonEvent,
     ) {
-        if event.state != ButtonState::Pressed {
-            return;
+        match event.state {
+            ButtonState::Pressed => {
+                self.own_buttons.push(event.button);
+                if !self.done {
+                    match event.button {
+                        BTN_LEFT => {
+                            // Capture after releasing the pointer grab so the cached pixel cannot
+                            // lag behind a fast pointer movement and rendering cannot re-lock it.
+                            data.niri.pending_pick_color =
+                                Some((handle.current_location(), self.copy_to_clipboard));
+                            data.niri.pick_color_ui.clear();
+                            data.niri.pick_color_ui.request_capture();
+                            data.niri.queue_redraw_all();
+                            self.done = true;
+                        }
+                        // Right click cancels.
+                        BTN_RIGHT => self.finish(data),
+                        _ => (),
+                    }
+                }
+            }
+            ButtonState::Released => {
+                if let Some(idx) = self.own_buttons.iter().position(|b| *b == event.button) {
+                    self.own_buttons.remove(idx);
+                    if self.done && self.own_buttons.is_empty() {
+                        handle.unset_grab(self, data, event.serial, event.time, true);
+                    }
+                    return;
+                } else {
+                    // The client saw this button's press, so it gets the release too.
+                    handle.button(data, event);
+                    if !self.initiating_button_held(handle) {
+                        let location = handle.current_location();
+                        let motion = MotionEvent {
+                            location,
+                            serial: event.serial,
+                            time: event.time,
+                        };
+                        handle.motion(data, None, &motion);
+                    }
+                }
+            }
         }
 
-        // We're handling this press, don't send the release to the window.
-        data.niri.suppressed_buttons.insert(event.button);
-
-        if let Some(tx) = data.niri.pick_color.take() {
-            let color = Self::pick_color_at_point(handle.current_location(), data);
-            let _ = tx.send_blocking(color);
+        if self.done && handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
         }
-
-        handle.unset_grab(self, data, event.serial, event.time, true);
     }
 
     fn axis(
         &mut self,
         data: &mut State,
-        handle: &mut PointerInnerHandle<'_, State>,
+        _handle: &mut PointerInnerHandle<'_, State>,
         details: AxisFrame,
     ) {
-        handle.axis(data, details);
+        // Scrolling zooms the magnifier, like hyprpicker.
+        let steps = match details.v120 {
+            Some((_, v120)) => f64::from(v120) / 120.,
+            None => details.axis.1 / 15.,
+        };
+        if steps != 0. {
+            data.niri.pick_color_ui.zoom(-steps);
+            data.niri.pick_color_ui.request_capture();
+            data.niri.queue_redraw_all();
+        }
     }
 
     fn frame(&mut self, data: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
@@ -226,6 +271,9 @@ impl PointerGrab<State> for PickColorGrab {
     }
 
     fn unset(&mut self, data: &mut State) {
-        self.on_ungrab(data);
+        // Once done, a new picker may already be open.
+        if !self.done {
+            self.finish(data);
+        }
     }
 }
