@@ -54,3 +54,14 @@
 
 - cherry-pick 保留原作者与 `Co-Authored-By:`
 - 大改动分小步，每步可编译、可回退
+
+## 移植铁律：不得简化
+
+本项目的目标是把 shorin 的功能**完整**接过来，不是做一个"能跑的近似版"。
+
+- **禁止简化移植。** 不得跳过 shorin 的函数、分支、字段、守卫，不得写"simplified / 先占位 / TODO 以后补"的实现，不得用 `false // TODO` 之类的 stub 顶替真实逻辑。遇到我们这边缺依赖，应当先把依赖一并移植，而不是绕开。
+- **唯一允许的差异**是我们仓库架构不同导致的适配：渲染器泛型 `R: NiriRenderer`、Vulkan/HDR 栈、最小化 strip 池模型（阶段 3 才换成 placeholder）。适配只改"怎么写"，不改"做什么"。每处适配必须在代码里注明原因。
+- **先对账，后动手。** 移植一个功能前，先用 `git log` / `git show` 把 shorin 里该功能涉及的**所有**提交在**所有**共享文件（layout、monitor、workspace、scrolling、input、niri、handlers、ipc、protocols、config）里的改动逐段列出来，再逐项核对我们这边有没有。不得等用户实机撞到症状再逐个补。
+- **新增的整块文件**（如 grid_overview.rs）与它在共享文件里的**调用方/接线点**视为同一个功能，必须一起完成。函数写好了没人调用 = 没有移植。
+- 已知因简化而欠账的项，必须记入待办并最终补齐：`activate_window_from_grid` 的 saved-view 完整版（scrolling 层 `activate_window_from_grid`/`activate_column_from_grid`）、`grid_item_visible_when_closing` 的最小化区分、最小化窗口在格子里的实时预览帧回调、grid 集成测试与文档。
+- 提交说明里如实写明哪些部分按 shorin 原样移植、哪些做了架构适配；不得把"部分移植"写成"完成"。
