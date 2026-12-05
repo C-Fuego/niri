@@ -1704,10 +1704,18 @@ mod tests {
                         hot_corners: Some(
                             HotCorners {
                                 off: true,
-                                top_left: true,
-                                top_right: true,
-                                bottom_left: true,
-                                bottom_right: true,
+                                top_left: Some(
+                                    Overview,
+                                ),
+                                top_right: Some(
+                                    Overview,
+                                ),
+                                bottom_left: Some(
+                                    Overview,
+                                ),
+                                bottom_right: Some(
+                                    Overview,
+                                ),
                             },
                         ),
                         layout: None,
@@ -2150,6 +2158,29 @@ mod tests {
                         ),
                     },
                 ),
+                grid_overview_open_close: GridOverviewOpenCloseAnim(
+                    Animation {
+                        off: false,
+                        kind: Spring(
+                            SpringParams {
+                                damping_ratio: 1.0,
+                                stiffness: 800,
+                                epsilon: 0.0001,
+                            },
+                        ),
+                    },
+                ),
+                focus_ring: FocusRingAnim(
+                    Animation {
+                        off: false,
+                        kind: Easing(
+                            EasingParams {
+                                duration_ms: 300,
+                                curve: EaseOutCubic,
+                            },
+                        ),
+                    },
+                ),
                 recent_windows_close: RecentWindowsCloseAnim(
                     Animation {
                         off: true,
@@ -2183,10 +2214,10 @@ mod tests {
                 },
                 hot_corners: HotCorners {
                     off: false,
-                    top_left: false,
-                    top_right: false,
-                    bottom_left: false,
-                    bottom_right: false,
+                    top_left: None,
+                    top_right: None,
+                    bottom_left: None,
+                    bottom_right: None,
                 },
             },
             overview: Overview {
@@ -2460,6 +2491,7 @@ mod tests {
                         ),
                     ),
                     tiled_state: None,
+                    ignore_grid_overview: None,
                     background_effect: BackgroundEffectRule {
                         xray: None,
                         blur: None,

@@ -402,18 +402,20 @@ binds {
     XF86TouchpadToggle repeat=false { toggle-touchpad; }
 
     // Open/close the Overview: a zoomed-out view of workspaces and windows.
-    // You can also move the mouse into the top-left hot corner,
-    // or do a four-finger swipe up on a touchpad.
+    // You can also move the mouse into the top-left hot corner.
+    Mod+O repeat=false { toggle-overview; }
+
+    // Tap Mod (press and release without pressing any other key in between)
+    // to toggle the grid overview: a view of all windows on the current workspaces.
+    // Navigate with the focus keys (Mod+H/J/K/L), Enter to confirm, Esc to close.
+    // You can also move the mouse into the bottom-left hot corner, or do a four-finger
+    // swipe on a touchpad.
     //
     // This is a release bind.
     // Press and release Mod by itself to trigger it.
     Mod {
-        release { toggle-overview; }
+        release { toggle-grid-overview; }
     }
-
-    // Open/close the Grid Overview: every window of the current workspaces laid out in a grid.
-    // Navigate with the focus keys (Mod+H/J/K/L), Enter to confirm, Esc to close.
-    Mod+G { toggle-grid-overview; }
 
     // You can also bind both press and release actions like so.
     // If the press action fires, the release action
