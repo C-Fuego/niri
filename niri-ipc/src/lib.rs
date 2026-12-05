@@ -1775,6 +1775,13 @@ pub enum Event {
         /// The new urgency state of the window.
         urgent: bool,
     },
+    /// Window minimized state changed.
+    WindowMinimizedChanged {
+        /// Id of the window.
+        id: u64,
+        /// The new minimized state of the window.
+        is_minimized: bool,
+    },
     /// The layout of one or more windows has changed.
     WindowLayoutsChanged {
         /// Pairs consisting of a window id and new layout information for the window.

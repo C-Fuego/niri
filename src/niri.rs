@@ -16,6 +16,7 @@ use anyhow::{bail, ensure, Context};
 use calloop::futures::Scheduler;
 use calloop::ping::make_ping;
 use niri_config::debug::PreviewRender;
+use niri_config::gestures::HotCornerAction;
 use niri_config::output::{HdrMode, MaxBpc, TearingMode};
 use niri_config::window_rule::VrrRule;
 use niri_config::{
@@ -199,7 +200,6 @@ use crate::screencasting::Screencasting;
 use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
-use crate::ui::minimized_strip::{self, MinimizedStripRenderElement};
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
@@ -223,6 +223,13 @@ const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 // second, so with the worst timing the maximum interval between two frame callbacks for a surface
 // should be ~1.995 seconds.
 const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
+
+/// Frame callback interval for minimized windows that are visible in the open grid overview (or
+/// waiting for their settling minimize commit), 30 fps.
+///
+/// ADAPTATION: shorin reuses the screencast picker's `PREVIEW_FRAME_INTERVAL` constant; our fork
+/// doesn't have the screencast picker, so the same interval lives here.
+const MINIMIZED_PREVIEW_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 /// Parts of the seat keyboard state that get reset when its keymap is replaced.
 #[derive(Debug, Clone, Copy, Default)]
@@ -484,10 +491,8 @@ pub struct Niri {
     pub window_mru_ui: WindowMruUi,
     pub pending_mru_commit: Option<PendingMruCommit>,
 
-    /// Backdrop buffers for the minimized-window strip, one vec per output.
-    ///
-    /// Kept here rather than in the strip module because rendering only gets `&Niri`.
-    pub minimized_strip_buffers: RefCell<HashMap<Output, Vec<SolidColorBuffer>>>,
+    /// State of `grid-overview { focus-follows-mouse }`.
+    pub grid_mouse_focus: GridMouseFocus,
 
     pub pick_window: Option<async_channel::Sender<Option<MappedId>>>,
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
@@ -632,6 +637,22 @@ pub enum KeyboardFocus {
     Mru,
 }
 
+/// State of `grid-overview { focus-follows-mouse }`.
+///
+/// The pointer only takes the grid focus over once it moved far enough from where it was when the
+/// focus was last set some other way: when the grid opened, by keyboard navigation, or by a layout
+/// change. Then the focus follows every motion until it is set some other way again.
+#[derive(Debug, Default)]
+pub struct GridMouseFocus {
+    /// The grid session this state belongs to, from `Layout::grid_overview_open_count`.
+    open_count: u64,
+    /// The grid focus as of the last pointer motion.
+    focus: Option<Window>,
+    /// Where the pointer was when the focus was last set some other way, while the pointer
+    /// hasn't moved far enough from there yet.
+    anchor: Option<Point<f64, Logical>>,
+}
+
 #[derive(Default, Clone, PartialEq)]
 pub struct PointContents {
     // Output under point.
@@ -646,7 +667,7 @@ pub struct PointContents {
     // If surface belongs to a layer surface, this is that layer surface.
     pub layer: Option<LayerSurface>,
     // Point is over a hot corner.
-    pub hot_corner: bool,
+    pub hot_corner: Option<HotCornerAction>,
     // Point is over the overview.
     pub overview: bool,
 }
@@ -1384,7 +1405,11 @@ impl State {
     pub fn focus_window(&mut self, window: &Window) {
         let active_output = self.niri.layout.active_output().cloned();
 
-        self.niri.layout.activate_window(window);
+        // A window shown in the grid overview is focused like picking its cell there: the grid
+        // closes and the window is activated.
+        if !self.niri.layout.confirm_grid_selection_for_window(window) {
+            self.niri.layout.activate_window(window);
+        }
 
         let new_active = self.niri.layout.active_output().cloned();
         if new_active != active_output {
@@ -1401,6 +1426,27 @@ impl State {
 
     pub fn confirm_mru(&mut self) {
         if let Some(window) = self.niri.close_mru(MruCloseRequest::Confirm) {
+            if self.niri.layout.is_grid_overview_open() {
+                let active_output = self.niri.layout.active_output().cloned();
+                if self.niri.layout.confirm_grid_selection_for_window(&window) {
+                    let new_active = self.niri.layout.active_output().cloned();
+                    if new_active != active_output {
+                        if let Some(output) = new_active {
+                            if !self.maybe_warp_cursor_to_focus_centered() {
+                                self.move_cursor_to_output(&output);
+                            }
+                        }
+                    } else {
+                        self.maybe_warp_cursor_to_focus();
+                    }
+
+                    self.niri.queue_redraw_all();
+                    return;
+                }
+
+                self.niri.layout.dismiss_grid_overview();
+            }
+
             // focus_window() will warp the cursor to the window only when the keyboard focus is on
             // the layout. However, right now the keyboard focus is still on the MRU (that we had
             // just closed) since it's only updated at the end of the event loop cycle. Force-update
@@ -2625,6 +2671,70 @@ impl State {
         });
     }
 
+    /// Minimizes a window, playing the window-close animation for the disappearing tile.
+    ///
+    /// Ported from shorin (src/niri.rs State::minimize_window): the state-layer wrapper pairs
+    /// the layout's placeholder minimize with an unmap snapshot and a close animation, so the
+    /// tile visually "closes" into its workspace's placeholder cell.
+    pub fn minimize_window(&mut self, window: &Window) {
+        if self.niri.layout.is_window_minimized(window) {
+            return;
+        }
+
+        let surface = window.toplevel().expect("no X11 support").wl_surface();
+        let Some((_, output)) = self.niri.layout.find_window_and_output(surface) else {
+            return;
+        };
+        let output = output.cloned();
+
+        // Play the window-close animation for the disappearing window; the layout handles the
+        // neighbors sliding in.
+        self.store_unmap_snapshot(window, output.as_ref());
+
+        let transaction = crate::utils::transaction::Transaction::new();
+        let blocker = transaction.blocker();
+        crate::with_primary_renderer_any!(self.backend, |renderer| {
+            self.niri
+                .layout
+                .start_close_animation_for_window(renderer, window, blocker);
+        });
+
+        let active_window = self.niri.layout.focus().map(|m| &m.window);
+        let was_active = active_window == Some(window);
+
+        self.niri.layout.set_window_minimized(window, true);
+
+        // ADAPTATION: our Transaction::register_deadline_timer also takes the display handle.
+        if !transaction.is_last() {
+            transaction
+                .register_deadline_timer(&self.niri.event_loop, &self.niri.display_handle);
+        }
+
+        if was_active {
+            self.maybe_warp_cursor_to_focus();
+        }
+
+        // FIXME: granular.
+        self.niri.queue_redraw_all();
+    }
+
+    /// Restores a minimized window, optionally focusing it.
+    pub fn unminimize_window(&mut self, window: &Window, activate: bool) {
+        if !self.niri.layout.is_window_minimized(window) {
+            return;
+        }
+
+        self.niri.layout.unminimize_window(window, activate);
+
+        if activate {
+            self.niri.layer_shell_on_demand_focus = None;
+            self.maybe_warp_cursor_to_focus();
+        }
+
+        // FIXME: granular.
+        self.niri.queue_redraw_all();
+    }
+
     #[cfg(not(feature = "xdp-gnome-screencast"))]
     pub fn set_dynamic_cast_target(&mut self, _target: CastTarget) {}
 
@@ -3506,7 +3616,7 @@ impl Niri {
             exit_confirm_dialog,
 
             window_mru_ui,
-            minimized_strip_buffers: RefCell::new(HashMap::new()),
+            grid_mouse_focus: GridMouseFocus::default(),
             pending_mru_commit: None,
 
             pick_window: None,
@@ -3906,7 +4016,6 @@ impl Niri {
             self.cancel_mru();
         }
 
-        self.minimized_strip_buffers.borrow_mut().remove(output);
     }
 
     pub fn output_resized(&mut self, output: &Output) {
@@ -3992,17 +4101,18 @@ impl Niri {
         Some((output, pos_within_output))
     }
 
-    fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {
+    fn hot_corner_action(&self, output: &Output, pos: Point<f64, Logical>) -> Option<HotCornerAction> {
         let config = self.config.borrow();
         let hot_corners = output
             .user_data()
             .get::<OutputName>()
             .and_then(|name| config.outputs.find(name))
             .and_then(|c| c.hot_corners)
-            .unwrap_or(config.gestures.hot_corners);
+            .unwrap_or(config.gestures.hot_corners)
+            .with_default_corners();
 
         if hot_corners.off {
-            return false;
+            return None;
         }
 
         // Use size from the ceiled output geometry, since that's what we currently use for pointer
@@ -4014,25 +4124,48 @@ impl Niri {
             Rectangle::new(corner, Size::new(1., 1.)).contains(pos)
         };
 
-        if hot_corners.top_right && contains(Point::new(size.w - 1., 0.)) {
-            return true;
-        }
-        if hot_corners.bottom_left && contains(Point::new(0., size.h - 1.)) {
-            return true;
-        }
-        if hot_corners.bottom_right && contains(Point::new(size.w - 1., size.h - 1.)) {
-            return true;
-        }
-
-        // If the user didn't explicitly set any corners, we default to top-left.
-        if (hot_corners.top_left
-            || !(hot_corners.top_right || hot_corners.bottom_right || hot_corners.bottom_left))
-            && contains(Point::new(0., 0.))
+        if let Some(action) = hot_corners
+            .top_right
+            .filter(|_| contains(Point::new(size.w - 1., 0.)))
         {
-            return true;
+            return Some(action);
+        }
+        if let Some(action) = hot_corners
+            .bottom_left
+            .filter(|_| contains(Point::new(0., size.h - 1.)))
+        {
+            return Some(action);
+        }
+        if let Some(action) = hot_corners
+            .bottom_right
+            .filter(|_| contains(Point::new(size.w - 1., size.h - 1.)))
+        {
+            return Some(action);
+        }
+        if let Some(action) = hot_corners
+            .top_left
+            .filter(|_| contains(Point::new(0., 0.)))
+        {
+            return Some(action);
         }
 
-        false
+        None
+    }
+
+    pub fn trigger_hot_corner(&mut self, action: HotCornerAction, output: Option<&Output>) {
+        match action {
+            HotCornerAction::Overview => self.layout.toggle_overview(),
+            HotCornerAction::GridOverview => {
+                // Without grid-all-monitors, the grid toggles on the active monitor, so make that
+                // the monitor whose hot corner was hit.
+                if !self.config.borrow().grid_overview.grid_all_monitors {
+                    if let Some(output) = output {
+                        self.layout.focus_output(output);
+                    }
+                }
+                self.layout.toggle_grid_overview();
+            }
+        }
     }
 
     pub fn is_sticky_obscured_under(
@@ -4078,7 +4211,7 @@ impl Niri {
             return false;
         }
 
-        if self.is_inside_hot_corner(output, pos_within_output) {
+        if self.hot_corner_action(output, pos_within_output).is_some() {
             return true;
         }
 
@@ -4355,9 +4488,9 @@ impl Niri {
                 .or_else(|| layer_toplevel_under(Layer::Bottom))
                 .or_else(|| layer_toplevel_under(Layer::Background));
         } else {
-            if self.is_inside_hot_corner(output, pos_within_output) {
+            if let Some(action) = self.hot_corner_action(output, pos_within_output) {
                 rv.overview = is_overview_open;
-                rv.hot_corner = true;
+                rv.hot_corner = Some(action);
                 return rv;
             }
 
@@ -5030,6 +5163,16 @@ impl Niri {
         let is_locked = self.is_locked();
         let suspend_all = is_locked || !self.monitors_active;
 
+        // Outputs whose grid overview is open: minimized windows are visible there as live
+        // preview cells, so an output cast of such an output must keep them streaming.
+        #[cfg(feature = "xdp-gnome-screencast")]
+        let grid_preview_outputs: Vec<Output> = self
+            .layout
+            .outputs()
+            .filter(|output| self.layout.is_grid_overview_open_on(output))
+            .cloned()
+            .collect();
+
         #[cfg(feature = "xdp-gnome-screencast")]
         let casts = &self.casting.casts;
 
@@ -5037,17 +5180,35 @@ impl Niri {
         self.layout.with_windows_mut(|mapped, _output| {
             mapped.update_tiled_state(config.prefer_no_csd);
 
-            // Minimized windows aren't rendered anywhere, so let them stop drawing. A window cast
-            // still exempts them below, same as for a locked screen.
+            // A minimized window stops drawing once its workspace marked it settled
+            // (Workspace::suspend_minimized_hidden) — that is, it has caught up with its
+            // minimize configures and the grid overview is not showing its live preview.
+            // A minimized window that has not had its settling commit yet stays unsuspended
+            // (callback-paced clients like Chromium would otherwise never commit the resize),
+            // and so does one that is currently showing in the grid.
+            //
+            // ADAPTATION: shorin's workspace sets the suspended hint itself. Here the workspace
+            // only marks the readiness bit and this arbiter decides, so lock, DPMS and
+            // screencast exemptions below can override it.
             #[allow(unused_mut)]
-            let mut suspended = suspend_all || mapped.is_minimized();
+            let mut suspended =
+                suspend_all || (mapped.is_minimized() && mapped.minimized_suspend_ready());
             #[cfg(feature = "xdp-gnome-screencast")]
             if suspended {
                 let id = mapped.id().get();
                 let exempt = casts.iter().any(|cast| match &cast.target {
                     CastTarget::Window { id: cast_id } => *cast_id == id,
                     CastTarget::Output { output: weak, .. } => {
-                        !is_locked && _output.is_some_and(|o| weak == &o.downgrade())
+                        !is_locked
+                            && _output.is_some_and(|o| {
+                                weak == &o.downgrade()
+                                    // A minimized window shows in an output cast only as a grid
+                                    // overview cell, so keep it streaming only while the grid
+                                    // overview is actually open on that output. Other windows
+                                    // keep the old exemption unchanged.
+                                    && (!mapped.is_minimized()
+                                        || grid_preview_outputs.contains(o))
+                            })
                     }
                     CastTarget::Nothing => false,
                 });
@@ -5201,7 +5362,6 @@ impl Niri {
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let mut elements = Vec::new();
@@ -5222,7 +5382,6 @@ impl Niri {
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render");
@@ -5263,7 +5422,6 @@ impl Niri {
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let state = self.output_state.get(output).unwrap();
@@ -5355,10 +5513,6 @@ impl Niri {
         // Then, the Alt-Tab switcher.
         self.window_mru_ui
             .render_output(self, output, ctx.r(), &mut |elem| push(elem.into()));
-
-        // Then the minimized-window strip, below the Alt-Tab switcher but above the layout, since
-        // it's a persistent overlay rather than a modal one.
-        minimized_strip::render_output(self, output, ctx.r(), &mut |elem| push(elem.into()));
 
         // Don't draw the focus ring on the workspaces while interactively moving above those
         // workspaces, since the interactively-moved window already has a focus ring.
@@ -6218,6 +6372,7 @@ impl Niri {
     pub fn send_frame_callbacks(&mut self, output: &Output) {
         let _span = tracy_client::span!("Niri::send_frame_callbacks");
 
+        let mindbg = std::env::var_os("NIRI_MINDBG").is_some();
         let state = self.output_state.get(output).unwrap();
         let sequence = state.frame_callback_sequence;
 
@@ -6256,7 +6411,44 @@ impl Niri {
 
         let frame_callback_time = get_monotonic_time();
 
+        // While the grid overview is open, minimized windows show live previews in it, so they
+        // need frame callbacks despite not being part of the output's scanout.
+        //
+        // ADAPTATION: shorin has no lock/DPMS check here (its grid cannot be on screen while the
+        // session is locked and it has no monitors-off state to worry about). Our fork suspends
+        // windows under lock/DPMS centrally, so guard the preview branch with the same conditions
+        // to keep it from bypassing that suspension.
+        let minimized_grid_previews = !self.is_locked()
+            && self.monitors_active
+            && self.layout.is_grid_overview_open_on(output);
+
         for mapped in self.layout.windows_for_output_mut(output) {
+            // Fast-track callbacks also flow to minimized windows that haven't been suspended
+            // yet: their client may still be responding to the minimize configure (e.g. the
+            // default-size resize when expelling out of a multi-window column), and
+            // callback-paced clients like Chromium won't commit it on idle throttling alone.
+            // The commit suspends them (suspend_minimized_hidden), dropping them back to the
+            // regular throttling.
+            if mapped.is_minimized() && (minimized_grid_previews || !mapped.is_suspended()) {
+                if mindbg {
+                    debug!(
+                        target: "niri::mindbg",
+                        "frame->min id={:?} out={} suspended={} grid_preview={} size={:?}",
+                        mapped.id(),
+                        output.name(),
+                        mapped.is_suspended(),
+                        minimized_grid_previews,
+                        mapped.window.geometry().size,
+                    );
+                }
+                mapped.send_frame(
+                    output,
+                    frame_callback_time,
+                    Some(MINIMIZED_PREVIEW_FRAME_INTERVAL),
+                    |_, _| None,
+                );
+                continue;
+            }
             mapped.send_frame(
                 output,
                 frame_callback_time,
@@ -6471,7 +6663,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render_for_screencopy_with_damage");
@@ -6559,7 +6750,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render_for_screencopy");
@@ -6621,7 +6811,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let Some(mode) = output.current_mode() else {
@@ -7113,7 +7302,6 @@ impl Niri {
         PointerRenderElements<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
         R::Error: Send + Sync + 'static,
@@ -7210,7 +7398,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::screenshot");
@@ -7436,7 +7623,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::screenshot_all_outputs");
@@ -7908,6 +8094,60 @@ impl Niri {
         }
     }
 
+    /// Moves the grid focus to the cell under the pointer as the pointer moves.
+    ///
+    /// Call this before the pointer moves to `new_pos`, with `under` the contents there.
+    pub fn handle_grid_focus_follows_mouse(
+        &mut self,
+        new_pos: Point<f64, Logical>,
+        under: &PointContents,
+    ) {
+        let ffm = self.config.borrow().grid_overview.focus_follows_mouse;
+        let Some(ffm) = ffm.filter(|_| self.layout.is_grid_overview_open()) else {
+            self.grid_mouse_focus = GridMouseFocus::default();
+            return;
+        };
+
+        // Drags and the MRU switcher own the pointer.
+        let pointer = self.seat.get_pointer().unwrap();
+        if pointer.is_grabbed() || self.window_mru_ui.is_open() {
+            return;
+        }
+
+        let old_pos = pointer.current_location();
+        let open_count = self.layout.grid_overview_open_count();
+        let focus = self.layout.grid_focused_window_id();
+
+        let state = &mut self.grid_mouse_focus;
+        if state.open_count != open_count || state.focus != focus {
+            // A new grid, or the focus was set some other way since the last motion.
+            state.open_count = open_count;
+            state.focus = focus.clone();
+            state.anchor = Some(old_pos);
+        }
+
+        if let Some(anchor) = state.anchor {
+            let delta = new_pos - anchor;
+            if delta.x.hypot(delta.y) < ffm.min_distance() {
+                return;
+            }
+            state.anchor = None;
+        }
+
+        // Over a gap or over a window that isn't in the grid, the focus stays where it is.
+        let Some((window, _)) = &under.window else {
+            return;
+        };
+        if focus.as_ref() == Some(window) || !self.layout.window_is_in_open_grid_overview(window) {
+            return;
+        }
+
+        if self.layout.focus_grid_cell_for_window(window) {
+            self.grid_mouse_focus.focus = self.layout.grid_focused_window_id();
+            self.queue_redraw_all();
+        }
+    }
+
     pub fn handle_focus_follows_mouse(&mut self, new_focus: &PointContents) {
         let Some(ffm) = self.config.borrow().input.focus_follows_mouse else {
             return;
@@ -7932,7 +8172,10 @@ impl Niri {
         }
 
         if let Some(window) = &new_focus.window {
-            if !self.layout.is_overview_open() && current_focus.window.as_ref() != Some(window) {
+            if !self.layout.is_overview_open()
+                && !self.layout.window_is_in_open_grid_overview(&window.0)
+                && current_focus.window.as_ref() != Some(window)
+            {
                 let (window, hit) = window;
 
                 // Don't trigger focus-follows-mouse over the tab indicator.
@@ -7974,7 +8217,6 @@ impl Niri {
     ) where
         TileRenderElement<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
         R::Error: Send + Sync + 'static,
@@ -8308,7 +8550,6 @@ niri_render_elements! {
         SolidColor = SolidColorRenderElement,
         ScreenshotUi = ScreenshotUiRenderElement,
         WindowMruUi = WindowMruUiRenderElement<R>,
-        MinimizedStrip = MinimizedStripRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         UniversalTexture = UniversalTextureRenderElement,

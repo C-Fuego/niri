@@ -3,7 +3,7 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use smithay::utils::Size;
 
-use crate::cases::{Args, TestCase};
+use niri_visual_tests::cases::{Args, TestCase};
 
 mod imp {
     use std::cell::{Cell, OnceCell, RefCell};

@@ -635,9 +635,10 @@ enum Op {
         #[proptest(strategy = "1..=5usize")]
         id: usize,
     },
-    ToggleWindowMinimized {
+    SetWindowMinimized {
         #[proptest(strategy = "1..=5usize")]
-        id: usize,
+        window: usize,
+        minimize: bool,
     },
     ToggleWindowFloating {
         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
@@ -775,6 +776,8 @@ enum Op {
         window: usize,
     },
     ToggleOverview,
+    ToggleGridOverview,
+    CloseGridOverview,
     UpdateConfig {
         #[proptest(strategy = "arbitrary_layout_part().prop_map(Box::new)")]
         layout_config: Box<niri_config::LayoutPart>,
@@ -1380,19 +1383,19 @@ impl Op {
                 if !layout.has_window(&id) {
                     return;
                 }
-                layout.minimize_window(&id);
+                layout.toggle_window_minimized(&id);
             }
             Op::UnminimizeWindow { id } => {
-                if !layout.has_window(&id) {
+                if !layout.is_window_minimized(&id) {
                     return;
                 }
-                layout.unminimize_window(&id);
+                layout.unminimize_window(&id, true);
             }
-            Op::ToggleWindowMinimized { id } => {
-                if !layout.has_window(&id) {
+            Op::SetWindowMinimized { window, minimize } => {
+                if !layout.has_window(&window) {
                     return;
                 }
-                layout.toggle_window_minimized(&id);
+                layout.set_window_minimized(&window, minimize);
             }
             Op::ToggleWindowFloating { id } => {
                 let id = id.filter(|id| layout.has_window(id));
@@ -1664,6 +1667,12 @@ impl Op {
             Op::ToggleOverview => {
                 layout.toggle_overview();
             }
+            Op::ToggleGridOverview => {
+                layout.toggle_grid_overview();
+            }
+            Op::CloseGridOverview => {
+                layout.close_grid_overview();
+            }
             Op::UpdateConfig { layout_config } => {
                 let options = Options {
                     layout: niri_config::Layout::from_part(&layout_config),
@@ -1914,7 +1923,10 @@ fn operations_dont_panic() {
         Op::ToggleColumnTabbedDisplay,
         Op::MinimizeWindow { id: 1 },
         Op::UnminimizeWindow { id: 1 },
-        Op::ToggleWindowMinimized { id: 1 },
+        Op::SetWindowMinimized {
+            window: 1,
+            minimize: true,
+        },
     ];
 
     for third in &every_op {
@@ -2096,7 +2108,10 @@ fn operations_from_starting_state_dont_panic() {
         Op::ToggleColumnTabbedDisplay,
         Op::MinimizeWindow { id: 1 },
         Op::UnminimizeWindow { id: 1 },
-        Op::ToggleWindowMinimized { id: 1 },
+        Op::SetWindowMinimized {
+            window: 1,
+            minimize: true,
+        },
     ];
 
     for third in &every_op {
@@ -3117,7 +3132,173 @@ fn add_window_next_to_only_interactively_moved_without_outputs() {
 }
 
 #[test]
-fn minimize_takes_window_out_of_the_layout_and_restores_it() {
+fn minimize_restores_to_original_position() {
+    // Placeholder-model port of the old pool test minimize_takes_window_out_of_the_layout_and_
+    // restores_it (shorin src/layout/tests.rs minimize_restores_to_original_position): the window
+    // keeps its workspace and comes back between its old neighbors.
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 2 },
+    ];
+
+    let mut layout = check_ops(ops);
+
+    assert!(layout.is_window_minimized(&2));
+    assert!(layout.has_window(&2));
+    assert_ne!(layout.focus().map(|w| *w.id()), Some(2));
+
+    check_ops_on_layout(&mut layout, [Op::UnminimizeWindow { id: 2 }]);
+
+    assert!(!layout.is_window_minimized(&2));
+    assert_eq!(layout.focus().map(|w| *w.id()), Some(2));
+
+    // The window must return between its old neighbors.
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let ids: Vec<usize> = ws.windows().map(|w| *w.id()).collect();
+    assert_eq!(ids, [1, 2, 3]);
+}
+
+#[test]
+fn minimize_focused_window_moves_focus() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 2 },
+    ];
+
+    let layout = check_ops(ops);
+
+    assert!(layout.is_window_minimized(&2));
+    assert_eq!(layout.focus().map(|w| *w.id()), Some(1));
+}
+
+#[test]
+fn close_window_while_minimized() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::CloseWindow(1),
+    ];
+
+    let layout = check_ops(ops);
+
+    assert!(!layout.has_window(&1));
+    assert!(layout.has_window(&2));
+}
+
+#[test]
+fn minimize_fullscreen_window_roundtrip() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::SetFullscreenWindow {
+            window: 1,
+            is_fullscreen: true,
+        },
+        Op::Communicate(1),
+        Op::MinimizeWindow { id: 1 },
+        Op::UnminimizeWindow { id: 1 },
+        Op::Communicate(1),
+    ];
+
+    let layout = check_ops(ops);
+
+    assert!(!layout.is_window_minimized(&1));
+    let (_, win) = layout.windows().find(|(_, w)| *w.id() == 1).unwrap();
+    assert!(win.pending_sizing_mode().is_fullscreen());
+}
+
+#[test]
+fn workspace_with_only_minimized_windows_survives() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::FocusWorkspaceDown,
+        Op::FocusWorkspaceUp,
+    ];
+
+    let layout = check_ops(ops);
+
+    assert!(layout.has_window(&1));
+    assert!(layout.is_window_minimized(&1));
+}
+
+#[test]
+fn minimize_from_tabbed_column_restores_into_it() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::ToggleColumnTabbedDisplay,
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::ConsumeOrExpelWindowLeft { id: Some(2) },
+        Op::MinimizeWindow { id: 2 },
+        Op::UnminimizeWindow { id: 2 },
+    ];
+
+    let layout = check_ops(ops);
+
+    assert!(!layout.is_window_minimized(&2));
+    assert!(layout.has_window(&1));
+    assert!(layout.has_window(&2));
+}
+
+#[test]
+fn minimize_floating_window_roundtrip() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: {
+                let mut params = TestWindowParams::new(2);
+                params.is_floating = true;
+                params
+            },
+        },
+        Op::MinimizeWindow { id: 2 },
+        Op::UnminimizeWindow { id: 2 },
+    ];
+
+    let layout = check_ops(ops);
+
+    assert!(!layout.is_window_minimized(&2));
+    assert!(layout.has_window(&2));
+}
+
+#[test]
+fn unminimize_last_restores_most_recent() {
+    // Ported from shorin src/layout/tests.rs unminimize_last_restores_most_recent: restore order
+    // must follow the minimize sequence numbers stamped at the minimize entry.
     let mut layout = Layout::default();
     check_ops_on_layout(
         &mut layout,
@@ -3129,45 +3310,31 @@ fn minimize_takes_window_out_of_the_layout_and_restores_it() {
             Op::AddWindow {
                 params: TestWindowParams::new(2),
             },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::MinimizeWindow { id: 1 },
+            Op::MinimizeWindow { id: 2 },
         ],
     );
 
-    let ws_id = layout
-        .workspaces()
-        .find(|(_, _, ws)| ws.has_window(&1))
-        .map(|(_, _, ws)| ws.id())
-        .unwrap();
+    // The most recently minimized window is the one minimized last.
+    assert_eq!(layout.last_minimized_window(), Some(2));
 
-    check_ops_on_layout(&mut layout, [Op::MinimizeWindow { id: 1 }]);
+    layout.unminimize_last_window();
+    layout.verify_invariants();
 
-    assert!(layout.is_minimized(&1), "window 1 should be minimized");
-    assert!(
-        !layout.workspaces().any(|(_, _, ws)| ws.has_window(&1)),
-        "a minimized window must not be in any workspace"
-    );
-    // It's still a known window, just not a laid-out one.
-    assert!(layout.has_window(&1));
-    assert!(!layout.is_minimized(&2));
-
-    check_ops_on_layout(&mut layout, [Op::UnminimizeWindow { id: 1 }]);
-
-    assert!(!layout.is_minimized(&1));
-    let restored_ws_id = layout
-        .workspaces()
-        .find(|(_, _, ws)| ws.has_window(&1))
-        .map(|(_, _, ws)| ws.id())
-        .unwrap();
-    assert_eq!(
-        ws_id, restored_ws_id,
-        "a restored window should return to its original workspace"
-    );
+    assert!(!layout.is_window_minimized(&2));
+    assert!(layout.is_window_minimized(&1));
+    assert_eq!(layout.last_minimized_window(), Some(1));
 }
 
 #[test]
-fn minimized_windows_are_not_in_any_workspace_but_stay_queryable() {
-    // Regression test: a minimized window is in no workspace, and code that looked windows up
-    // across workspaces used to unwrap that lookup. XWayland clients reposition popups while
-    // minimized, which took down the compositor.
+fn minimized_windows_stay_in_their_workspace_and_stay_queryable() {
+    // Placeholder-model port of the old pool test minimized_windows_are_not_in_any_workspace_but_
+    // stay_queryable. The regression still matters: XWayland clients keep creating and
+    // repositioning popups while minimized, and code looking the window up must not panic now
+    // that the window lives in its workspace's placeholder column.
     let mut layout = Layout::default();
     check_ops_on_layout(
         &mut layout,
@@ -3180,7 +3347,13 @@ fn minimized_windows_are_not_in_any_workspace_but_stay_queryable() {
         ],
     );
 
-    // Must not panic for a window that is in no workspace.
+    // The placeholder-model flip of the old assertion: the window stays in its workspace.
+    assert!(
+        layout.workspaces().any(|(_, _, ws)| ws.has_window(&1)),
+        "a minimized window must stay in its workspace"
+    );
+
+    // Must not panic for a minimized window.
     let _ = layout.popup_target_rect(&1, false);
     let _ = layout.should_trigger_focus_follows_mouse_on(&1);
 
@@ -3194,7 +3367,7 @@ fn minimized_windows_are_not_in_any_workspace_but_stay_queryable() {
     );
     layout.verify_invariants();
 
-    assert!(layout.is_minimized(&1), "window should still be minimized");
+    assert!(layout.is_window_minimized(&1), "window should still be minimized");
 }
 
 #[test]
@@ -3216,14 +3389,14 @@ fn activating_a_minimized_window_restores_it() {
             Op::MinimizeWindow { id: 1 },
         ],
     );
-    assert!(layout.is_minimized(&1));
+    assert!(layout.is_window_minimized(&1));
 
     // Op::FocusWindow is Layout::activate_window, which is what niri IPC FocusWindow,
     // xdg-activation and wlr-foreign-toplevel activation all funnel into.
     check_ops_on_layout(&mut layout, [Op::FocusWindow(1)]);
 
     assert!(
-        !layout.is_minimized(&1),
+        !layout.is_window_minimized(&1),
         "activating should have restored it"
     );
     assert!(
@@ -3268,9 +3441,9 @@ fn minimizing_preserves_the_fullscreen_state() {
     // IPC reports is_fullscreen from the sizing mode, so a minimized window keeps whatever state
     // it will be restored with.
     let fullscreen_while_minimized = layout
-        .minimized_windows()
-        .find(|win| *win.id() == 1)
-        .map(|win| win.sizing_mode().is_fullscreen())
+        .windows()
+        .find(|(_, win)| *win.id() == 1)
+        .map(|(_, win)| win.sizing_mode().is_fullscreen())
         .unwrap();
     assert!(
         fullscreen_while_minimized,
@@ -3295,6 +3468,9 @@ fn minimizing_preserves_the_fullscreen_state() {
 
 #[test]
 fn minimized_window_survives_output_removal() {
+    // Placeholder-model port of the pool test of the same name: the minimized window no longer
+    // lives in a pool detached from workspaces, so removing the output must keep it alive
+    // together with its workspace, and it must still be restorable afterwards.
     let mut layout = Layout::default();
     check_ops_on_layout(
         &mut layout,
@@ -3304,18 +3480,24 @@ fn minimized_window_survives_output_removal() {
                 params: TestWindowParams::new(1),
             },
             Op::MinimizeWindow { id: 1 },
-            // The workspace the window came from goes away with the output.
+            // The workspace the window came from goes away with the output and comes back with
+            // the new one.
             Op::RemoveOutput(1),
             Op::AddOutput(2),
         ],
     );
 
-    assert!(layout.is_minimized(&1));
+    assert!(layout.has_window(&1), "the window must survive output removal");
+    assert!(layout.is_window_minimized(&1));
+    assert!(
+        layout.workspaces().any(|(_, _, ws)| ws.has_window(&1)),
+        "the minimized window must stay in its (re-homed) workspace"
+    );
 
-    // Restoring should fall back to a live workspace rather than dropping the window.
+    // Restoring must put the window back, not drop it.
     check_ops_on_layout(&mut layout, [Op::UnminimizeWindow { id: 1 }]);
 
-    assert!(!layout.is_minimized(&1));
+    assert!(!layout.is_window_minimized(&1));
     assert!(
         layout.workspaces().any(|(_, _, ws)| ws.has_window(&1)),
         "a restored window must land on some workspace"
@@ -3323,7 +3505,9 @@ fn minimized_window_survives_output_removal() {
 }
 
 #[test]
-fn closing_a_minimized_window_removes_it_from_the_pool() {
+fn closing_a_minimized_window_removes_it() {
+    // Placeholder-model port of the pool test closing_a_minimized_window_removes_it_from_the_pool:
+    // a minimized window can still be closed by the client or by the user.
     let mut layout = Layout::default();
     check_ops_on_layout(
         &mut layout,
@@ -3337,8 +3521,838 @@ fn closing_a_minimized_window_removes_it_from_the_pool() {
         ],
     );
 
-    assert!(!layout.is_minimized(&1));
+    assert!(!layout.is_window_minimized(&1));
     assert!(!layout.has_window(&1));
+}
+
+// ===== P2: grid overview + minimized placeholder cells (ported from shorin tests.rs) =====
+
+#[test]
+fn grid_closing_focused_minimized_cell_moves_focus_without_restoring() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 2 },
+        Op::FocusWindow(1),
+        Op::ToggleGridOverview,
+    ]);
+    assert!(layout
+        .active_workspace_mut()
+        .unwrap()
+        .set_grid_focus_for_window(&2));
+
+    // The minimized window's client goes away while its cell is focused. It used to be restored
+    // first, to let the scrolling layout pick a neighbour.
+    let active_before = layout
+        .active_workspace()
+        .unwrap()
+        .active_window()
+        .map(|w| *w.id());
+    check_ops_on_layout(&mut layout, [Op::CloseWindow(2)]);
+
+    assert_eq!(layout.grid_focused_window_id(), Some(3));
+    assert_eq!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .map(|w| *w.id()),
+        active_before
+    );
+}
+
+#[test]
+fn activating_minimized_window_without_raising_does_nothing() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::ToggleGridOverview,
+    ]);
+
+    // What focus-follows-mouse does; it used to make the placeholder column active.
+    layout.activate_window_without_raising(&1);
+    layout.verify_invariants();
+    assert!(layout.is_window_minimized(&1));
+    assert_eq!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .map(|w| *w.id()),
+        Some(2)
+    );
+}
+
+#[test]
+fn window_restored_as_the_grid_closes_doesnt_fade_out() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::ToggleGridOverview,
+    ]);
+    // An activation request for the minimized window closes the grid, which starts fading the
+    // minimized thumbnails out, then restores the window.
+    layout.activate_window_from_activation(&1);
+    layout.verify_invariants();
+
+    assert!(!layout.is_window_minimized(&1));
+    let tile = layout
+        .active_workspace()
+        .unwrap()
+        .tiles()
+        .find(|tile| tile.window().id() == &1)
+        .unwrap();
+    assert!(tile
+        .alpha_animation
+        .as_ref()
+        .is_none_or(|alpha| alpha.anim.to() == 1.));
+}
+
+#[test]
+fn grid_move_to_workspace_that_goes_nowhere_keeps_minimized_cell() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::ToggleGridOverview,
+    ]);
+    assert!(layout
+        .active_workspace_mut()
+        .unwrap()
+        .set_grid_focus_for_window(&1));
+
+    // This is the first workspace, so there is nowhere up to move. It used to restore the
+    // window anyway, before finding out.
+    layout.move_to_workspace_up(true);
+    layout.move_column_to_workspace_up(true);
+    layout.verify_invariants();
+    assert!(layout.is_window_minimized(&1));
+    assert_eq!(layout.grid_focused_window_id(), Some(1));
+}
+
+#[test]
+fn grid_shows_minimized_ignored_window_as_a_minimized_cell() {
+    let mut ignored_floating = TestWindowParams::new(2);
+    ignored_floating.is_floating = true;
+    ignored_floating.rules = Some(ResolvedWindowRules {
+        ignore_grid_overview: Some(true),
+        ..ResolvedWindowRules::default()
+    });
+
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: ignored_floating,
+        },
+        Op::MinimizeWindow { id: 2 },
+        Op::ToggleGridOverview,
+    ]);
+
+    // It used to fade in at its floating position over the grid, with no cell, and stay
+    // clickable there.
+    assert!(layout.window_is_in_open_grid_overview(&2));
+    let ws = layout.active_workspace().unwrap();
+    let (tile, tile_pos, _) = ws
+        .tiles_with_render_positions()
+        .find(|(tile, _, _)| tile.window().id() == &2)
+        .unwrap();
+    let center = tile_pos + tile.tile_size().downscale(2.).to_point();
+    assert!(ws.ignored_floating_window_under(center).is_none());
+
+    // Restoring it from its cell makes it an ignored window again.
+    assert!(layout.confirm_grid_selection_for_window(&2));
+    layout.verify_invariants();
+    assert!(!layout.is_window_minimized(&2));
+    check_ops_on_layout(&mut layout, [Op::ToggleGridOverview]);
+    assert!(!layout.window_is_in_open_grid_overview(&2));
+}
+
+fn grid_with_minimized_ignored_floating() -> Layout<TestWindow> {
+    let mut ignored_floating = TestWindowParams::new(2);
+    ignored_floating.is_floating = true;
+    ignored_floating.bbox = Rectangle::from_size(Size::from((1000, 700)));
+    ignored_floating.rules = Some(ResolvedWindowRules {
+        ignore_grid_overview: Some(true),
+        ..ResolvedWindowRules::default()
+    });
+
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: ignored_floating,
+        },
+        Op::MinimizeWindow { id: 2 },
+        Op::ToggleGridOverview,
+        Op::CompleteAnimations,
+    ]);
+    assert!(layout
+        .active_workspace_mut()
+        .unwrap()
+        .set_grid_focus_for_window(&2));
+    layout
+}
+
+fn grid_entry_render_scale(layout: &Layout<TestWindow>, window: usize) -> Option<f64> {
+    let ws = layout.active_workspace().unwrap();
+    let go = ws.grid_overview()?;
+    let (item, info) = go
+        .layout
+        .entries
+        .iter()
+        .find(|(item, _)| item.window_id() == &window)?;
+    Some(ws.grid_item_render_visual_transform(go, item, info).1)
+}
+
+#[test]
+fn grid_restoring_ignored_window_in_place_keeps_its_cell() {
+    let mut layout = grid_with_minimized_ignored_floating();
+
+    // What minimize-window does on a minimized cell. The window used to drop out of the grid
+    // straight away: it popped up over the grid at its floating position, and the grid focus
+    // jumped to another cell.
+    layout.unminimize_window(&2, false);
+    layout.verify_invariants();
+    assert!(!layout.is_window_minimized(&2));
+    assert!(layout.is_grid_overview_open());
+    assert!(layout.window_is_in_open_grid_overview(&2));
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+
+    // Minimizing and restoring it again keeps working from the same cell.
+    check_ops_on_layout(&mut layout, [Op::MinimizeWindow { id: 2 }]);
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+    layout.unminimize_window(&2, false);
+    layout.verify_invariants();
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+
+    // It is ignored again in the next grid session.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::ToggleGridOverview,
+            Op::CompleteAnimations,
+            Op::ToggleGridOverview,
+        ],
+    );
+    assert!(!layout.window_is_in_open_grid_overview(&2));
+    assert!(layout.window_is_in_open_grid_overview(&1));
+}
+
+#[test]
+fn grid_activating_minimized_ignored_window_flies_it_back() {
+    let mut layout = grid_with_minimized_ignored_floating();
+    let cell_scale = grid_entry_render_scale(&layout, 2).unwrap();
+    assert!(cell_scale < 0.99, "{cell_scale}");
+
+    // Like clicking its cell. Restored, it used to lose its cell right away and appear at its
+    // floating position without any animation.
+    assert!(layout.confirm_grid_selection_for_window(&2));
+    layout.verify_invariants();
+    assert!(!layout.is_grid_overview_open());
+    assert_eq!(layout.focus().map(|win| *win.id()), Some(2));
+
+    check_ops_on_layout(&mut layout, [Op::AdvanceAnimations { msec_delta: 50 }]);
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.is_grid_overview_animation());
+    let scale = grid_entry_render_scale(&layout, 2).expect("the closing grid carries the window");
+    assert!(
+        cell_scale < scale && scale < 1.,
+        "{cell_scale} < {scale} < 1"
+    );
+}
+
+#[test]
+fn grid_grab_minimized_window_restores_it() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::FocusWindow(2),
+        Op::ToggleGridOverview,
+        Op::CompleteAnimations,
+    ]);
+
+    assert!(layout.is_window_minimized(&1));
+
+    // Grab the minimized window at its grid cell.
+    let output = layout.outputs().next().unwrap().clone();
+    let ws = layout.active_workspace().unwrap();
+    let (pos, _scale) = ws.grid_window_visual_transform(&1).unwrap();
+    let geo = layout
+        .active_monitor_ref()
+        .unwrap()
+        .workspaces_render_geo()
+        .next()
+        .unwrap();
+    let grab_pos = geo.loc + pos + Point::from((10., 10.));
+
+    assert!(layout.interactive_move_begin(1, &output, grab_pos));
+    assert!(!layout.is_window_minimized(&1));
+}
+
+#[test]
+fn grid_closing_minimized_window_flies_back_while_fading() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::FocusWindow(2),
+        Op::ToggleGridOverview,
+        Op::CompleteAnimations,
+    ]);
+
+    let ws = layout.active_workspace().unwrap();
+    let go = ws.grid_overview().unwrap();
+    let item = ws.scrolling().grid_item_for_window(&1).unwrap();
+    let (_, info) = go
+        .layout
+        .entries
+        .iter()
+        .find(|(entry, _)| entry == &item)
+        .unwrap();
+    let (open_pos, _) = ws.grid_item_render_visual_transform(go, &item, info);
+    let normal_pos = ws.scrolling().grid_preview(&item).unwrap().normal_pos;
+
+    layout.close_grid_overview();
+    layout.clock.set_unadjusted(Duration::from_millis(80));
+    layout.advance_animations();
+
+    let (_, ws) = layout
+        .active_monitor_ref()
+        .unwrap()
+        .workspaces
+        .iter()
+        .enumerate()
+        .find(|(_, ws)| ws.has_window(&1))
+        .unwrap();
+    let go = ws.grid_overview().unwrap();
+    let item = ws.scrolling().grid_item_for_window(&1).unwrap();
+    let (_, info) = go
+        .layout
+        .entries
+        .iter()
+        .find(|(entry, _)| entry == &item)
+        .unwrap();
+    let (close_pos, _) = ws.grid_item_render_visual_transform(go, &item, info);
+
+    let dist = |a: Point<f64, Logical>, b: Point<f64, Logical>| {
+        ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+    };
+
+    // The minimized window is on its way from the grid cell back to its normal position
+    // (rather than being pinned to the grid cell while only alpha changes).
+    assert!(dist(close_pos, normal_pos) < dist(open_pos, normal_pos));
+    assert!(dist(close_pos, info.target_pos) > 0.5);
+
+    // Its alpha is fading out at the same time.
+    let tile = ws
+        .scrolling()
+        .tiles()
+        .find(|tile| tile.window().id() == &1)
+        .unwrap();
+    let alpha = tile.alpha_animation.as_ref().unwrap();
+    assert_eq!(alpha.anim.to(), 0.);
+    assert!(alpha.anim.value() < 1.);
+}
+
+#[test]
+fn grid_click_minimized_window_does_not_jump_to_focused_scale() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::FocusWindow(2),
+        Op::ToggleGridOverview,
+        Op::CompleteAnimations,
+    ]);
+
+    let ws = layout.active_workspace().unwrap();
+    let go = ws.grid_overview().unwrap();
+    let item = ws.scrolling().grid_item_for_window(&1).unwrap();
+    let (_, info) = go
+        .layout
+        .entries
+        .iter()
+        .find(|(entry, _)| entry == &item)
+        .unwrap();
+    let (_, pre_scale) = ws.grid_item_render_visual_transform(go, &item, info);
+
+    assert!(layout.confirm_grid_selection_for_window(&1));
+
+    let (_, ws) = layout
+        .active_monitor_ref()
+        .unwrap()
+        .workspaces
+        .iter()
+        .enumerate()
+        .find(|(_, ws)| ws.has_window(&1))
+        .unwrap();
+    let go = ws.grid_overview().unwrap();
+    let item = ws.scrolling().grid_item_for_window(&1).unwrap();
+    let (_, info) = go
+        .layout
+        .entries
+        .iter()
+        .find(|(entry, _)| entry == &item)
+        .unwrap();
+    let (_, close_start_scale) = ws.grid_item_render_visual_transform(go, &item, info);
+
+    assert!(!layout.is_window_minimized(&1));
+    approx::assert_abs_diff_eq!(close_start_scale, pre_scale, epsilon = 0.001);
+}
+
+fn minimized_ids(layout: &Layout<TestWindow>) -> Vec<usize> {
+    let mut ids: Vec<_> = layout
+        .windows()
+        .map(|(_, win)| *win.id())
+        .filter(|id| layout.is_window_minimized(id))
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn grid_closing_with_all_windows_minimized_restores_nothing() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::MinimizeWindow { id: 2 },
+        Op::ToggleGridOverview,
+        Op::ToggleGridOverview,
+    ]);
+    layout.verify_invariants();
+
+    // Nothing was picked: the grid focus only sat on the first cell for lack of an active window.
+    assert_eq!(minimized_ids(&layout), vec![1, 2]);
+}
+
+#[test]
+fn grid_closing_on_a_minimized_cell_restores_it() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::FocusWindow(3),
+        Op::ToggleGridOverview,
+    ]);
+
+    // Closing the grid confirms its focused cell, minimized or not.
+    assert!(layout
+        .active_workspace_mut()
+        .unwrap()
+        .set_grid_focus_for_window(&1));
+    check_ops_on_layout(&mut layout, [Op::ToggleGridOverview]);
+    assert_eq!(minimized_ids(&layout), Vec::<usize>::new());
+    assert_eq!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .map(|w| *w.id()),
+        Some(1)
+    );
+
+    // That includes a window just minimized in the grid, which keeps the grid focus.
+    check_ops_on_layout(&mut layout, [Op::ToggleGridOverview, Op::MinimizeWindow { id: 1 }]);
+    assert_eq!(layout.grid_focused_window_id(), Some(1));
+    check_ops_on_layout(&mut layout, [Op::ToggleGridOverview]);
+    assert_eq!(minimized_ids(&layout), Vec::<usize>::new());
+}
+
+/// Three columns with the middle one minimized, plus its grid overview open and focused on
+/// `focus_id`.
+fn grid_with_minimized_middle(focus_id: usize) -> Layout<TestWindow> {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 2 },
+        Op::ToggleGridOverview,
+    ]);
+
+    assert!(layout.is_grid_overview_open());
+    for _ in 0..8 {
+        if layout.grid_focused_window_id() == Some(focus_id) {
+            break;
+        }
+        layout.focus_left();
+    }
+    for _ in 0..8 {
+        if layout.grid_focused_window_id() == Some(focus_id) {
+            break;
+        }
+        layout.focus_right();
+    }
+    assert_eq!(layout.grid_focused_window_id(), Some(focus_id));
+    layout.verify_invariants();
+
+    layout
+}
+
+#[track_caller]
+fn assert_window_order(layout: &Layout<TestWindow>, expected: [usize; 3]) {
+    let ws = layout.active_workspace().unwrap();
+    let ids: Vec<usize> = ws.windows().map(|w| *w.id()).collect();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn grid_move_column_left_steps_over_minimized_cell() {
+    let mut layout = grid_with_minimized_middle(3);
+
+    // The minimized window has its own grid cell, so the move lands on it instead of jumping
+    // across to the next visible column.
+    check_ops_on_layout(&mut layout, [Op::MoveColumnLeft]);
+    assert_window_order(&layout, [1, 3, 2]);
+    assert!(layout.is_window_minimized(&2));
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnLeft]);
+    assert_window_order(&layout, [3, 1, 2]);
+}
+
+#[test]
+fn grid_move_column_right_steps_over_minimized_cell() {
+    let mut layout = grid_with_minimized_middle(1);
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnRight]);
+    assert_window_order(&layout, [2, 1, 3]);
+    assert!(layout.is_window_minimized(&2));
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnRight]);
+    assert_window_order(&layout, [2, 3, 1]);
+}
+
+#[test]
+fn grid_move_column_to_first_and_index_count_minimized_cells() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 1 },
+        Op::ToggleGridOverview,
+    ]);
+    assert_eq!(layout.grid_focused_window_id(), Some(3));
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnToFirst]);
+    assert_window_order(&layout, [3, 1, 2]);
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnToIndex(2)]);
+    assert_window_order(&layout, [1, 3, 2]);
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnToLast]);
+    assert_window_order(&layout, [1, 2, 3]);
+}
+
+#[test]
+fn move_column_left_skips_minimized_outside_grid() {
+    // Without the grid overview, minimized windows are invisible, so moves jump over them.
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::MinimizeWindow { id: 2 },
+        Op::FocusWindow(3),
+    ]);
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnLeft]);
+    assert_window_order(&layout, [3, 1, 2]);
+}
+
+#[test]
+fn grid_moving_minimized_cell_keeps_it_minimized() {
+    let mut layout = grid_with_minimized_middle(2);
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnLeft]);
+    assert_window_order(&layout, [2, 1, 3]);
+    assert!(layout.is_window_minimized(&2));
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+    // Moving it must not make it the active window either.
+    assert_ne!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .map(|w| *w.id()),
+        Some(2)
+    );
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnLeft]);
+    assert_window_order(&layout, [2, 1, 3]);
+
+    check_ops_on_layout(&mut layout, [Op::MoveColumnToLast]);
+    assert_window_order(&layout, [1, 3, 2]);
+    assert!(layout.is_window_minimized(&2));
+
+    // There is nothing above or below a minimized window inside its own column.
+    check_ops_on_layout(&mut layout, [Op::MoveWindowUp, Op::MoveWindowDown]);
+    assert_window_order(&layout, [1, 3, 2]);
+    assert!(layout.is_window_minimized(&2));
+}
+
+#[test]
+fn grid_restore_does_not_leave_strip_move_animations() {
+    // The grid reads the columns' render offsets to know where a cell flies back to, so the
+    // insert animation from a restore must not be left running: the neighbors would fly to their
+    // pre-restore spots and then slide back.
+    let mut layout = grid_with_minimized_middle(3);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    check_ops_on_layout(&mut layout, [Op::UnminimizeWindow { id: 2 }]);
+
+    let ws = layout.active_workspace().unwrap();
+    for col in ws.scrolling().columns() {
+        assert_eq!(col.render_offset(), Point::from((0., 0.)));
+    }
+}
+
+#[test]
+fn grid_minimizing_leaves_the_grid_focus_alone() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::FocusWindow(2),
+        Op::ToggleGridOverview,
+    ]);
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+
+    // Minimizing the focused cell keeps the focus on it: the cell is still there, and pressing
+    // minimize again restores it. The strip's activation moves on, which is what the grid focus
+    // used to follow.
+    layout.set_window_minimized(&2, true);
+    layout.verify_invariants();
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+    assert!(layout.is_window_minimized(&2));
+    assert_ne!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .map(|w| *w.id()),
+        Some(2)
+    );
+
+    // Minimizing some other window must not pull the focus over to it either.
+    layout.set_window_minimized(&3, true);
+    layout.verify_invariants();
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+
+    // Restoring does focus the window it restored.
+    layout.set_window_minimized(&3, false);
+    layout.verify_invariants();
+    assert_eq!(layout.grid_focused_window_id(), Some(3));
+}
+
+#[test]
+fn grid_unminimize_in_place_keeps_the_grid_open_and_focused() {
+    // Pressing minimize on an already-minimized cell restores it without activating, so the grid
+    // stays open on the window and the previously active window keeps the activation.
+    let mut layout = grid_with_minimized_middle(2);
+    let active_before = layout
+        .active_workspace()
+        .unwrap()
+        .active_window()
+        .map(|w| *w.id());
+
+    layout.unminimize_window(&2, false);
+    layout.verify_invariants();
+
+    assert!(!layout.is_window_minimized(&2));
+    assert!(layout.is_grid_overview_open());
+    assert_eq!(layout.grid_focused_window_id(), Some(2));
+    assert_window_order(&layout, [1, 2, 3]);
+    assert_eq!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .map(|w| *w.id()),
+        active_before,
+        "restoring in place must not steal the activation"
+    );
+}
+
+#[test]
+fn grid_drop_onto_minimized_cell_never_merges_into_it() {
+    // Merging a window into the placeholder column would leave the minimized tile inside a
+    // visible column, which renders as one cell, so the minimized window would lose its own cell.
+    let mut layout = grid_with_minimized_middle(3);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+
+    let ws = layout.active_workspace().unwrap();
+    let go = ws.grid_overview().unwrap();
+    let info = *go.find_grid_info(&2).unwrap();
+
+    // Not right at the middle, where the side comes down to rounding.
+    for frac in [0.1, 0.3, 0.45, 0.55, 0.7, 0.9] {
+        let pos =
+            info.target_pos + Point::from((info.target_size.w * frac, info.target_size.h / 2.));
+        let position = ws.grid_insert_position(pos).unwrap();
+        let expected = if frac < 0.5 {
+            InsertPosition::NewColumn(1)
+        } else {
+            InsertPosition::NewColumn(2)
+        };
+        assert_eq!(position, expected, "at x fraction {frac}");
+    }
+}
+
+#[test]
+fn grid_drop_onto_tabbed_minimized_cell_never_merges_into_it() {
+    // Placeholder columns take default-column-display.
+    let options = Options {
+        layout: niri_config::Layout {
+            default_column_display: ColumnDisplay::Tabbed,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::MinimizeWindow { id: 2 },
+            Op::ToggleGridOverview,
+            Op::CompleteAnimations,
+        ],
+    );
+
+    let ws = layout.active_workspace().unwrap();
+    // A placeholder column in tabbed display shows up as a tab cell.
+    assert!(matches!(
+        ws.scrolling().grid_item_for_window(&2),
+        Some(super::grid_overview::GridItem::Tab { .. })
+    ));
+
+    let go = ws.grid_overview().unwrap();
+    let info = *go.find_grid_info(&2).unwrap();
+    for frac in [0.1, 0.3, 0.7, 0.9] {
+        let pos =
+            info.target_pos + Point::from((info.target_size.w * frac, info.target_size.h / 2.));
+        let position = ws.grid_insert_position(pos).unwrap();
+        let expected = if frac < 0.5 {
+            InsertPosition::NewColumn(1)
+        } else {
+            InsertPosition::NewColumn(2)
+        };
+        assert_eq!(position, expected, "at x fraction {frac}");
+    }
+    layout.verify_invariants();
+}
+
+#[test]
+fn minimized_window_moved_away_while_the_grid_closes_shows_at_once() {
+    let mut params = TestWindowParams::new(2);
+    params.bbox = Rectangle::from_size(Size::from((1, 1)));
+    check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow { params },
+        Op::MinimizeWindow { id: 2 },
+        Op::ToggleGridOverview,
+        Op::CloseGridOverview,
+        Op::MoveWindowToWorkspace {
+            window_id: Some(2),
+            workspace_idx: 1,
+        },
+    ]);
 }
 
 #[test]
@@ -4322,4 +5336,452 @@ proptest! {
 
         check_ops_with_options(options, ops);
     }
+}
+
+type GridLayoutItems = Vec<(
+    super::grid_overview::GridItem<TestWindow>,
+    super::grid_overview::GridSource,
+)>;
+
+/// A tiled window for [`grid_layout_items`]: column index and tile size.
+type GridTiledSpec = (usize, (f64, f64));
+/// A floating window for [`grid_layout_items`]: position and size.
+type GridFloatingSpec = ((f64, f64), (f64, f64));
+
+/// Grid layout items: tiled windows, with the tabs of one column sharing its index, then floating
+/// windows. Window ids count up from 1 in that order.
+fn grid_layout_items(tiled: &[GridTiledSpec], floating: &[GridFloatingSpec]) -> GridLayoutItems {
+    use super::grid_overview::{GridItem, GridSource};
+
+    let tab_counts = |col_idx: usize| tiled.iter().filter(|(c, _)| *c == col_idx).count();
+    let mut items = Vec::new();
+    let mut id = 0;
+    for (i, &(col_idx, (w, h))) in tiled.iter().enumerate() {
+        id += 1;
+        let item = if tab_counts(col_idx) > 1 {
+            let tile_idx = tiled[..i].iter().filter(|(c, _)| *c == col_idx).count();
+            GridItem::Tab {
+                col_idx,
+                tile_idx,
+                window_id: id,
+            }
+        } else {
+            GridItem::Column {
+                col_idx,
+                window_id: id,
+            }
+        };
+        let source = GridSource {
+            size: Size::from((w, h)),
+            pos: None,
+        };
+        items.push((item, source));
+    }
+    for &((x, y), (w, h)) in floating {
+        id += 1;
+        let source = GridSource {
+            size: Size::from((w, h)),
+            pos: Some(Point::from((x, y))),
+        };
+        items.push((GridItem::Floating { window_id: id }, source));
+    }
+    items
+}
+
+fn assert_grid_layout_is_sound(
+    layout: &super::grid_overview::GridLayout<TestWindow>,
+    area: Rectangle<f64, Logical>,
+    config: &niri_config::GridOverview,
+) {
+    let padding = config.padding;
+    let min_x = area.loc.x + padding.left - 0.001;
+    let min_y = area.loc.y + padding.top - 0.001;
+    let max_x = area.loc.x + area.size.w - padding.right + 0.001;
+    let max_y = area.loc.y + area.size.h - padding.bottom + 0.001;
+    for (item, info) in &layout.entries {
+        let r = info.rect();
+        assert!(
+            r.loc.x >= min_x
+                && r.loc.y >= min_y
+                && r.loc.x + r.size.w <= max_x
+                && r.loc.y + r.size.h <= max_y,
+            "{:?} at {r:?} leaves the grid",
+            item.window_id(),
+        );
+        // Every window at its own scale, never larger than it is.
+        assert!(
+            info.target_scale > 0. && info.target_scale <= 1. + 0.000001,
+            "{info:?}"
+        );
+    }
+    for (i, (a, info_a)) in layout.entries.iter().enumerate() {
+        for (b, info_b) in &layout.entries[i + 1..] {
+            let (ra, rb) = (info_a.rect(), info_b.rect());
+            // Floating windows are pushed apart until they are at least 40% of the gap apart.
+            let floating = info_a.row.is_none() || info_b.row.is_none();
+            let gap = if floating {
+                layout.gap * 0.4
+            } else {
+                layout.gap
+            } - 0.001;
+            let apart = ra.loc.x + ra.size.w + gap <= rb.loc.x
+                || rb.loc.x + rb.size.w + gap <= ra.loc.x
+                || ra.loc.y + ra.size.h + gap <= rb.loc.y
+                || rb.loc.y + rb.size.h + gap <= ra.loc.y;
+            assert!(
+                apart,
+                "{:?} at {ra:?} and {:?} at {rb:?} overlap",
+                a.window_id(),
+                b.window_id()
+            );
+        }
+    }
+}
+
+#[test]
+fn grid_layout_keeps_strip_order_and_tabs_together() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let area = Rectangle::from_size(Size::from((1920., 1080.)));
+    // Columns 0 and 1, a tabbed column 2 with three tabs, and columns 3 to 5.
+    let tiled = [
+        (0, (960., 1040.)),
+        (1, (640., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (3, (1280., 1040.)),
+        (4, (640., 1040.)),
+        (5, (960., 1040.)),
+    ];
+    let items = grid_layout_items(&tiled, &[]);
+    let layout = GridLayout::compute(&items, area, &config, None);
+    assert_grid_layout_is_sound(&layout, area, &config);
+
+    // Reading order (rows top to bottom, then left to right) is strip order.
+    let mut reading: Vec<_> = layout
+        .entries
+        .iter()
+        .map(|(item, info)| (info.row.unwrap(), info.target_pos.x, *item.window_id()))
+        .collect();
+    reading.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let ids: Vec<_> = reading.iter().map(|(_, _, id)| *id).collect();
+    assert_eq!(ids, (1..=tiled.len()).collect::<Vec<_>>());
+
+    // The three tabs share a row.
+    let row_of = |id: usize| layout.entries[id - 1].1.row;
+    assert_eq!(row_of(3), row_of(4));
+    assert_eq!(row_of(4), row_of(5));
+}
+
+#[test]
+fn grid_layout_is_sound_for_many_shapes() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let area = Rectangle::new(Point::from((0., 30.)), Size::from((1920., 1050.)));
+
+    // A small deterministic generator, so that the shapes vary without a dependency.
+    let mut seed = 0x2545_f491_u64;
+    let mut next = |max: f64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % 10_000) as f64 / 10_000. * max
+    };
+
+    for _ in 0..200 {
+        let tiled_count = next(9.) as usize;
+        let floating_count = next(6.) as usize;
+        let mut tiled = Vec::new();
+        let mut col_idx = 0;
+        for _ in 0..tiled_count {
+            // Now and then, a tab in the same column as the previous window.
+            if tiled.is_empty() || next(1.) > 0.2 {
+                col_idx = tiled.len();
+            }
+            tiled.push((col_idx, (300. + next(1500.), 400. + next(640.))));
+        }
+        let floating: Vec<_> = (0..floating_count)
+            .map(|_| {
+                let size = (150. + next(1200.), 120. + next(700.));
+                ((next(1920.) - 100., 30. + next(1050.) - 100.), size)
+            })
+            .collect();
+        if tiled.is_empty() && floating.is_empty() {
+            continue;
+        }
+
+        let items = grid_layout_items(&tiled, &floating);
+        let layout = GridLayout::compute(&items, area, &config, None);
+        assert_grid_layout_is_sound(&layout, area, &config);
+
+        // Recomputing from itself, as while the grid stays open, keeps it sound.
+        let again = GridLayout::compute(&items, area, &config, Some(&layout));
+        assert_grid_layout_is_sound(&again, area, &config);
+    }
+}
+
+#[test]
+fn grid_layout_puts_floating_windows_into_the_gap_of_a_short_row() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let area = Rectangle::from_size(Size::from((1920., 1080.)));
+    // A wide first row and a last row with one window, centered, leaving room on both sides.
+    let tiled = [
+        (0, (960., 1040.)),
+        (1, (640., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (2, (960., 1040.)),
+        (3, (1280., 1040.)),
+    ];
+    // Down in the bottom left corner, where the short row leaves room.
+    let floating = [((40., 700.), (700., 340.))];
+    let items = grid_layout_items(&tiled, &floating);
+    let layout = GridLayout::compute(&items, area, &config, None);
+    assert_grid_layout_is_sound(&layout, area, &config);
+
+    let tiled_bounds = layout
+        .entries
+        .iter()
+        .filter(|(_, info)| info.row.is_some())
+        .map(|(_, info)| info.rect())
+        .reduce(|a, b| a.merge(b))
+        .unwrap();
+    let (_, floating) = layout.entries.last().unwrap();
+    assert!(
+        tiled_bounds.overlaps(floating.rect()),
+        "the floating window at {:?} should sit in the gap within the tiled windows at {tiled_bounds:?}",
+        floating.rect()
+    );
+}
+
+#[test]
+fn grid_layout_keeps_its_scale_for_small_changes_while_open() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview::default();
+    let tiled = [(0, (900., 1040.)), (1, (900., 1040.)), (2, (900., 1040.))];
+    let items = grid_layout_items(&tiled, &[]);
+    let area = |grow: f64| Rectangle::from_size(Size::from((1920. * grow, 1080. * grow)));
+    let open = GridLayout::compute(&items, area(1.), &config, None);
+
+    // A little more room: fresh, the windows would grow a bit, but the open grid keeps them.
+    let fresh = GridLayout::compute(&items, area(1.03), &config, None);
+    let kept = GridLayout::compute(&items, area(1.03), &config, Some(&open));
+    assert!(fresh.scale > open.scale && fresh.scale < open.scale * 1.08);
+    approx::assert_abs_diff_eq!(kept.scale, open.scale);
+    assert_grid_layout_is_sound(&kept, area(1.03), &config);
+
+    // A lot more room, and they grow.
+    let kept = GridLayout::compute(&items, area(1.25), &config, Some(&open));
+    assert!(
+        kept.scale > open.scale * 1.08,
+        "{} {}",
+        kept.scale,
+        open.scale
+    );
+}
+
+fn floating_centers(
+    layout: &super::grid_overview::GridLayout<TestWindow>,
+) -> Vec<(usize, Point<f64, Logical>)> {
+    layout
+        .entries
+        .iter()
+        .filter(|(item, _)| matches!(item, super::grid_overview::GridItem::Floating { .. }))
+        .map(|(item, info)| {
+            let r = info.rect();
+            let center = r.loc + Point::from((r.size.w / 2., r.size.h / 2.));
+            (*item.window_id(), center)
+        })
+        .collect()
+}
+
+#[test]
+fn grid_layout_keeps_floating_windows_on_their_side_of_the_screen() {
+    use super::grid_overview::GridLayout;
+
+    let config = niri_config::GridOverview {
+        gap: 12.,
+        padding: niri_config::GridOverviewPadding::uniform(40.),
+        ..Default::default()
+    };
+    let area = Rectangle::from_size(Size::from((1280., 720.)));
+    // Two tiled windows, and floating windows along the bottom, large top right and small top
+    // left, last opened first like the floating layout has them, as in a screenshot of the
+    // problem.
+    let tiled = [(0, (628., 704.)), (1, (628., 704.))];
+    let floating = [
+        ((230., 420.), (700., 290.)),
+        ((560., 20.), (600., 380.)),
+        ((30., 15.), (150., 210.)),
+    ];
+    let items = grid_layout_items(&tiled, &floating);
+    let layout = GridLayout::compute(&items, area, &config, None);
+    assert_grid_layout_is_sound(&layout, area, &config);
+
+    let padding = config.padding;
+    let middle: Point<f64, Logical> = Point::from((
+        (padding.left + area.size.w - padding.right) / 2.,
+        (padding.top + area.size.h - padding.bottom) / 2.,
+    ));
+    let half: Size<f64, Logical> = Size::from((
+        (area.size.w - padding.left - padding.right) / 2.,
+        (area.size.h - padding.top - padding.bottom) / 2.,
+    ));
+    for (((x, y), (w, h)), (id, shown)) in floating.iter().zip(floating_centers(&layout)) {
+        let real: Point<f64, Logical> = Point::from((x + w / 2., y + h / 2.));
+        let side = |real: f64, shown: f64, middle: f64, half: f64| {
+            let real = (real - middle) / half;
+            real.abs() <= 0.25 || (shown - middle).signum() == real.signum()
+        };
+        assert!(
+            side(real.x, shown.x, middle.x, half.w) && side(real.y, shown.y, middle.y, half.h),
+            "floating window {id} at {real:?} on the workspace shows at {shown:?}: {layout:?}"
+        );
+    }
+}
+
+#[test]
+fn grid_up_from_a_centered_last_row_goes_to_the_cell_above_it() {
+    use super::grid_overview::{GridDirection, GridItem, GridLayout, GridOverview, GridSource};
+
+    let options = Rc::new(Options::default());
+    let items: Vec<_> = (1..=7)
+        .map(|id| {
+            let item = GridItem::Column {
+                col_idx: id - 1,
+                window_id: id,
+            };
+            let source = GridSource {
+                size: Size::from((400., 400.)),
+                pos: None,
+            };
+            (item, source)
+        })
+        .collect();
+    let area = Rectangle::from_size(Size::from((1000., 1000.)));
+    let mut go = GridOverview::<TestWindow>::new(Clock::with_time(Duration::ZERO), options.clone());
+    go.layout = GridLayout::compute(&items, area, &options.grid_overview, None);
+    // Rows of 3, 3 and 1; the last cell is centered under the middle one of the row above.
+    let rows: Vec<_> = go.layout.entries.iter().map(|(_, info)| info.row).collect();
+    let r = |row| Some(row);
+    assert_eq!(rows, [r(0), r(0), r(0), r(1), r(1), r(1), r(2)]);
+
+    go.focus = 6;
+    go.navigate(GridDirection::Up, |_| 1);
+    // It used to go to the first column, by index.
+    assert_eq!(go.focus, 4);
+}
+
+#[test]
+fn grid_retarget_during_spring_overshoot_doesnt_jump() {
+    use niri_config::animations::{Kind, SpringParams};
+
+    use super::grid_overview::{GridItem, GridOverview, GridSource};
+    use super::OverviewProgress;
+
+    let mut options = Options::default();
+    options.animations.window_movement.0 = niri_config::Animation {
+        off: false,
+        kind: Kind::Spring(SpringParams {
+            damping_ratio: 0.3,
+            stiffness: 800,
+            epsilon: 0.0001,
+        }),
+    };
+    let options = Rc::new(options);
+    let mut clock = Clock::with_time(Duration::ZERO);
+    let mut go = GridOverview::<TestWindow>::new(clock.clone(), options);
+    go.open = true;
+    go.progress = Some(OverviewProgress::Open);
+
+    let area = Rectangle::from_size(Size::from((1000., 1000.)));
+    let items = |sizes: &[f64]| {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(id, w)| {
+                let source = GridSource {
+                    size: Size::from((*w, 300.)),
+                    pos: None,
+                };
+                (GridItem::Floating { window_id: id + 1 }, source)
+            })
+            .collect::<Vec<_>>()
+    };
+    go.compute_layout(&items(&[300., 300.]), area, true);
+    // A change that starts the rearrange animation.
+    go.compute_layout(&items(&[300., 900.]), area, true);
+
+    // Run the spring into its overshoot.
+    let mut t = Duration::ZERO;
+    while go.rearrange_anim.as_ref().unwrap().value() <= 1.05 {
+        t += Duration::from_millis(1);
+        assert!(t < Duration::from_secs(2), "the spring never overshot");
+        clock.set_unadjusted(t);
+    }
+
+    // The second window is the one whose cell changes.
+    let visual = |go: &GridOverview<TestWindow>| {
+        let (item, info) = &go.layout.entries[1];
+        go.entry_visual_transform(item, info, info.target_pos)
+    };
+    let before = visual(&go);
+
+    // A passive recompute, like a window committing a new size, retargets the running animation.
+    go.compute_layout(&items(&[300., 600.]), area, false);
+    let after = visual(&go);
+
+    approx::assert_abs_diff_eq!(before.0.x, after.0.x, epsilon = 0.5);
+    approx::assert_abs_diff_eq!(before.0.y, after.0.y, epsilon = 0.5);
+    approx::assert_abs_diff_eq!(before.1, after.1, epsilon = 0.001);
+}
+
+#[test]
+fn grid_column_inserted_in_the_middle_doesnt_take_over_its_neighbours_cell() {
+    use super::grid_overview::{GridItem, GridOverview, GridSource};
+    use super::OverviewProgress;
+
+    let options = Rc::new(Options::default());
+    let mut go = GridOverview::<TestWindow>::new(Clock::with_time(Duration::ZERO), options);
+    go.open = true;
+    go.progress = Some(OverviewProgress::Open);
+
+    let area = Rectangle::from_size(Size::from((1600., 1000.)));
+    let columns = |ids: &[usize]| {
+        ids.iter()
+            .enumerate()
+            .map(|(col_idx, id)| {
+                let item = GridItem::Column {
+                    col_idx,
+                    window_id: *id,
+                };
+                let source = GridSource {
+                    size: Size::from((400., 300.)),
+                    pos: None,
+                };
+                (item, source)
+            })
+            .collect::<Vec<_>>()
+    };
+    go.compute_layout(&columns(&[1, 2, 3]), area, true);
+    let old_cell_of_2 = go.find_grid_info(&2).unwrap().target_pos;
+
+    // Window 4 opens as a new column between 1 and 2.
+    go.compute_layout(&columns(&[1, 4, 2, 3]), area, true);
+
+    // The new column used to match the old column at its index, window 2's, and fly out of
+    // window 2's old cell with window 2's scale.
+    let start_of_4 = go
+        .entry_positions
+        .iter()
+        .find(|(item, _)| item.window_id() == &4)
+        .map(|(_, pos)| *pos)
+        .unwrap();
+    assert_ne!(start_of_4, old_cell_of_2);
 }

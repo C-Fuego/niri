@@ -19,9 +19,10 @@ use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
 use super::focus_ring::FocusRingRenderElement;
-use super::tab_indicator::TabIndicator;
+use super::tab_indicator::{TabIndicator, TabInfo};
 use super::scrolling::{
-    Column, ColumnWidth, ScrollDirection, ScrollingSpace, ScrollingSpaceRenderElement,
+    Column, ColumnWidth, MoveTargets, ScrollDirection, ScrollingPart, ScrollingSpace,
+    ScrollingSpaceRenderElement,
 };
 use super::shadow::Shadow;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
@@ -422,6 +423,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
+        self.remember_tile_above_floating();
+        self.update_focus_rings_shown();
+
         self.scrolling
             .update_render_elements(is_active && !self.floating_is_active.get(), layer);
 
@@ -431,6 +435,37 @@ impl<W: LayoutElement> Workspace<W> {
             view_rect,
             layer,
         );
+
+        let grid_focused_window_id = self.grid_focused_window_id();
+        if let Some(ref go) = self.grid_overview {
+            if go.open || go.progress.is_some() {
+                let is_closing = !go.open;
+
+                for (idx, (item, _)) in go.layout.entries.iter().enumerate() {
+                    if is_closing && !self.grid_item_visible_when_closing(item) {
+                        continue;
+                    }
+
+                    let is_grid_focused = idx == go.focus;
+                    let focused_window = is_grid_focused
+                        .then_some(())
+                        .and_then(|_| grid_focused_window_id.as_ref());
+
+                    self.scrolling
+                        .update_grid_item_render_elements(item, focused_window, view_rect);
+                    for tile in self.floating.tiles_mut() {
+                        if tile.window().id() == item.window_id() {
+                            tile.update_render_elements(is_grid_focused, view_rect);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.update_grid_minimized_highlights();
+        self.update_grid_focus_rings(is_active);
+        self.update_grid_tab_indicators(is_active);
 
         if layer.is_normal() {
             self.shadow.update_render_elements(
@@ -472,8 +507,16 @@ impl<W: LayoutElement> Workspace<W> {
         self.background_buffer
             .set_color(options.layout.background_color);
 
+        if let Some(go) = &mut self.grid_overview {
+            go.update_config(options.clone());
+        }
+
         self.base_options = base_options;
         self.options = options;
+
+        // Gap, padding and scales feed the grid layout, so an open grid has to be laid out again
+        // for a config change to show up. A change that doesn't move anything is a no-op here.
+        self.recompute_grid_overview_layout(true);
     }
 
     pub fn update_layout_config(&mut self, layout_config: Option<niri_config::LayoutPart>) {
@@ -659,6 +702,10 @@ impl<W: LayoutElement> Workspace<W> {
                 window.set_preferred_scale_transform(self.scale, self.transform);
             }
         }
+
+        // Reflow the grid to the new working area right away (output rotated, a bar shown or
+        // hidden) rather than on some window's next commit.
+        self.recompute_grid_overview_layout(true);
     }
 
     pub fn view_size(&self) -> Size<f64, Logical> {
@@ -688,6 +735,25 @@ impl<W: LayoutElement> Workspace<W> {
     ) {
         self.enter_output_for_window(tile.window());
         tile.restore_to_floating = is_floating;
+        // A tile comes in below the floating windows, until it is focused here.
+        tile.above_floating = false;
+        // A new floating window shows on top of every tiled window.
+        if is_floating {
+            self.lower_tiles_below_floating();
+        }
+
+        // Placing a window next to a minimized one is impossible; e.g. a dialog can open while
+        // its parent is minimized. Fall back to automatic placement.
+        let target = match target {
+            WorkspaceAddWindowTarget::NextTo(next_to)
+                if self
+                    .windows()
+                    .any(|win| win.id() == next_to && win.is_minimized()) =>
+            {
+                WorkspaceAddWindowTarget::Auto
+            }
+            target => target,
+        };
 
         match target {
             WorkspaceAddWindowTarget::Auto => {
@@ -699,12 +765,32 @@ impl<W: LayoutElement> Workspace<W> {
                 if is_floating && tile.window().pending_sizing_mode().is_normal() {
                     self.floating.add_tile(tile, activate);
 
-                    if activate || self.scrolling.is_empty() {
-                        self.floating_is_active = FloatingActive::Yes;
+                    if activate || self.scrolling.active_window().is_none() {
+                        self.activate_floating_space();
                     }
                 } else {
-                    self.scrolling
-                        .add_tile(None, tile, activate, width, is_full_width, anim);
+                    // Ported from shorin: when the grid is open, insert the new window into the
+                    // column right after the currently focused grid column.
+                    let grid_col_idx = self.grid_overview.as_ref().and_then(|go| {
+                        if !go.open {
+                            return None;
+                        }
+                        let (item, _) = go.layout.entries.get(go.focus)?;
+                        match item {
+                            GridItem::Column { col_idx, .. } => Some(*col_idx),
+                            GridItem::Tab { col_idx, .. } => Some(*col_idx),
+                            GridItem::Floating { .. } => None,
+                        }
+                    });
+
+                    self.scrolling.add_tile(
+                        grid_col_idx.map(|c| c + 1),
+                        tile,
+                        activate,
+                        width,
+                        is_full_width,
+                        anim,
+                    );
 
                     if activate {
                         self.floating_is_active = FloatingActive::No;
@@ -721,7 +807,8 @@ impl<W: LayoutElement> Workspace<W> {
                 }
             }
             WorkspaceAddWindowTarget::NextTo(next_to) => {
-                let activate = activate.map_smart(|| self.active_window().unwrap().id() == next_to);
+                let activate = activate
+                    .map_smart(|| self.active_window().is_some_and(|win| win.id() == next_to));
 
                 let floating_has_window = self.floating.has_window(next_to);
 
@@ -749,8 +836,8 @@ impl<W: LayoutElement> Workspace<W> {
                         self.floating.add_tile(tile, activate);
                     }
 
-                    if activate || self.scrolling.is_empty() {
-                        self.floating_is_active = FloatingActive::Yes;
+                    if activate || self.scrolling.active_window().is_none() {
+                        self.activate_floating_space();
                     }
                 } else if floating_has_window {
                     self.scrolling
@@ -812,25 +899,36 @@ impl<W: LayoutElement> Workspace<W> {
 
     fn update_focus_floating_tiling_after_removing(&mut self, removed_from_floating: bool) {
         if removed_from_floating {
-            if self.floating.is_empty() {
+            if self.floating.active_window().is_none() {
                 self.floating_is_active = FloatingActive::No;
             }
         } else {
-            // Scrolling should remain focused if both are empty.
-            if self.scrolling.is_empty() && !self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::Yes;
+            // Scrolling should remain focused if both have no visible windows.
+            if self.scrolling.active_window().is_none() && self.floating.active_window().is_some() {
+                self.activate_floating_space();
             }
         }
     }
 
     pub fn remove_tile(&mut self, id: &W::Id, transaction: Transaction) -> RemovedTile<W> {
         let mut from_floating = false;
-        let removed = if self.floating.has_window(id) {
+        let mut removed = if self.floating.has_window(id) {
             from_floating = true;
             self.floating.remove_tile(id)
         } else {
             self.scrolling.remove_tile(id, transaction)
         };
+
+        // A minimized window that is moved somewhere gets restored on the way. (Closing it
+        // discards the tile anyway.)
+        if removed.tile.window().is_minimized() {
+            removed.tile.window_mut().set_minimized(false);
+            removed.tile.window_mut().set_minimized_suspend_ready(false);
+            removed.tile.window_mut().set_suspended(false);
+            removed.tile.minimized_at = None;
+            // It may be fading out with the grid closing; restored, it shows right away.
+            removed.tile.ensure_alpha_animates_to_1();
+        }
 
         if let Some(output) = &self.output {
             removed.tile.window().output_leave(output);
@@ -844,6 +942,11 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn remove_active_column(&mut self) -> Option<Column<W>> {
         let from_floating = self.floating_is_active.get();
         if from_floating {
+            return None;
+        }
+
+        // A placeholder column is not interactable.
+        if self.scrolling.active_window().is_none() {
             return None;
         }
 
@@ -1112,46 +1215,104 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    /// Which columns strip moves may land on.
+    ///
+    /// The grid overview shows minimized windows as their own cells, so moves started from it have
+    /// to step over the placeholder columns they live in instead of skipping them.
+    fn move_targets(&self) -> MoveTargets {
+        if self.is_grid_overview_open() {
+            MoveTargets::AllColumns
+        } else {
+            MoveTargets::Interactive
+        }
+    }
+
+    /// The grid-focused window, when it is a minimized one.
+    ///
+    /// Such a window can never be the strip's active column, so moves of its cell go through the
+    /// placeholder reorder path and it stays minimized. The active column belongs to a different
+    /// window, so moves that cannot be expressed that way must be no-ops rather than act on it.
+    fn grid_minimized_focus(&self) -> Option<W::Id> {
+        if !self.is_grid_overview_open() {
+            return None;
+        }
+        let id = self.grid_focused_window_id()?;
+        self.has_minimized_window(&id).then_some(id)
+    }
+
     pub fn move_left(&mut self) -> bool {
+        if let Some(id) = self.grid_minimized_focus() {
+            return self
+                .scrolling
+                .move_minimized_column_in_direction(&id, ScrollDirection::Left);
+        }
         if self.floating_is_active.get() {
             self.floating.move_left();
             true
         } else {
-            self.scrolling.move_left()
+            let targets = self.move_targets();
+            self.scrolling.move_left(targets)
         }
     }
 
     pub fn move_right(&mut self) -> bool {
+        if let Some(id) = self.grid_minimized_focus() {
+            return self
+                .scrolling
+                .move_minimized_column_in_direction(&id, ScrollDirection::Right);
+        }
         if self.floating_is_active.get() {
             self.floating.move_right();
             true
         } else {
-            self.scrolling.move_right()
+            let targets = self.move_targets();
+            self.scrolling.move_right(targets)
         }
     }
 
     pub fn move_column_to_first(&mut self) {
+        if let Some(id) = self.grid_minimized_focus() {
+            self.scrolling.move_minimized_column_to(&id, 0);
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.move_column_to_first();
+        let targets = self.move_targets();
+        self.scrolling.move_column_to_first(targets);
     }
 
     pub fn move_column_to_last(&mut self) {
+        if let Some(id) = self.grid_minimized_focus() {
+            let last = self.scrolling.columns().count().saturating_sub(1);
+            self.scrolling.move_minimized_column_to(&id, last);
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.move_column_to_last();
+        let targets = self.move_targets();
+        self.scrolling.move_column_to_last(targets);
     }
 
     pub fn move_column_to_index(&mut self, index: usize) {
+        if let Some(id) = self.grid_minimized_focus() {
+            self.scrolling
+                .move_minimized_column_to(&id, index.saturating_sub(1));
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.move_column_to_index(index);
+        let targets = self.move_targets();
+        self.scrolling.move_column_to_index(index, targets);
     }
 
     pub fn move_down(&mut self) -> bool {
+        // A minimized cell is alone in its placeholder column: there is nothing to move within it.
+        if self.grid_minimized_focus().is_some() {
+            return false;
+        }
         if self.floating_is_active.get() {
             self.floating.move_down();
             true
@@ -1161,6 +1322,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn move_up(&mut self) -> bool {
+        if self.grid_minimized_focus().is_some() {
+            return false;
+        }
         if self.floating_is_active.get() {
             self.floating.move_up();
             true
@@ -1202,10 +1366,16 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn swap_window_in_direction(&mut self, direction: ScrollDirection) {
+        if let Some(id) = self.grid_minimized_focus() {
+            self.scrolling
+                .move_minimized_column_in_direction(&id, direction);
+            return;
+        }
         if self.floating_is_active.get() {
             return;
         }
-        self.scrolling.swap_window_in_direction(direction);
+        let targets = self.move_targets();
+        self.scrolling.swap_window_in_direction(direction, targets);
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
@@ -1247,7 +1417,27 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.center_visible_columns();
     }
 
+    // ===== ported from shorin: implicit_grid_window =====
+    fn implicit_grid_window(&self, window: Option<&W::Id>) -> Option<W::Id> {
+        if window.is_none() && self.is_grid_overview_open() {
+            self.grid_action_window()
+        } else {
+            None
+        }
+    }
+
     pub fn toggle_width(&mut self, forwards: bool) {
+        if self.is_grid_overview_open() {
+            if let Some(id) = self.grid_action_window() {
+                if self.floating.has_window(&id) {
+                    self.floating.toggle_window_width(Some(&id), forwards);
+                } else {
+                    self.scrolling.toggle_window_width(Some(&id), forwards);
+                }
+                return;
+            }
+        }
+
         if self.floating_is_active.get() {
             self.floating.toggle_window_width(None, forwards);
         } else {
@@ -1256,6 +1446,15 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_full_width(&mut self) {
+        if self.is_grid_overview_open() {
+            if let Some(id) = self.grid_action_window() {
+                if !self.floating.has_window(&id) {
+                    self.scrolling.toggle_full_width_for_window(&id);
+                }
+                return;
+            }
+        }
+
         if self.floating_is_active.get() {
             // Leave this unimplemented for now. For good UX, this probably needs moving the tile
             // to be against the left edge of the working area while it is full-width.
@@ -1265,6 +1464,16 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_column_width(&mut self, change: SizeChange) {
+        if self.is_grid_overview_open() {
+            if let Some(id) = self.grid_action_window() {
+                if self.floating.has_window(&id) {
+                    self.floating.set_window_width(Some(&id), change, true);
+                } else {
+                    self.scrolling.set_window_width(Some(&id), change);
+                }
+                return;
+            }
+        }
         if self.floating_is_active.get() {
             self.floating.set_window_width(None, change, true);
         } else {
@@ -1273,6 +1482,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1283,6 +1495,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1293,6 +1508,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1302,6 +1520,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1312,6 +1533,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
+        let grid_window = self.implicit_grid_window(window);
+        let window = window.or(grid_window.as_ref());
+
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
@@ -1505,8 +1729,9 @@ impl<W: LayoutElement> Workspace<W> {
             }
 
             self.floating.add_tile(removed.tile, target_is_active);
+            self.lower_tiles_below_floating();
             if target_is_active {
-                self.floating_is_active = FloatingActive::Yes;
+                self.activate_floating_space();
             }
         }
 
@@ -1542,19 +1767,19 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn switch_focus_floating_tiling(&mut self) {
-        if self.floating.is_empty() {
-            // If floating is empty, keep focus on scrolling.
+        if self.floating.active_window().is_none() {
+            // If floating has no visible windows, keep focus on scrolling.
             return;
-        } else if self.scrolling.is_empty() {
-            // If floating isn't empty but scrolling is, keep focus on floating.
+        } else if self.scrolling.active_window().is_none() {
+            // If floating has visible windows but scrolling doesn't, keep focus on floating.
             return;
         }
 
-        self.floating_is_active = if self.floating_is_active.get() {
-            FloatingActive::No
+        if self.floating_is_active.get() {
+            self.floating_is_active = FloatingActive::No;
         } else {
-            FloatingActive::Yes
-        };
+            self.activate_floating_space();
+        }
     }
 
     pub fn move_floating_window(
@@ -1568,6 +1793,8 @@ impl<W: LayoutElement> Workspace<W> {
             self.floating.has_window(id)
         }) {
             self.floating.move_window(id, x, y, animate);
+            // The grid shows floating windows around where they are.
+            self.refresh_grid_overview_layout(Vec::new());
         } else {
             // If the target tile isn't floating, set its stored floating position.
             let tile = if let Some(id) = id {
@@ -1658,13 +1885,23 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
-        let scrolling = self.scrolling.tiles_with_render_positions();
+        // The tiles above the floating windows come first. The active tile is the first one.
+        let active_above = self.active_tile_above_floating();
+        let mut above = Vec::new();
+        let mut below = Vec::new();
+        for (idx, entry) in self.scrolling.tiles_with_render_positions().enumerate() {
+            if entry.0.above_floating || active_above && idx == 0 {
+                above.push(entry);
+            } else {
+                below.push(entry);
+            }
+        }
 
         let floating = self.floating.tiles_with_render_positions();
         let visible = self.is_floating_visible();
         let floating = floating.map(move |(tile, pos)| (tile, pos, visible));
 
-        floating.chain(scrolling)
+        above.into_iter().chain(floating).chain(below)
     }
 
     pub fn tiles_with_render_positions_mut(
@@ -1683,6 +1920,13 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn active_window_visual_rectangle(&self) -> Option<Rectangle<f64, Logical>> {
+        if let Some(go) = &self.grid_overview {
+            if go.is_fully_open() {
+                if let Some(info) = go.focused_info() {
+                    return Some(Rectangle::new(info.target_pos, info.target_size));
+                }
+            }
+        }
         if self.floating_is_active.get() {
             self.floating.active_window_visual_rectangle()
         } else {
@@ -1723,16 +1967,60 @@ impl<W: LayoutElement> Workspace<W> {
         R::Error: Send + Sync + 'static,
         TileRenderElement<R>: RenderElement<R>,
     {
-        let scrolling_focus_ring = focus_ring && !self.floating_is_active();
+        // The tiles above the floating windows may have rendered already.
+        let part = if layer.is_normal() && self.tiles_above_floating() {
+            self.below_floating_part()
+        } else {
+            ScrollingPart::All
+        };
+
+        // Each tile knows whether its ring shows, see update_focus_rings_shown().
         self.scrolling
-            .render(ctx, xray_pos, scrolling_focus_ring, layer, &mut |elem| {
+            .render(ctx, xray_pos, focus_ring, layer, part, &mut |elem| {
                 push(elem.into())
             });
     }
 
+    /// Renders the tiles above the floating windows when they go above them.
+    ///
+    /// The closing windows of both spaces go on top of them: a floating window that just closed
+    /// was on top until focus went back to the scrolling space, and a scrolling window that just
+    /// closed was usually the active tile.
+    pub fn render_scrolling_above_floating<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        if !self.tiles_above_floating() {
+            return;
+        }
+
+        if self.is_floating_visible() {
+            let view_rect = Rectangle::from_size(self.view_size);
+            self.floating
+                .render_closing_windows(ctx.r(), view_rect, &mut |elem| push(elem.into()));
+        }
+
+        self.scrolling.render(
+            ctx,
+            xray_pos,
+            focus_ring,
+            RenderLayer::Normal,
+            self.above_floating_part(),
+            &mut |elem| push(elem.into()),
+        );
+    }
+
     pub fn render_floating<R: NiriRenderer>(
         &self,
-        ctx: RenderCtx<R>,
+        mut ctx: RenderCtx<R>,
         xray_pos: XrayPos,
         focus_ring: bool,
         layer: RenderLayer,
@@ -1748,15 +2036,17 @@ impl<W: LayoutElement> Workspace<W> {
         }
 
         let view_rect = Rectangle::from_size(self.view_size);
-        let floating_focus_ring = focus_ring && self.floating_is_active();
-        self.floating.render(
-            ctx,
-            xray_pos,
-            view_rect,
-            floating_focus_ring,
-            layer,
-            &mut |elem| push(elem.into()),
-        );
+
+        // The closing windows may have rendered above the scrolling tiles already.
+        if layer.is_normal() && !self.tiles_above_floating() {
+            self.floating
+                .render_closing_windows(ctx.r(), view_rect, &mut |elem| push(elem.into()));
+        }
+
+        self.floating
+            .render(ctx, xray_pos, focus_ring, layer, &mut |elem| {
+                push(elem.into())
+            });
     }
 
     pub fn render_shadow<R: NiriRenderer>(
@@ -1776,7 +2066,31 @@ impl<W: LayoutElement> Workspace<W> {
         )
     }
 
+    pub fn ignored_floating_window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
+        if !self.is_floating_visible() {
+            return None;
+        }
+
+        self.floating
+            .tiles_with_render_positions()
+            .find_map(|(tile, tile_pos)| {
+                if !self.tile_ignores_grid_overview(tile) {
+                    return None;
+                }
+
+                HitType::hit_tile(tile, tile_pos, pos)
+            })
+    }
+
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
+        if self
+            .grid_overview
+            .as_ref()
+            .is_some_and(|go| go.open || go.progress.is_some() || go.are_animations_ongoing())
+        {
+            return None;
+        }
+
         self.scrolling.fullscreen_window_above_top_layer()
     }
 
@@ -1838,6 +2152,53 @@ impl<W: LayoutElement> Workspace<W> {
         TileRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
     {
+        // Ported from shorin: when the grid is open, start the closing animation at the window's
+        // grid cell instead of its normal position.
+        let grid_target = {
+            let go = self.grid_overview.as_ref().filter(|go| go.open);
+            go.and_then(|go| {
+                let item = self.grid_item_for_window(window)?;
+                let (_, info) = go
+                    .layout
+                    .entries
+                    .iter()
+                    .find(|(entry, _)| entry.matches_animation_key(&item))?;
+                let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, &item, info);
+
+                if self.floating.has_window(window) {
+                    let tile_size = self
+                        .floating
+                        .tiles()
+                        .find(|tile| tile.window().id() == window)
+                        .map(|tile| tile.tile_size().upscale(visual_scale))
+                        .unwrap_or(info.target_size);
+                    return Some((true, tile_size, visual_pos));
+                }
+
+                let preview = self.scrolling.grid_preview_with_stable_origin(&item)?;
+                let preview_tile = preview
+                    .tiles
+                    .into_iter()
+                    .find(|tile| tile.tile.window().id() == window)?;
+                let tile_size = preview_tile.tile.tile_size().upscale(visual_scale);
+                let tile_pos = visual_pos + preview_tile.pos.upscale(visual_scale);
+                Some((false, tile_size, tile_pos))
+            })
+        };
+
+        if let Some((is_floating, tile_size, tile_pos)) = grid_target {
+            if is_floating {
+                self.floating.start_close_animation_for_window_at(
+                    renderer, window, tile_size, tile_pos, blocker,
+                );
+            } else {
+                self.scrolling.start_close_animation_for_window_at(
+                    renderer, window, tile_size, tile_pos, blocker,
+                );
+            }
+            return;
+        }
+
         if self.floating.has_window(window) {
             self.floating
                 .start_close_animation_for_window(renderer, window, blocker);
@@ -1869,17 +2230,30 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
         // This logic is consistent with tiles_with_render_positions().
+        let tiles_above_floating = self.tiles_above_floating();
+        if tiles_above_floating {
+            if let Some(rv) = self.scrolling.window_under(pos, self.above_floating_part()) {
+                return Some(rv);
+            }
+        }
+
         if self.is_floating_visible() {
             if let Some(rv) = self
                 .floating
                 .tiles_with_render_positions()
+                .filter(|(tile, _)| !tile.window().is_minimized())
                 .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
             {
                 return Some(rv);
             }
         }
 
-        self.scrolling.window_under(pos)
+        let part = if tiles_above_floating {
+            self.below_floating_part()
+        } else {
+            ScrollingPart::All
+        };
+        self.scrolling.window_under(pos, part)
     }
 
     pub fn resize_edges_under(&self, pos: Point<f64, Logical>) -> Option<ResizeEdge> {
@@ -1922,6 +2296,9 @@ impl<W: LayoutElement> Workspace<W> {
         if !self.floating.update_window(window, serial) {
             self.scrolling.update_window(window, serial);
         }
+        if self.is_grid_overview_open() {
+            self.recompute_grid_overview_layout(false);
+        }
     }
 
     pub fn refresh(&mut self, is_active: bool, is_focused: bool) {
@@ -1944,8 +2321,13 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn activate_window(&mut self, window: &W::Id) -> bool {
+        // Activating a minimized window restores it first.
+        if self.has_minimized_window(window) {
+            self.set_window_minimized(window, false);
+        }
+
         if self.floating.activate_window(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.activate_floating_space();
             true
         } else if self.scrolling.activate_window(window) {
             self.floating_is_active = FloatingActive::No;
@@ -1956,8 +2338,13 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn activate_window_without_raising(&mut self, window: &W::Id) -> bool {
+        // A minimized window can't be activated without restoring it, and this must not restore.
+        if self.has_minimized_window(window) {
+            return false;
+        }
+
         if self.floating.activate_window_without_raising(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.activate_floating_space();
             true
         } else if self.scrolling.activate_window(window) {
             self.floating_is_active = match self.floating_is_active {
@@ -2140,19 +2527,36 @@ impl<W: LayoutElement> Workspace<W> {
         assert!(Rc::ptr_eq(&self.options, self.floating.options()));
         self.floating.verify_invariants();
 
-        if self.floating.is_empty() {
+        let floating_has_visible = self.floating.active_window().is_some();
+        let scrolling_has_visible = self.scrolling.active_window().is_some();
+        if !floating_has_visible {
             assert!(
                 !self.floating_is_active.get(),
-                "when floating is empty it must never be active"
+                "when floating has no visible windows it must never be active"
             );
-        } else if self.scrolling.is_empty() {
+        } else if !scrolling_has_visible {
             assert!(
                 self.floating_is_active.get(),
-                "when scrolling is empty but floating isn't, floating should be active"
+                "when scrolling has no visible windows but floating does, \
+                 floating should be active"
             );
         }
 
         for (tile, tile_pos, visible) in self.tiles_with_render_positions() {
+            // Minimized tiles hold a dim alpha for their grid overview thumbnail and are
+            // exempt from the visibility-related alpha invariants below.
+            if tile.window().is_minimized() {
+                assert!(
+                    tile.minimized_at.is_some(),
+                    "minimized windows must have a minimize timestamp"
+                );
+                continue;
+            }
+            assert!(
+                tile.minimized_at.is_none(),
+                "non-minimized windows must not have a minimize timestamp"
+            );
+
             if Some(tile.window().id()) != move_win_id {
                 assert_eq!(tile.interactive_move_offset, Point::from((0., 0.)));
             }
@@ -2325,7 +2729,8 @@ impl<W: LayoutElement> Workspace<W> {
             let config = self.options.animations.grid_overview_open_close.0;
             for tile in self.tiles_mut() {
                 if tile.window().is_minimized() {
-                    // TODO(07): set_suspended once minimize lands
+                    tile.window_mut().set_minimized_suspend_ready(false);
+                    tile.window_mut().set_suspended(false);
                     tile.animate_alpha(0., 1., config);
                 }
             }
@@ -2353,6 +2758,33 @@ impl<W: LayoutElement> Workspace<W> {
     ///
     /// Called on client commits. Deferring suspension to commit time makes sure the client
     /// has acked and committed the last configure before it stops rendering.
+    pub fn suspend_minimized_hidden(&mut self, id: &W::Id) {
+        if self.is_grid_overview_open() {
+            return;
+        }
+        for win in self.windows_mut() {
+            if win.id() == id && win.is_minimized() {
+                // Don't suspend until the window has actually resized to what we requested (e.g.
+                // the default-size configure when expelling out of a multi-window column).
+                // Suspending mid-resize would freeze a callback-paced client (Chromium/VS Code)
+                // before it commits the new size, leaving it stuck at the old (e.g. half) size in
+                // the grid thumbnail. Allow a small slack so clients that quantize their size
+                // (e.g. terminals sizing to whole cells) still settle and get suspended.
+                const SLACK: i32 = 8;
+                let settled = win.expected_size().is_none_or(|exp| {
+                    let cur = win.size();
+                    (exp.w - cur.w).abs() < SLACK && (exp.h - cur.h).abs() < SLACK
+                });
+                if settled {
+                    // ADAPTATION: shorin suspends the window right here. This fork arbitrates
+                    // the hint centrally in `Niri::refresh_window_states` (lock, DPMS and
+                    // screencast exemptions), so the workspace only marks the window ready and
+                    // the arbiter suspends it on the next refresh.
+                    win.set_minimized_suspend_ready(true);
+                }
+            }
+        }
+    }
 
     // ===== ported from shorin: close_grid_overview =====
     pub fn close_grid_overview(&mut self) -> bool {
@@ -3192,7 +3624,7 @@ impl<W: LayoutElement> Workspace<W> {
         // a cell like any other minimized window, and keeps it once restored from there until
         // the grid opens again.
         let win = tile.window();
-        false // TODO(07): window-rule ignore-grid-overview not ported yet
+        win.rules().ignore_grid_overview == Some(true)
             && !win.is_minimized()
             && !self
                 .grid_overview
@@ -3267,6 +3699,270 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
 
+    // ===== ported from shorin: update_grid_tab_indicators =====
+    /// Lays out the tab indicators next to the cells of tabs.
+    fn update_grid_tab_indicators(&mut self, is_active: bool) {
+        let scale = self.scale.fractional_scale();
+        let view_size = self.view_size;
+
+        let mut targets = Vec::new();
+        if let Some(go) = &self.grid_overview {
+            // As the grid closes, the tabs merge back under the column's own indicator, which
+            // the closing grid draws; two sets of indicators on the way would be a mess.
+            if go.open {
+                let layout = &self.options.layout;
+                let progress = go.progress_value().clamp(0., 1.);
+                let mut config = layout.tab_indicator;
+                let gap = if layout.focus_ring.off {
+                    config.gap
+                } else {
+                    let normal = layout.focus_ring.width;
+                    let grid = self.options.grid_overview.focus_ring_width.unwrap_or(normal);
+                    let ring_width = normal + (grid - normal) * progress;
+                    ((ring_width - config.width) / 2.).max(1.)
+                };
+                config.place_within_column = false;
+                config.gap = gap;
+
+                // A transparent background would make the slot invisible; fall back to a dark one.
+                let mut slot_color = layout.background_color;
+                if slot_color.a < 1. {
+                    slot_color = niri_config::Color::new_unpremul(0., 0., 0., 0.6);
+                }
+                config.gaps_between_tabs = config.gaps_between_tabs.max(2.);
+
+                for (item, _) in &go.layout.entries {
+                    let GridItem::Tab { col_idx, window_id, .. } = item else {
+                        continue;
+                    };
+                    let Some(col) = self.scrolling.columns().nth(*col_idx) else {
+                        continue;
+                    };
+                    let Some((area, _)) = self.grid_tile_visual_rect(go, window_id) else {
+                        continue;
+                    };
+
+                    let tabs = col
+                        .tiles()
+                        .map(|(tile, _)| {
+                            let is_this_tab = tile.window().id() == window_id;
+                            let is_urgent = tile.window().is_urgent();
+                            TabInfo::from_tile(tile, area.loc, is_this_tab, is_urgent, &config)
+                        })
+                        .collect();
+                    targets.push(GridTabTarget {
+                        window: window_id.clone(),
+                        area,
+                        config,
+                        tabs,
+                        slot_color,
+                    });
+                }
+            }
+        }
+
+        // Where the windows that stopped being tabs are, so that their indicators fold away
+        // there.
+        let mut leaving = Vec::new();
+        if let Some(go) = &self.grid_overview {
+            for id in go.tab_indicator_windows() {
+                if targets.iter().any(|t: &GridTabTarget<W>| &t.window == id) {
+                    continue;
+                }
+                if let Some((rect, _)) = self.grid_tile_visual_rect(go, id) {
+                    leaving.push((id.clone(), rect));
+                }
+            }
+        }
+
+        if let Some(go) = &mut self.grid_overview {
+            go.update_tab_indicators(targets, &leaving, is_active, view_size, scale);
+        }
+    }
+
+    // ===== ported from shorin: update_grid_minimized_highlights =====
+    /// Sizes the highlights drawn behind the cells of minimized windows.
+    ///
+    /// Minimized windows are only ever on screen in the grid overview, where nothing else sets
+    /// them apart from normal windows. The highlight is sized in screen space so it keeps the same
+    /// thickness no matter how far the grid scales the cells down.
+    fn update_grid_minimized_highlights(&mut self) {
+        let config = self.options.grid_overview.minimized_highlight;
+        let scale = self.scale.fractional_scale();
+
+        // Every cell is passed along, not just the minimized ones: a cell that was just restored
+        // still has a highlight fading out, and it keeps following that cell's size.
+        let mut entries = Vec::new();
+        if !config.off {
+            if let Some(go) = &self.grid_overview {
+                if go.open || go.progress.is_some() {
+                    for (item, info) in &go.layout.entries {
+                        let id = item.window_id();
+                        let Some(win) = self.windows().find(|win| win.id() == id) else {
+                            continue;
+                        };
+                        let is_urgent = win.is_urgent();
+                        let is_minimized = win.is_minimized();
+                        let tile_rect = self.grid_tile_visual_rect(go, id).and_then(|(rect, s)| {
+                            let tile = self.tiles().find(|tile| tile.window().id() == id)?;
+                            Some((rect, tile.outline_corner_radius().scaled_by(s as f32)))
+                        });
+
+                        let (_, visual_scale) = self.grid_item_visual_transform(go, item, info);
+                        let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+                        let visual_size = source_size.upscale(visual_scale);
+                        let size =
+                            visual_size + Size::from((config.padding * 2., config.padding * 2.));
+                        entries.push(MinimizedHighlightEntry {
+                            window: id.clone(),
+                            size,
+                            is_urgent,
+                            is_minimized,
+                            tile_rect,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(go) = &mut self.grid_overview {
+            go.update_minimized_highlights(&entries, scale);
+        }
+    }
+
+    /// Tells every tile whether its focus ring shows: the active window of the active space.
+    ///
+    /// Tiles grow their ring in and shrink it back as this changes. Not while the grid overview
+    /// shows, though: it draws its own rings, and a tile ring caught mid-way would pop when the
+    /// grid hands back to it.
+    fn update_focus_rings_shown(&mut self) {
+        let animate = self
+            .grid_overview
+            .as_ref()
+            .is_none_or(|go| !go.open && go.progress.is_none());
+        let floating_is_active = self.floating_is_active.get();
+
+        let active = self.scrolling.active_window().map(|win| win.id().clone());
+        for tile in self.scrolling.tiles_mut() {
+            let shown = !floating_is_active && Some(tile.window().id()) == active.as_ref();
+            tile.set_focus_ring_shown(shown, animate);
+        }
+
+        let active = self.floating.active_window().map(|win| win.id().clone());
+        for tile in self.floating.tiles_mut() {
+            let shown = floating_is_active && Some(tile.window().id()) == active.as_ref();
+            tile.set_focus_ring_shown(shown, animate);
+        }
+    }
+
+    // ===== ported from shorin: update_grid_focus_rings =====
+    fn update_grid_focus_rings(&mut self, is_active: bool) {
+        let scale = self.scale.fractional_scale();
+        let view_size = self.view_size;
+
+        let mut focus = None;
+        let mut targets = Vec::new();
+        if let Some(go) = &self.grid_overview {
+            if go.open || go.progress.is_some() {
+                // While a window is grabbed, the focus is on that window rather than on a cell.
+                focus = self
+                    .grid_focused_window_id()
+                    .filter(|_| go.grabbed_window.is_none());
+                let progress = go.progress_value().clamp(0., 1.);
+
+                let ids = focus.iter().chain(go.focus_ring_windows());
+                for id in ids {
+                    if targets.iter().any(|t: &GridRingTarget<W>| &t.window == id) {
+                        continue;
+                    }
+                    let Some(tile) = self.tiles().find(|tile| tile.window().id() == id) else {
+                        continue;
+                    };
+                    let config = *tile.focus_ring().config();
+                    if config.off {
+                        continue;
+                    }
+                    // Minimized windows fade out in place as the grid closes; no ring for them.
+                    if tile.window().is_minimized() && !go.open {
+                        continue;
+                    }
+                    let Some((rect, tile_scale)) = self.grid_tile_visual_rect(go, id) else {
+                        continue;
+                    };
+
+                    // Outside the grid, a maximized or fullscreen window has no focus ring, so
+                    // fade it in and out with the grid.
+                    let expanded = tile.expanded_progress();
+                    let mut alpha = 1. - expanded * (1. - progress);
+
+                    // A window opening in the grid scales up and fades in, and so does its ring.
+                    let mut rect = rect;
+                    let mut tile_scale = tile_scale;
+                    if let Some((open_scale, open_alpha)) = tile.open_animation_scale_and_alpha() {
+                        let center = rect.loc + rect.size.downscale(2.).to_point();
+                        let size = rect.size.upscale(open_scale);
+                        rect = Rectangle::new(center - size.downscale(2.).to_point(), size);
+                        tile_scale *= open_scale;
+                        alpha *= open_alpha;
+                    }
+
+                    targets.push(GridRingTarget {
+                        window: id.clone(),
+                        rect,
+                        radius: tile.outline_corner_radius().scaled_by(tile_scale as f32),
+                        config,
+                        is_urgent: tile.window().is_urgent(),
+                        alpha,
+                    });
+                }
+            }
+        }
+
+        let focus = focus.filter(|id| targets.iter().any(|t| &t.window == id));
+        if let Some(go) = &mut self.grid_overview {
+            go.update_focus_rings(focus.as_ref(), &targets, is_active, view_size, scale);
+        }
+    }
+
+    // ===== ported from shorin: grid_tile_visual_rect =====
+    /// Where a window's tile is drawn in the grid right now, and at what scale.
+    fn grid_tile_visual_rect(
+        &self,
+        go: &GridOverview<W>,
+        id: &W::Id,
+    ) -> Option<(Rectangle<f64, Logical>, f64)> {
+        let item = self.grid_item_for_window(id)?;
+        let (item, info) = go.layout.entries.iter().find(|(it, _)| *it == item)?;
+        if !go.open && !self.grid_item_visible_when_closing(item) {
+            return None;
+        }
+        let (visual_pos, visual_scale) = self.grid_item_render_visual_transform(go, item, info);
+
+        let (tile, pos, scale) = match item {
+            GridItem::Column { .. } | GridItem::Tab { .. } => {
+                let preview = self.scrolling.grid_preview_with_stable_origin(item)?;
+                let preview_tile = preview
+                    .tiles
+                    .into_iter()
+                    .find(|t| t.tile.window().id() == id)?;
+                let target_tile_pos = visual_pos + preview_tile.pos.upscale(visual_scale);
+                let (pos, scale) = go.window_visual_transform(id, target_tile_pos, visual_scale);
+                (preview_tile.tile, pos, scale)
+            }
+            GridItem::Floating { .. } => {
+                let tile = self
+                    .floating
+                    .tiles()
+                    .find(|tile| tile.window().id() == id)?;
+                let (pos, scale) = go.window_visual_transform(id, visual_pos, visual_scale);
+                (tile, pos, scale)
+            }
+        };
+
+        let size = tile.animated_tile_size().upscale(scale);
+        Some((Rectangle::new(pos, size), scale))
+    }
+
     // ===== ported from shorin: grid_item_visual_transform =====
     fn grid_item_visual_transform(
         &self,
@@ -3278,6 +3974,52 @@ impl<W: LayoutElement> Workspace<W> {
             .grid_item_normal_render_pos(item, !go.open)
             .unwrap_or(info.target_pos);
         go.entry_visual_transform(item, info, fallback_pos)
+    }
+
+    // ===== ported from shorin: grid_window_at =====
+    pub fn grid_window_at(&self, pos: Point<f64, Logical>) -> Option<W::Id> {
+        let go = self.grid_overview.as_ref()?;
+        if !go.open {
+            return None;
+        }
+
+        // The focused cell first: it draws on top while cells animate over each other.
+        for pass in 0..2 {
+            for (idx, (item, info)) in go.layout.entries.iter().enumerate() {
+                if (idx == go.focus) != (pass == 0) {
+                    continue;
+                }
+
+                let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, item, info);
+                let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+                let visual_size = source_size.upscale(visual_scale);
+                let rect = Rectangle::new(visual_pos, visual_size);
+
+                if rect.contains(pos) {
+                    match item {
+                        GridItem::Column { .. } | GridItem::Tab { .. } => {
+                            if let Some(preview) =
+                                self.scrolling.grid_preview_with_stable_origin(item)
+                            {
+                                let rel = (pos - visual_pos).downscale(visual_scale.max(0.0001));
+                                // Match the render order: lower tiles draw on top of upper ones.
+                                for preview_tile in preview.tiles.into_iter().rev() {
+                                    let tile_size = preview_tile.tile.animated_tile_size();
+                                    let tile_rect = Rectangle::new(preview_tile.pos, tile_size);
+                                    if tile_rect.contains(rel) {
+                                        return Some(preview_tile.tile.window().id().clone());
+                                    }
+                                }
+                            }
+                        }
+                        GridItem::Floating { .. } => (),
+                    }
+
+                    return Some(item.window_id().clone());
+                }
+            }
+        }
+        None
     }
 
     /// Transform used when drawing a grid item.
@@ -3311,6 +4053,381 @@ impl<W: LayoutElement> Workspace<W> {
         Some(go.window_visual_transform(window, target_pos, target_scale))
     }
 
+
+    // ===== ported from shorin: grid_insert_position =====
+    pub(super) fn grid_insert_position(&self, pos: Point<f64, Logical>) -> Option<InsertPosition> {
+        self.grid_insert_position_and_hint_area(pos)
+            .map(|(position, _)| position)
+    }
+
+    // ===== ported from shorin: grid_insert_position_and_hint_area =====
+    pub(super) fn grid_insert_position_and_hint_area(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(InsertPosition, Rectangle<f64, Logical>)> {
+        let go = self.grid_overview.as_ref().filter(|go| go.open)?;
+        let column_count = self.scrolling.columns().count();
+
+        // A tiled window dropped in the grid goes into the strip, next to a tiled cell. Floating
+        // cells sit wherever there was room, even in a gap between tiled ones, so they don't tell
+        // a place in the strip: the drop goes by the tiled cells around them instead.
+        let is_tiled = |item: &GridItem<W>| !matches!(item, GridItem::Floating { .. });
+
+        // The focused cell first: it draws on top while cells animate over each other.
+        for pass in 0..2 {
+            for (idx, (item, info)) in go.layout.entries.iter().enumerate() {
+                if (idx == go.focus) != (pass == 0) || !is_tiled(item) {
+                    continue;
+                }
+
+                let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, item, info);
+                let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+                let visual_size = source_size.upscale(visual_scale);
+                if !Rectangle::new(visual_pos, visual_size).contains(pos) {
+                    continue;
+                }
+
+                let position = self.grid_insert_position_for_item(
+                    item,
+                    pos,
+                    visual_pos,
+                    visual_scale,
+                    source_size,
+                    column_count,
+                );
+                let hint_area = self.grid_insert_hint_area_for_item(
+                    go,
+                    item,
+                    info,
+                    position,
+                    visual_pos,
+                    visual_scale,
+                    source_size,
+                )?;
+                return Some((position, hint_area));
+            }
+        }
+
+        let mut nearest = None;
+        for (item, info) in go.layout.entries.iter().filter(|(item, _)| is_tiled(item)) {
+            let (visual_pos, visual_scale) = self.grid_item_visual_transform(go, item, info);
+            let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+            let visual_size = source_size.upscale(visual_scale);
+            let rect = Rectangle::new(visual_pos, visual_size);
+
+            let dx = if pos.x < rect.loc.x {
+                rect.loc.x - pos.x
+            } else if pos.x > rect.loc.x + rect.size.w {
+                pos.x - (rect.loc.x + rect.size.w)
+            } else {
+                0.
+            };
+            let dy = if pos.y < rect.loc.y {
+                rect.loc.y - pos.y
+            } else if pos.y > rect.loc.y + rect.size.h {
+                pos.y - (rect.loc.y + rect.size.h)
+            } else {
+                0.
+            };
+            let dist_sq = dx * dx + dy * dy;
+
+            if nearest
+                .as_ref()
+                .is_none_or(|(_, _, _, _, _, best_dist_sq)| dist_sq < *best_dist_sq)
+            {
+                nearest = Some((item, info, visual_pos, visual_scale, source_size, dist_sq));
+            }
+        }
+
+        let (item, info, visual_pos, visual_scale, source_size, dist_sq) = nearest?;
+        let max_distance = go.layout.gap.max(100.);
+        let position = if dist_sq <= max_distance * max_distance {
+            self.grid_insert_position_for_item(
+                item,
+                pos,
+                visual_pos,
+                visual_scale,
+                source_size,
+                column_count,
+            )
+        } else {
+            // Far from every cell, like in the padding around the grid: make a new column on the
+            // pointer's side of the nearest cell. Without a position here, the drop used to fall
+            // back to the scrolling layout's insert position for a point in grid coordinates, an
+            // arbitrary column.
+            let center_x = visual_pos.x + source_size.w * visual_scale / 2.;
+            match item {
+                GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
+                    if pos.x < center_x {
+                        InsertPosition::NewColumn(*col_idx)
+                    } else {
+                        InsertPosition::NewColumn(col_idx + 1)
+                    }
+                }
+                GridItem::Floating { .. } => InsertPosition::NewColumn(column_count),
+            }
+        };
+        let hint_area = self.grid_insert_hint_area_for_item(
+            go,
+            item,
+            info,
+            position,
+            visual_pos,
+            visual_scale,
+            source_size,
+        )?;
+        Some((position, hint_area))
+    }
+
+    // ===== ported from shorin: grid_insert_position_for_item =====
+    fn grid_insert_position_for_item(
+        &self,
+        item: &GridItem<W>,
+        pos: Point<f64, Logical>,
+        visual_pos: Point<f64, Logical>,
+        visual_scale: f64,
+        source_size: Size<f64, Logical>,
+        column_count: usize,
+    ) -> InsertPosition {
+        let source_pos = (pos - visual_pos).downscale(visual_scale.max(0.0001));
+        let edge = source_size.w * 0.25;
+
+        match item {
+            GridItem::Column { col_idx, .. } => {
+                // A minimized cell is a placeholder column. Merging a window into it would leave
+                // the minimized tile inside a visible column, which renders as a single cell, so
+                // the minimized window would lose its own cell and disappear from the grid. Only
+                // allow inserting a new column on either side of it.
+                let is_placeholder = self
+                    .scrolling
+                    .columns()
+                    .nth(*col_idx)
+                    .is_some_and(|col| !col.has_visible_tiles());
+                let left_edge = if is_placeholder {
+                    source_size.w / 2.
+                } else {
+                    edge
+                };
+
+                if source_pos.x < left_edge {
+                    InsertPosition::NewColumn(*col_idx)
+                } else if is_placeholder || source_pos.x > source_size.w - edge {
+                    InsertPosition::NewColumn(col_idx + 1)
+                } else {
+                    let tile_idx = self.grid_in_column_tile_insert_idx(item, source_pos.y);
+                    InsertPosition::InColumn(*col_idx, tile_idx)
+                }
+            }
+            GridItem::Tab {
+                col_idx, tile_idx, ..
+            } => {
+                // A minimized window that was alone in a tabbed column (or any minimized window
+                // with tabbed default-column-display) is a tabbed placeholder column. As above,
+                // it must never be merged into.
+                let is_placeholder = self
+                    .scrolling
+                    .columns()
+                    .nth(*col_idx)
+                    .is_some_and(|col| !col.has_visible_tiles());
+                if is_placeholder {
+                    if source_pos.x < source_size.w / 2. {
+                        InsertPosition::NewColumn(*col_idx)
+                    } else {
+                        InsertPosition::NewColumn(col_idx + 1)
+                    }
+                } else if source_pos.x < edge {
+                    InsertPosition::NewColumn(*col_idx)
+                } else if source_pos.x > source_size.w - edge {
+                    InsertPosition::NewColumn(col_idx + 1)
+                } else {
+                    let after = source_pos.y >= source_size.h / 2.;
+                    InsertPosition::InColumn(*col_idx, tile_idx + usize::from(after))
+                }
+            }
+            GridItem::Floating { .. } => InsertPosition::NewColumn(column_count),
+        }
+    }
+
+    // ===== ported from shorin: grid_insert_hint_area_for_item =====
+    fn grid_insert_hint_area_for_item(
+        &self,
+        go: &GridOverview<W>,
+        item: &GridItem<W>,
+        info: &GridEntryInfo,
+        position: InsertPosition,
+        visual_pos: Point<f64, Logical>,
+        visual_scale: f64,
+        source_size: Size<f64, Logical>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        if let InsertPosition::NewColumn(column_idx) = position {
+            let insert_left = match item {
+                GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => {
+                    column_idx <= *col_idx
+                }
+                GridItem::Floating { .. } => false,
+            };
+            return self.grid_new_column_insert_hint_area(
+                go,
+                info,
+                column_idx,
+                insert_left,
+                visual_pos,
+                visual_scale,
+                source_size,
+            );
+        }
+
+        let source_rect = match position {
+            InsertPosition::NewColumn(_) => unreachable!(),
+            InsertPosition::InColumn(_, tile_idx) => {
+                let height = (source_size.h * 0.16).clamp(20., 150.);
+                let y = self.grid_insert_hint_source_y(item, tile_idx, height)?;
+                Rectangle::new(Point::from((0., y)), Size::from((source_size.w, height)))
+            }
+            InsertPosition::Floating => return None,
+        };
+
+        Some(Rectangle::new(
+            visual_pos + source_rect.loc.upscale(visual_scale),
+            source_rect.size.upscale(visual_scale),
+        ))
+    }
+
+    // ===== ported from shorin: grid_new_column_insert_hint_area =====
+    fn grid_new_column_insert_hint_area(
+        &self,
+        go: &GridOverview<W>,
+        info: &GridEntryInfo,
+        column_idx: usize,
+        insert_left: bool,
+        visual_pos: Point<f64, Logical>,
+        visual_scale: f64,
+        source_size: Size<f64, Logical>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let current_rect = Rectangle::new(visual_pos, source_size.upscale(visual_scale));
+        let left_rect = column_idx
+            .checked_sub(1)
+            .and_then(|idx| self.grid_column_group_edge_rect(go, idx, info.row, true));
+        let right_rect = self.grid_column_group_edge_rect(go, column_idx, info.row, false);
+
+        match (left_rect, right_rect) {
+            (Some(left_rect), Some(right_rect)) => {
+                let left_right = left_rect.loc.x + left_rect.size.w;
+                let gap = (right_rect.loc.x - left_right).max(0.);
+                let width = (gap + left_rect.size.w.min(right_rect.size.w) * 0.25).max(30.);
+                let center_x = (left_right + right_rect.loc.x) / 2.;
+                let top = left_rect.loc.y.min(right_rect.loc.y);
+                let bottom =
+                    (left_rect.loc.y + left_rect.size.h).max(right_rect.loc.y + right_rect.size.h);
+
+                Some(Rectangle::new(
+                    Point::from((center_x - width / 2., top)),
+                    Size::from((width, bottom - top)),
+                ))
+            }
+            (None, Some(right_rect)) => {
+                let width = (right_rect.size.w * 0.25).clamp(30., 300.);
+                Some(Rectangle::new(
+                    Point::from((right_rect.loc.x - go.layout.gap - width, right_rect.loc.y)),
+                    Size::from((width, right_rect.size.h)),
+                ))
+            }
+            (Some(left_rect), None) => {
+                let width = (left_rect.size.w * 0.25).clamp(30., 300.);
+                Some(Rectangle::new(
+                    Point::from((
+                        left_rect.loc.x + left_rect.size.w + go.layout.gap,
+                        left_rect.loc.y,
+                    )),
+                    Size::from((width, left_rect.size.h)),
+                ))
+            }
+            (None, None) => {
+                let width = (current_rect.size.w * 0.25).clamp(30., 300.);
+                let x = if insert_left {
+                    current_rect.loc.x - go.layout.gap - width
+                } else {
+                    current_rect.loc.x + current_rect.size.w + go.layout.gap
+                };
+                Some(Rectangle::new(
+                    Point::from((x, current_rect.loc.y)),
+                    Size::from((width, current_rect.size.h)),
+                ))
+            }
+        }
+    }
+
+    // ===== ported from shorin: grid_column_group_edge_rect =====
+    fn grid_column_group_edge_rect(
+        &self,
+        go: &GridOverview<W>,
+        col_idx: usize,
+        row: Option<usize>,
+        right_edge: bool,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let mut best = None;
+        for (item, info) in &go.layout.entries {
+            if item.col_idx() != Some(col_idx) || info.row != row {
+                continue;
+            }
+
+            let (pos, scale) = self.grid_item_visual_transform(go, item, info);
+            let source_size = info.target_size.downscale(info.target_scale.max(0.0001));
+            let rect = Rectangle::new(pos, source_size.upscale(scale));
+            let edge = if right_edge {
+                rect.loc.x + rect.size.w
+            } else {
+                -rect.loc.x
+            };
+
+            if best.as_ref().is_none_or(|(best_edge, _)| edge > *best_edge) {
+                best = Some((edge, rect));
+            }
+        }
+
+        best.map(|(_, rect)| rect)
+    }
+
+    // ===== ported from shorin: grid_insert_hint_source_y =====
+    fn grid_insert_hint_source_y(
+        &self,
+        item: &GridItem<W>,
+        tile_idx: usize,
+        hint_height: f64,
+    ) -> Option<f64> {
+        let preview = self.scrolling.grid_preview_with_stable_origin(item)?;
+        let mut last_bottom = 0.;
+        for preview_tile in preview.tiles {
+            let top = preview_tile.pos.y;
+            let bottom = top + preview_tile.tile.tile_size().h;
+            if tile_idx <= preview_tile.tile_idx {
+                return Some((top - hint_height / 2.).max(0.));
+            }
+            last_bottom = bottom;
+        }
+
+        Some((last_bottom - hint_height).max(0.))
+    }
+
+    // ===== ported from shorin: grid_in_column_tile_insert_idx =====
+    fn grid_in_column_tile_insert_idx(&self, item: &GridItem<W>, y: f64) -> usize {
+        let Some(preview) = self.scrolling.grid_preview_with_stable_origin(item) else {
+            return 0;
+        };
+
+        for preview_tile in preview.tiles {
+            let top = preview_tile.pos.y;
+            let bottom = top + preview_tile.tile.tile_size().h;
+            if y < (top + bottom) / 2. {
+                return preview_tile.tile_idx;
+            }
+        }
+
+        self.scrolling.column_tile_count(match item {
+            GridItem::Column { col_idx, .. } | GridItem::Tab { col_idx, .. } => *col_idx,
+            GridItem::Floating { .. } => 0,
+        })
+    }
 
     // ===== ported from shorin: grid_window_target_visual_transform =====
     fn grid_window_target_visual_transform(
@@ -3394,21 +4511,113 @@ impl<W: LayoutElement> Workspace<W> {
         self.windows().any(|w| w.id() == id && w.is_minimized())
     }
 
+    /// Minimizes or restores a window in place.
+    pub fn set_window_minimized(&mut self, id: &W::Id, minimize: bool) -> bool {
+        // Read before the layout changes: the grid focus is resolved through the items, and
+        // minimizing shifts those underneath it.
+        let prev_grid_focus = self.grid_focused_window_id();
+
+        let in_floating = self.floating.has_window(id);
+        let changed = if in_floating {
+            self.floating.set_window_minimized(id, minimize)
+        } else {
+            self.scrolling.set_window_minimized(id, minimize)
+        };
+
+        if !changed {
+            return false;
+        }
+
+        // Restoring lifts the suspended hint right away. Suspending is deferred until the
+        // client's next commit (Layout::suspend_minimized_hidden): clients like Chromium stop
+        // rendering once suspended, which would leave the minimize configure (e.g. the
+        // default-size resize when expelling out of a multi-window column) un-acked forever.
+        if !minimize {
+            if let Some(win) = self.windows_mut().find(|win| win.id() == id) {
+                win.set_minimized_suspend_ready(false);
+                win.set_suspended(false);
+            }
+            // A restore while the grid is closing would otherwise let the thumbnail's fade-out
+            // carry on over the restored window, making it vanish and then pop back.
+            if let Some(tile) = self.tiles_mut().find(|tile| tile.window().id() == id) {
+                tile.ensure_alpha_animates_to_1();
+            }
+        }
+
+        // Keep focus on the side that still has a visible active window.
+        if minimize {
+            if in_floating && self.floating.active_window().is_none() {
+                self.floating_is_active = FloatingActive::No;
+            } else if !in_floating
+                && self.scrolling.active_window().is_none()
+                && self.floating.active_window().is_some()
+            {
+                self.activate_floating_space();
+            }
+        } else if in_floating && self.scrolling.active_window().is_none() {
+            // Restoring brought back the only visible floating window.
+            self.activate_floating_space();
+        } else if !in_floating && self.floating.active_window().is_none() {
+            self.floating_is_active = FloatingActive::No;
+        }
+
+        if self.is_grid_overview_open() {
+            if !minimize {
+                if let Some(go) = &mut self.grid_overview {
+                    go.record_restored_window(id.clone());
+                }
+            }
+
+            // Minimizing leaves the grid focus alone: the cell is still right there, only marked
+            // now, and pressing minimize again restores it. Following the strip's activation
+            // instead — which minimizing hands to some neighbor — flung the focus across the grid.
+            // Restoring focuses the restored window, as activating it from the grid does.
+            let focus = if minimize {
+                prev_grid_focus
+            } else {
+                Some(id.clone())
+            };
+            // Minimizing and restoring insert/remove a column, which animates the neighbors in the
+            // strip. Nothing of the strip is on screen while the grid is up, but the grid reads the
+            // columns' render offsets to know where a cell flies back to, so a still-running offset
+            // would send the neighbors to their pre-change spots and then drag them back. Drop
+            // those animations; the grid's own rearrange animation shows the change.
+            self.refresh_grid_overview_after_action(focus.as_ref(), true, Vec::new());
+        } else if !minimize {
+            // Restored windows appear with the open animation. With the grid overview open the
+            // grid close animation carries the window into place instead.
+            self.start_open_animation(id);
+        }
+
+        true
+    }
+
     fn grid_action_window(&self) -> Option<W::Id> {
         self.grid_focused_window_id()
             .filter(|id| self.windows().any(|w| w.id() == id))
     }
 
-    fn activate_floating_space(&mut self) {
-        self.floating_is_active = FloatingActive::Yes;
-    }
-
-    // Simplified variant of shorin's activate_window_from_grid (no saved view offset yet).
+    // ===== ported from shorin: activate_window_from_grid =====
     pub fn activate_window_from_grid(&mut self, window: &W::Id) -> bool {
+        // Selecting a minimized window in the grid restores it, then activates it as usual.
+        if self.has_minimized_window(window) {
+            self.set_window_minimized(window, false);
+        }
+
+        let previous_window = self
+            .grid_overview
+            .as_ref()
+            .and_then(|go| go.saved_active_window_id.clone());
+        let previous_view_pos = self.grid_overview.as_ref().map(|go| go.saved_view_offset);
+
         if self.floating.activate_window(window) {
             self.activate_floating_space();
             true
-        } else if self.scrolling.activate_window(window) {
+        } else if self.scrolling.activate_window_from_grid(
+            window,
+            previous_window.as_ref(),
+            previous_view_pos,
+        ) {
             self.floating_is_active = FloatingActive::No;
             true
         } else {
@@ -3957,9 +5166,64 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
 
-    fn active_tile_above_floating(&self) -> bool {
-        // TODO(07): track above-floating z-order once minimize/floating parity lands.
-        false
+    /// Whether the active tiled window renders above the floating windows.
+    ///
+    /// This is the case with `focused-window-above-floating` when the scrolling space is active.
+    /// A scrolling window activated without raising (by focus-follows-mouse) leaves the floating
+    /// windows on top.
+    pub fn active_tile_above_floating(&self) -> bool {
+        self.options.layout.focused_window_above_floating
+            && matches!(self.floating_is_active, FloatingActive::No)
+            && self.scrolling.active_window().is_some()
+    }
+
+    /// Whether any tiled window is above the floating windows: with
+    /// `focused-window-above-floating`, the tiled windows focused since a floating window last
+    /// was stay above the floating windows, in focus order.
+    pub fn tiles_above_floating(&self) -> bool {
+        self.options.layout.focused_window_above_floating
+            && (self.active_tile_above_floating()
+                || self.scrolling.tiles().any(|tile| tile.above_floating))
+    }
+
+    /// Which tiles are above the floating windows, for rendering and hit-testing.
+    fn above_floating_part(&self) -> ScrollingPart {
+        ScrollingPart::AboveFloating {
+            active: self.active_tile_above_floating(),
+        }
+    }
+
+    fn below_floating_part(&self) -> ScrollingPart {
+        ScrollingPart::BelowFloating {
+            active: self.active_tile_above_floating(),
+        }
+    }
+
+    /// Makes the floating space active, which brings the floating windows back above all tiled
+    /// windows.
+    fn activate_floating_space(&mut self) {
+        self.floating_is_active = FloatingActive::Yes;
+        self.lower_tiles_below_floating();
+    }
+
+    fn lower_tiles_below_floating(&mut self) {
+        for tile in self.scrolling.tiles_mut() {
+            tile.above_floating = false;
+        }
+    }
+
+    /// Keeps the active tiled window above the floating windows once focus moves on to another
+    /// tiled window.
+    fn remember_tile_above_floating(&mut self) {
+        if !self.options.layout.focused_window_above_floating {
+            self.lower_tiles_below_floating();
+            return;
+        }
+        if self.active_tile_above_floating() {
+            if let Some(tile) = self.scrolling.active_tile_mut() {
+                tile.above_floating = true;
+            }
+        }
     }
 
 }

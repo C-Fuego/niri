@@ -54,7 +54,7 @@ use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
 pub use self::monitor::MonitorRenderElement;
 use self::monitor::{Monitor, WorkspaceSwitch};
-use self::workspace::{OutputId, Workspace};
+use self::workspace::{GridWindowVisual, OutputId, Workspace};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::scrolling::ScrollDirection;
@@ -98,6 +98,7 @@ pub const RESIZE_ANIMATION_THRESHOLD: f64 = 10.;
 
 /// Pointer needs to move this far to pull a window from the layout.
 const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
+const GRID_INTERACTIVE_MOVE_START_THRESHOLD: f64 = 32. * 32.;
 
 /// Opacity of interactively moved tiles targeting the scrolling layout.
 const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
@@ -247,9 +248,34 @@ pub trait LayoutElement {
     fn set_activated(&mut self, active: bool);
     fn set_active_in_column(&mut self, active: bool);
     fn set_floating(&mut self, floating: bool);
-    /// Sets whether the element is minimized (taken out of the layout).
+    /// Sets whether the element is minimized.
+    ///
+    /// In the placeholder model the element stays in its workspace; the workspace keeps its own
+    /// placeholder cell and the grid overview shows it.
     fn set_minimized(&mut self, minimized: bool);
     fn is_minimized(&self) -> bool;
+
+    /// Sets the xdg-toplevel suspended state hint on the window.
+    ///
+    /// Minimized windows are suspended so that clients stop rendering; the hint is lifted while
+    /// the grid overview shows their live preview.
+    fn set_suspended(&mut self, suspended: bool) {
+        let _ = suspended;
+    }
+
+    /// Whether a hidden minimized window has caught up with its configure and may be suspended.
+    ///
+    /// ADAPTATION: shorin's Workspace decides the suspended hint itself. This fork arbitrates the
+    /// hint centrally in `Niri::refresh_window_states` (lock, DPMS and screencasts), so the
+    /// workspace only marks readiness here and the arbiter decides.
+    fn minimized_suspend_ready(&self) -> bool {
+        false
+    }
+
+    fn set_minimized_suspend_ready(&mut self, ready: bool) {
+        let _ = ready;
+    }
+
     /// Whether a `block-minimize` window rule prevents the client from minimizing itself.
     fn is_blocking_minimize(&self) -> bool;
     fn set_bounds(&self, bounds: Size<i32, Logical>);
@@ -369,13 +395,6 @@ pub struct Layout<W: LayoutElement> {
     last_active_workspace_id: HashMap<String, WorkspaceId>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
-    /// Windows that are minimized, and therefore not part of any workspace.
-    ///
-    /// Minimized windows keep their tile so that restoring them preserves the size and the
-    /// floating state they had. They are not rendered and do not receive frame callbacks, but they
-    /// are still found by the `find_window_*` methods, since the client is very much alive and
-    /// keeps committing to its surfaces.
-    minimized: Vec<MinimizedTile<W>>,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
     /// Clock for driving animations.
@@ -391,6 +410,8 @@ pub struct Layout<W: LayoutElement> {
     grid_overview_open_count: u64,
     /// The overview zoom progress.
     overview_progress: Option<OverviewProgress>,
+    /// The grid overview open/close gesture, tracking the fingers.
+    grid_gesture: Option<OverviewGesture>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
 }
@@ -440,6 +461,8 @@ enum InteractiveMoveState<W: LayoutElement> {
         ///
         /// This helps the pointer remain inside the window as it resizes.
         pointer_ratio_within_window: (f64, f64),
+        /// Scale of the visual window geometry in the grid overview (1.0 elsewhere).
+        visual_scale: f64,
     },
     /// Moving; the window is no longer in the layout.
     Moving(InteractiveMoveData<W>),
@@ -457,12 +480,19 @@ struct InteractiveMoveData<W: LayoutElement> {
     pub(self) width: ColumnWidth,
     /// Whether the window column was full-width.
     pub(self) is_full_width: bool,
+    /// Whether the window column was maximized.
+    ///
+    /// A fullscreen window can be maximized underneath, and only its column knows that, so it
+    /// has to be carried over to the column the window is dropped into.
+    pub(self) is_maximized: bool,
     /// Whether the window targets the floating layout.
     pub(self) is_floating: bool,
     /// Pointer location within the visual window geometry as ratio from geometry size.
     ///
     /// This helps the pointer remain inside the window as it resizes.
     pub(self) pointer_ratio_within_window: (f64, f64),
+    /// Visual scale of the grabbed window, used when starting from grid overview.
+    pub(self) visual_scale: f64,
     /// Config overrides for the output where the window is currently located.
     ///
     /// Cached here to be accessible while an output is removed.
@@ -525,24 +555,6 @@ pub struct RemovedTile<W: LayoutElement> {
     is_full_width: bool,
     /// Whether the tile was floating.
     is_floating: bool,
-}
-
-/// A window that was minimized out of the layout.
-#[derive(Debug)]
-pub struct MinimizedTile<W: LayoutElement> {
-    /// The tile, kept intact so that restoring preserves size and floating state.
-    tile: Tile<W>,
-    /// Width of the column the tile was in.
-    width: ColumnWidth,
-    /// Whether the column the tile was in was full-width.
-    is_full_width: bool,
-    /// Whether the tile was floating.
-    is_floating: bool,
-    /// Workspace the tile was on, so that it can be restored there.
-    ///
-    /// The workspace may be gone by the time the window is restored, in which case we fall back to
-    /// the active workspace.
-    workspace_id: WorkspaceId,
 }
 
 /// Whether to activate a newly added window.
@@ -646,8 +658,13 @@ impl<W: LayoutElement> InteractiveMoveState<W> {
 }
 
 impl<W: LayoutElement> InteractiveMoveData<W> {
+    fn total_scale(&self, zoom: f64) -> f64 {
+        zoom * self.visual_scale
+    }
+
     fn tile_render_location(&self, zoom: f64) -> Point<f64, Logical> {
         let scale = Scale::from(self.output.current_scale().fractional_scale());
+        let total_scale = self.total_scale(zoom);
         let window_size = self.tile.window_size();
         let pointer_offset_within_window = Point::from((
             window_size.w * self.pointer_ratio_within_window.0,
@@ -655,7 +672,7 @@ impl<W: LayoutElement> InteractiveMoveData<W> {
         ));
         let pos = self.pointer_pos_within_output
             - (pointer_offset_within_window + self.tile.window_loc() - self.tile.render_offset())
-                .upscale(zoom);
+                .upscale(total_scale);
         // Round to physical pixels.
         pos.to_physical_precise_round(scale).to_logical(scale)
     }
@@ -771,13 +788,13 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
-            minimized: Vec::new(),
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
             grid_overview_open_count: 0,
             overview_progress: None,
+            grid_gesture: None,
             options: Rc::new(options),
         }
     }
@@ -798,13 +815,13 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
-            minimized: Vec::new(),
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
             grid_overview_open_count: 0,
             overview_progress: None,
+            grid_gesture: None,
             options: opts,
         }
     }
@@ -896,6 +913,12 @@ impl<W: LayoutElement> Layout<W> {
                 );
                 monitor.overview_open = self.overview_open;
                 monitor.set_overview_progress(self.overview_progress.as_ref());
+                // With grid-all-monitors, a monitor connected while the grid is open joins it.
+                if self.options.grid_overview.grid_all_monitors
+                    && monitors.iter().any(|mon| mon.is_grid_overview_open())
+                {
+                    monitor.set_grid_overview_open(true);
+                }
                 monitors.push(monitor);
 
                 MonitorSet::Normal {
@@ -1011,7 +1034,7 @@ impl<W: LayoutElement> Layout<W> {
             panic!()
         };
 
-        monitors[monitor_idx].add_column(workspace_idx, column, activate, None);
+        monitors[monitor_idx].add_column(workspace_idx, column, activate, None, false);
 
         if activate {
             *active_monitor_idx = monitor_idx;
@@ -1125,6 +1148,10 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
+                if let Some(ws) = mon.workspaces.iter_mut().find(|ws| ws.has_window(&id)) {
+                    ws.on_window_added_in_grid(&id);
+                }
+
                 Some(&mon.output)
             }
             MonitorSet::NoOutputs { workspaces } => {
@@ -1199,6 +1226,8 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
+                ws.on_window_added_in_grid(&id);
+
                 None
             }
         }
@@ -1209,22 +1238,6 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         transaction: Transaction,
     ) -> Option<RemovedTile<W>> {
-        // A minimized window is not in any workspace, but it can still be closed by the client or
-        // by the user, so it has to be removable.
-        if let Some(idx) = self
-            .minimized
-            .iter()
-            .position(|min| min.tile.window().id() == window)
-        {
-            let min = self.minimized.remove(idx);
-            return Some(RemovedTile {
-                tile: min.tile,
-                width: min.width,
-                is_full_width: min.is_full_width,
-                is_floating: min.is_floating,
-            });
-        }
-
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting { window_id, .. } => {
@@ -1247,6 +1260,7 @@ impl<W: LayoutElement> Layout<W> {
                         // Unlock the view on the workspaces.
                         for ws in self.workspaces_mut() {
                             ws.dnd_scroll_gesture_end();
+                            ws.set_grid_grabbed_window(None);
                         }
 
                         return Some(RemovedTile {
@@ -1265,7 +1279,20 @@ impl<W: LayoutElement> Layout<W> {
                 for mon in monitors {
                     for (idx, ws) in mon.workspaces.iter_mut().enumerate() {
                         if ws.has_window(window) {
+                            let preserve_move_animations =
+                                ws.grid_window_close_preserves_move_animations(window);
+                            let window_visual_snapshots =
+                                ws.grid_window_visual_snapshots_for_closing_window(window);
+                            let grid_focus_successor = ws.prepare_grid_focus_for_removal(window);
+
                             let removed = ws.remove_tile(window, transaction);
+                            ws.on_window_closed_in_grid(
+                                window_visual_snapshots,
+                                !preserve_move_animations,
+                            );
+                            if let Some(id) = grid_focus_successor {
+                                ws.set_grid_focus_for_window(&id);
+                            }
 
                             // Clean up empty workspaces that are not active and not last.
                             if !ws.has_windows_or_name()
@@ -1299,7 +1326,20 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::NoOutputs { workspaces, .. } => {
                 for (idx, ws) in workspaces.iter_mut().enumerate() {
                     if ws.has_window(window) {
+                        let preserve_move_animations =
+                            ws.grid_window_close_preserves_move_animations(window);
+                        let window_visual_snapshots =
+                            ws.grid_window_visual_snapshots_for_closing_window(window);
+                        let grid_focus_successor = ws.prepare_grid_focus_for_removal(window);
+
                         let removed = ws.remove_tile(window, transaction);
+                        ws.on_window_closed_in_grid(
+                            window_visual_snapshots,
+                            !preserve_move_animations,
+                        );
+                        if let Some(id) = grid_focus_successor {
+                            ws.set_grid_focus_for_window(&id);
+                        }
 
                         // Clean up empty workspaces.
                         if !ws.has_windows_or_name() {
@@ -1315,153 +1355,83 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
-    /// Minimizes a window, taking it out of its workspace and into the minimized pool.
+    /// Whether this window is minimized and currently invisible (its workspace's grid overview is
+    /// closed, so not even a thumbnail of it is on screen).
+    pub fn is_window_minimized_hidden(&self, id: &W::Id) -> bool {
+        self.workspaces()
+            .any(|(_, _, ws)| !ws.is_grid_overview_open() && ws.has_minimized_window(id))
+    }
+
+    /// Marks a hidden minimized window as suspended, on client commit.
     ///
-    /// Returns `true` if the window was in the layout and got minimized. Windows that are already
-    /// minimized, or that aren't in the layout at all, return `false`.
-    pub fn minimize_window(&mut self, window: &W::Id) -> bool {
-        if self.is_minimized(window) {
-            return false;
+    /// Suspension is deferred to commit time so that the configure from a minimize (e.g. the
+    /// default-size resize when expelling out of a multi-window column) gets acked and
+    /// committed before the client stops rendering.
+    pub fn suspend_minimized_hidden(&mut self, id: &W::Id) {
+        for ws in self.workspaces_mut() {
+            ws.suspend_minimized_hidden(id);
+        }
+    }
+
+    pub fn set_window_minimized(&mut self, id: &W::Id, minimize: bool) {
+        // Can't minimize a window that is being interactively moved (including a move that
+        // hasn't crossed the drag threshold yet).
+        match &self.interactive_move {
+            Some(InteractiveMoveState::Moving(move_)) if move_.tile.window().id() == id => {
+                return;
+            }
+            Some(InteractiveMoveState::Starting { window_id, .. }) if window_id == id => {
+                return;
+            }
+            _ => {}
         }
 
-        // Remember the workspace before removing, since removing can delete an empty workspace.
-        let Some(workspace_id) = self
-            .workspaces()
-            .find(|(_, _, ws)| ws.has_window(window))
-            .map(|(_, _, ws)| ws.id())
-        else {
-            // The window may be mid-interactive-move, in which case it has no workspace. Fall back
-            // to the active one so that restoring still has somewhere sensible to go.
-            let Some(ws) = self.active_workspace() else {
-                return false;
-            };
-            let workspace_id = ws.id();
-            return self.minimize_window_to(window, workspace_id);
-        };
-
-        self.minimize_window_to(window, workspace_id)
-    }
-
-    fn minimize_window_to(&mut self, window: &W::Id, workspace_id: WorkspaceId) -> bool {
-        let Some(removed) = self.remove_window(window, Transaction::new()) else {
-            return false;
-        };
-
-        let RemovedTile {
-            mut tile,
-            width,
-            is_full_width,
-            is_floating,
-        } = removed;
-
-        tile.stop_move_animations();
-
-        let win = tile.window_mut();
-        win.set_activated(false);
-        win.set_minimized(true);
-        win.send_pending_configure();
-
-        self.minimized.push(MinimizedTile {
-            tile,
-            width,
-            is_full_width,
-            is_floating,
-            workspace_id,
-        });
-
-        true
-    }
-
-    /// Restores a minimized window, putting it back on its original workspace and activating it.
-    ///
-    /// Returns the output the window was restored to, if any.
-    pub fn unminimize_window(&mut self, window: &W::Id) -> Option<&Output> {
-        let idx = self
-            .minimized
-            .iter()
-            .position(|min| min.tile.window().id() == window)?;
-
-        let MinimizedTile {
-            mut tile,
-            width,
-            is_full_width,
-            is_floating,
-            workspace_id,
-        } = self.minimized.remove(idx);
-
-        tile.window_mut().set_minimized(false);
-
-        match &mut self.monitor_set {
-            MonitorSet::Normal {
-                monitors,
-                active_monitor_idx,
-                ..
-            } => {
-                // Restore to the original workspace if it's still around, otherwise to the active
-                // monitor.
-                let (mon_idx, target) = match monitors
-                    .iter()
-                    .position(|mon| mon.workspaces.iter().any(|ws| ws.id() == workspace_id))
-                {
-                    Some(mon_idx) => (
-                        mon_idx,
-                        MonitorAddWindowTarget::Workspace {
-                            id: workspace_id,
-                            column_idx: None,
-                        },
-                    ),
-                    None => (*active_monitor_idx, MonitorAddWindowTarget::Auto),
-                };
-
-                let mon = &mut monitors[mon_idx];
-                mon.add_tile(
-                    tile,
-                    target,
-                    ActivateWindow::Yes,
-                    true,
-                    width,
-                    is_full_width,
-                    is_floating,
-                    None,
-                );
-
-                *active_monitor_idx = mon_idx;
-                Some(&monitors[mon_idx].output)
-            }
-            MonitorSet::NoOutputs { workspaces } => {
-                let ws_idx = workspaces
-                    .iter()
-                    .position(|ws| ws.id() == workspace_id)
-                    .unwrap_or(0);
-
-                if workspaces.is_empty() {
-                    workspaces.push(Workspace::new_no_outputs(
-                        self.clock.clone(),
-                        self.options.clone(),
-                    ));
-                }
-
-                workspaces[ws_idx].add_tile(
-                    tile,
-                    WorkspaceAddWindowTarget::Auto,
-                    ActivateWindow::Yes,
-                    width,
-                    is_full_width,
-                    is_floating,
-                    None,
-                );
-
-                None
+        for ws in self.workspaces_mut() {
+            if ws.has_window(id) {
+                ws.set_window_minimized(id, minimize);
+                return;
             }
         }
     }
 
-    /// Minimizes the window if it isn't minimized, restores it if it is.
-    pub fn toggle_window_minimized(&mut self, window: &W::Id) {
-        if self.is_minimized(window) {
-            self.unminimize_window(window);
+    pub fn toggle_window_minimized(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            self.unminimize_window(id, true);
         } else {
-            self.minimize_window(window);
+            self.set_window_minimized(id, true);
+        }
+    }
+
+    /// Restores a minimized window, optionally focusing it (switching the active monitor and
+    /// workspace if necessary).
+    pub fn unminimize_window(&mut self, id: &W::Id, activate: bool) {
+        if activate {
+            // Activation restores minimized windows on its way.
+            self.activate_window(id);
+        } else {
+            self.set_window_minimized(id, false);
+        }
+    }
+
+    /// Id of the most recently minimized window across all workspaces.
+    pub fn last_minimized_window(&self) -> Option<W::Id> {
+        let mut best: Option<(W::Id, u64)> = None;
+        for (_, _, ws) in self.workspaces() {
+            for tile in ws.tiles() {
+                if let Some(at) = tile.minimized_at {
+                    if best.as_ref().is_none_or(|(_, best_at)| at > *best_at) {
+                        best = Some((tile.window().id().clone(), at));
+                    }
+                }
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Restores the most recently minimized window.
+    pub fn unminimize_last_window(&mut self) {
+        if let Some(id) = self.last_minimized_window() {
+            self.unminimize_window(&id, true);
         }
     }
 
@@ -1626,14 +1596,6 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        // Minimized windows are not on any output, but they must remain findable, since the client
-        // is still alive and we still need to answer its requests.
-        for min in &self.minimized {
-            if min.tile.window().is_wl_surface(wl_surface) {
-                return Some((min.tile.window(), None));
-            }
-        }
-
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -1663,12 +1625,6 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().is_wl_surface(wl_surface) {
                 return Some((move_.tile.window_mut(), Some(&move_.output)));
-            }
-        }
-
-        for min in &mut self.minimized {
-            if min.tile.window().is_wl_surface(wl_surface) {
-                return Some((min.tile.window_mut(), None));
             }
         }
 
@@ -1728,17 +1684,6 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        // A minimized window is in no workspace, but it can still have popups: XWayland apps in
-        // particular keep creating and repositioning them while minimized. Constrain those to the
-        // window's own size; they aren't visible anyway.
-        if let Some(min) = self
-            .minimized
-            .iter()
-            .find(|min| min.tile.window().id() == window)
-        {
-            return Rectangle::from_size(min.tile.window_size());
-        }
-
         self.workspaces()
             .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
             .unwrap_or_else(|| {
@@ -1795,16 +1740,15 @@ impl<W: LayoutElement> Layout<W> {
             return true;
         };
 
-        // Minimized windows are in no workspace. They can't be under the pointer either, but don't
-        // panic if we somehow get asked about one.
-        let Some((mon, ws_idx)) = monitors.iter().find_map(|mon| {
-            mon.workspaces
-                .iter()
-                .position(|ws| ws.has_window(window))
-                .map(|ws_idx| (mon, ws_idx))
-        }) else {
-            return true;
-        };
+        let (mon, ws_idx) = monitors
+            .iter()
+            .find_map(|mon| {
+                mon.workspaces
+                    .iter()
+                    .position(|ws| ws.has_window(window))
+                    .map(|ws_idx| (mon, ws_idx))
+            })
+            .unwrap();
 
         // During a gesture, focus-follows-mouse does not cause any unintended workspace switches.
         if let Some(WorkspaceSwitch::Gesture(_)) = mon.workspace_switch {
@@ -1821,15 +1765,6 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        // Activating a minimized window restores it. Docks and taskbars ask to activate a window
-        // to bring it up, and there's no separate unminimize request in most of the paths that
-        // land here (niri IPC FocusWindow, xdg-activation, ext-workspace), so without this a dock
-        // click on a minimized window would silently do nothing.
-        //
-        // Note that focus-follows-mouse goes through activate_window_without_raising() instead,
-        // which deliberately does not restore: a minimized window is never under the pointer.
-        self.unminimize_window(window);
-
         let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
@@ -1843,6 +1778,12 @@ impl<W: LayoutElement> Layout<W> {
             for (workspace_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                 if ws.activate_window(window) {
                     *active_monitor_idx = monitor_idx;
+
+                    // Keep the grid focus on the active window, otherwise the grid keeps
+                    // highlighting, and Return confirms, some other window.
+                    if ws.is_grid_overview_open() {
+                        ws.set_grid_focus_for_window(window);
+                    }
 
                     // If currently in the middle of a vertical swipe between the target workspace
                     // and some other, don't switch the workspace.
@@ -1891,6 +1832,28 @@ impl<W: LayoutElement> Layout<W> {
 
                     return;
                 }
+            }
+        }
+    }
+
+    /// Activates a window coming from an external source (xdg-activation, foreign-toplevel, IPC).
+    ///
+    /// In the grid, this picks the window's cell if the window just opened into the open grid;
+    /// otherwise it dismisses the grid so that activation behaves as usual.
+    pub fn activate_window_from_activation(&mut self, window: &W::Id) {
+        let keep_grid_open = self.active_workspace().is_some_and(|ws| {
+            ws.is_grid_overview_open() && ws.grid_window_was_added_while_open(window)
+        });
+
+        if self.is_grid_overview_open() && !keep_grid_open {
+            self.dismiss_grid_overview();
+        }
+
+        self.activate_window(window);
+
+        if keep_grid_open {
+            if let Some(ws) = self.active_workspace_mut() {
+                ws.set_grid_focus_for_window(window);
             }
         }
     }
@@ -2062,6 +2025,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn window_is_in_open_grid_overview(&self, id: &W::Id) -> bool {
+        // A window dragged over the grid is out of the layout for the time being, but it is still
+        // a grid window rather than one sitting on top of the grid (like an ignore-grid-overview
+        // one), e.g. the wheel over it should keep switching workspaces.
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return self.is_grid_overview_open_on(&move_.output);
@@ -2220,13 +2186,6 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window(), Some(&move_.output), None, layout);
         }
 
-        // Minimized windows still need to show up over IPC, so that taskbars can list them and
-        // offer to restore them.
-        for min in &self.minimized {
-            let layout = min.tile.ipc_layout_template();
-            f(min.tile.window(), None, Some(min.workspace_id), layout);
-        }
-
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -2250,10 +2209,6 @@ impl<W: LayoutElement> Layout<W> {
     pub fn with_windows_mut(&mut self, mut f: impl FnMut(&mut W, Option<&Output>)) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             f(move_.tile.window_mut(), Some(&move_.output));
-        }
-
-        for min in &mut self.minimized {
-            f(min.tile.window_mut(), None);
         }
 
         match &mut self.monitor_set {
@@ -2345,6 +2300,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_left(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_left();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2352,6 +2320,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_right(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_right();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2359,6 +2340,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_first(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_column_to_first();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2366,6 +2360,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_last(&mut self) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_column_to_last();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2373,6 +2380,27 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_left_or_to_output(&mut self, output: &Output) -> bool {
+        if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_move_action() {
+            let moved_within = self
+                .active_workspace_mut()
+                .is_some_and(|workspace| workspace.move_left());
+            // A minimized cell is only reordered within its workspace: moving it to another output
+            // would act on the active column, which belongs to a different window.
+            let to_output = !moved_within && !self.is_window_minimized(&focus_id);
+            if to_output {
+                self.move_column_to_output_unchecked(output, None, true);
+            }
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+            return to_output;
+        }
+        if self.grid_move_guard() {
+            return false;
+        }
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.move_left() {
                 return false;
@@ -2384,6 +2412,27 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_right_or_to_output(&mut self, output: &Output) -> bool {
+        if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_move_action() {
+            let moved_within = self
+                .active_workspace_mut()
+                .is_some_and(|workspace| workspace.move_right());
+            // A minimized cell is only reordered within its workspace: moving it to another output
+            // would act on the active column, which belongs to a different window.
+            let to_output = !moved_within && !self.is_window_minimized(&focus_id);
+            if to_output {
+                self.move_column_to_output_unchecked(output, None, true);
+            }
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+            return to_output;
+        }
+        if self.grid_move_guard() {
+            return false;
+        }
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.move_right() {
                 return false;
@@ -2395,6 +2444,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_index(&mut self, index: usize) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_column_to_index(index);
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2402,6 +2464,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down(&mut self) {
+        if self
+            .run_active_grid_move_action_preserving_move_animations(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_down();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2409,6 +2484,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up(&mut self) {
+        if self
+            .run_active_grid_move_action_preserving_move_animations(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.move_up();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2416,6 +2504,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2423,6 +2514,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up_or_to_workspace_up(&mut self) {
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2430,6 +2524,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
+        if window.is_none()
+            && self
+                .run_active_grid_overview_action(|this| {
+                    if let Some(workspace) = this.active_workspace_mut() {
+                        workspace.consume_or_expel_window_left(None);
+                    }
+                })
+                .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -2453,6 +2567,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_or_expel_window_right(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
+        if window.is_none()
+            && self
+                .run_active_grid_overview_action(|this| {
+                    if let Some(workspace) = this.active_workspace_mut() {
+                        workspace.consume_or_expel_window_right(None);
+                    }
+                })
+                .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -2511,6 +2645,10 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_focus_column(0);
+            return;
+        }
         workspace.focus_column_first();
     }
 
@@ -2518,6 +2656,11 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            let count = workspace.scrolling().columns().count();
+            workspace.grid_focus_column(count.saturating_sub(1));
+            return;
+        }
         workspace.focus_column_last();
     }
 
@@ -2525,6 +2668,12 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            if !workspace.grid_navigate(GridDirection::Right) {
+                workspace.grid_focus_edge_cell(false);
+            }
+            return;
+        }
         workspace.focus_column_right_or_first();
     }
 
@@ -2532,6 +2681,12 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            if !workspace.grid_navigate(GridDirection::Left) {
+                workspace.grid_focus_edge_cell(true);
+            }
+            return;
+        }
         workspace.focus_column_left_or_last();
     }
 
@@ -2539,11 +2694,32 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            let count = workspace.scrolling().columns().count();
+            workspace.grid_focus_column(index.saturating_sub(1).min(count.saturating_sub(1)));
+            return;
+        }
         workspace.focus_column(index);
     }
 
     pub fn focus_window_up_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
+            if workspace.is_grid_overview_open() {
+                if workspace.grid_navigate(GridDirection::Up) {
+                    return false;
+                }
+                self.focus_output(output);
+                return true;
+            }
+            if workspace.is_grid_overview_animation() {
+                let moved = workspace.focus_up();
+                workspace.sync_grid_focus_to_active_window();
+                if moved {
+                    return false;
+                }
+                self.focus_output(output);
+                return true;
+            }
             if workspace.focus_up() {
                 return false;
             }
@@ -2555,6 +2731,22 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn focus_window_down_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
+            if workspace.is_grid_overview_open() {
+                if workspace.grid_navigate(GridDirection::Down) {
+                    return false;
+                }
+                self.focus_output(output);
+                return true;
+            }
+            if workspace.is_grid_overview_animation() {
+                let moved = workspace.focus_down();
+                workspace.sync_grid_focus_to_active_window();
+                if moved {
+                    return false;
+                }
+                self.focus_output(output);
+                return true;
+            }
             if workspace.focus_down() {
                 return false;
             }
@@ -2566,7 +2758,12 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn focus_column_left_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.focus_left() {
+            let moved = if workspace.is_grid_overview_open() {
+                workspace.grid_navigate(GridDirection::Left)
+            } else {
+                workspace.focus_left()
+            };
+            if moved {
                 return false;
             }
         }
@@ -2577,7 +2774,12 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn focus_column_right_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.focus_right() {
+            let moved = if workspace.is_grid_overview_open() {
+                workspace.grid_navigate(GridDirection::Right)
+            } else {
+                workspace.focus_right()
+            };
+            if moved {
                 return false;
             }
         }
@@ -2590,6 +2792,10 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_focus_tile_in_column(|_, _| usize::from(index).saturating_sub(1));
+            return;
+        }
         workspace.focus_window_in_column(index);
     }
 
@@ -2629,6 +2835,12 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            if !workspace.grid_focus_tile_in_column(|count, cur| (cur + 1).min(count - 1)) {
+                workspace.grid_navigate(GridDirection::Left);
+            }
+            return;
+        }
         workspace.focus_down_or_left();
     }
 
@@ -2636,6 +2848,12 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            if !workspace.grid_focus_tile_in_column(|count, cur| (cur + 1).min(count - 1)) {
+                workspace.grid_navigate(GridDirection::Right);
+            }
+            return;
+        }
         workspace.focus_down_or_right();
     }
 
@@ -2643,6 +2861,12 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            if !workspace.grid_focus_tile_in_column(|_, cur| cur.saturating_sub(1)) {
+                workspace.grid_navigate(GridDirection::Left);
+            }
+            return;
+        }
         workspace.focus_up_or_left();
     }
 
@@ -2650,6 +2874,12 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            if !workspace.grid_focus_tile_in_column(|_, cur| cur.saturating_sub(1)) {
+                workspace.grid_navigate(GridDirection::Right);
+            }
+            return;
+        }
         workspace.focus_up_or_right();
     }
 
@@ -2671,6 +2901,10 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_focus_tile_in_column(|_, _| 0);
+            return;
+        }
         workspace.focus_window_top();
     }
 
@@ -2678,6 +2912,10 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace.grid_focus_tile_in_column(|count, _| count - 1);
+            return;
+        }
         workspace.focus_window_bottom();
     }
 
@@ -2685,6 +2923,11 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace
+                .grid_focus_tile_in_column(|count, cur| if cur + 1 < count { cur + 1 } else { 0 });
+            return;
+        }
         workspace.focus_window_down_or_top();
     }
 
@@ -2692,10 +2935,32 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
+        if workspace.is_grid_overview_open() {
+            workspace
+                .grid_focus_tile_in_column(|count, cur| if cur > 0 { cur - 1 } else { count - 1 });
+            return;
+        }
         workspace.focus_window_up_or_bottom();
     }
 
     pub fn move_to_workspace_up(&mut self, focus: bool) {
+        let activate = if focus {
+            ActivateWindow::Smart
+        } else {
+            ActivateWindow::No
+        };
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| mon.active_workspace_idx.saturating_sub(1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| monitor.move_to_workspace_up(activate))
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2708,6 +2973,23 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_down(&mut self, focus: bool) {
+        let activate = if focus {
+            ActivateWindow::Smart
+        } else {
+            ActivateWindow::No
+        };
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| (mon.active_workspace_idx + 1).min(mon.workspaces.len() - 1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| monitor.move_to_workspace_down(activate))
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2725,11 +3007,28 @@ impl<W: LayoutElement> Layout<W> {
         idx: usize,
         activate: ActivateWindow,
     ) {
+        if window.is_none()
+            && self.run_active_grid_overview_action_if_moved(
+                |mon| idx.min(mon.workspaces.len() - 1),
+                |this| {
+                    this.active_monitor()
+                        .is_some_and(|monitor| monitor.move_to_workspace(None, idx, activate))
+                },
+            )
+        {
+            return;
+        }
+        // A window named explicitly (by id) is moved even with the grid open; only moves of the
+        // grid focus go through the grid action above.
+        if window.is_none() && self.grid_move_guard() {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
         }
+        let source_grid = window.and_then(|window| self.grid_snapshot_for_window(window));
 
         let monitor = if let Some(window) = window {
             match &mut self.monitor_set {
@@ -2748,9 +3047,25 @@ impl<W: LayoutElement> Layout<W> {
             monitor
         };
         monitor.move_to_workspace(window, idx, activate);
+
+        if let Some((ws_id, focus, snapshots)) = source_grid {
+            self.refresh_grid_workspace_after_action(ws_id, focus, true, snapshots);
+        }
     }
 
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| mon.active_workspace_idx.saturating_sub(1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| monitor.move_column_to_workspace_up(activate))
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2758,6 +3073,18 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace_down(&mut self, activate: bool) {
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| (mon.active_workspace_idx + 1).min(mon.workspaces.len() - 1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| monitor.move_column_to_workspace_down(activate))
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2765,6 +3092,18 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace(&mut self, idx: usize, activate: bool) {
+        if self.run_active_grid_overview_action_if_moved(
+            |mon| idx.min(mon.workspaces.len() - 1),
+            |this| {
+                this.active_monitor()
+                    .is_some_and(|monitor| monitor.move_column_to_workspace(idx, activate))
+            },
+        ) {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2807,6 +3146,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_into_column(&mut self) {
+        if self
+            .run_active_grid_overview_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.consume_into_column();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2814,6 +3166,29 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn expel_from_column(&mut self) {
+        if self.is_grid_overview_open() {
+            let preferred_focus = self
+                .active_workspace()
+                .and_then(|workspace| workspace.grid_expel_from_column_preferred_focus());
+            let Some((ws_id, focus_id, window_visual_snapshots)) =
+                self.active_grid_overview_action()
+            else {
+                return;
+            };
+            if let Some(workspace) = self.active_workspace_mut() {
+                workspace.expel_from_column();
+            }
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                preferred_focus.or(Some(focus_id)),
+                true,
+                window_visual_snapshots,
+            );
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2821,6 +3196,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn swap_window_in_direction(&mut self, direction: ScrollDirection) {
+        if self
+            .run_active_grid_move_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.swap_window_in_direction(direction);
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+        if self.grid_move_guard() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2828,6 +3216,17 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
+        if self
+            .run_active_grid_overview_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.toggle_column_tabbed_display();
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2835,6 +3234,17 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_column_display(&mut self, display: ColumnDisplay) {
+        if self
+            .run_active_grid_overview_action(|this| {
+                if let Some(workspace) = this.active_workspace_mut() {
+                    workspace.set_column_display(display);
+                }
+            })
+            .is_some()
+        {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2849,6 +3259,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn center_window(&mut self, id: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = id {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
@@ -2856,11 +3272,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            // A minimized window is in no workspace, so there is nothing to position.
-            let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) else {
-                return;
-            };
-            Some(ws)
+            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -2879,6 +3291,31 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus(&self) -> Option<&W> {
+        if self.is_grid_overview_open() {
+            if let Some(win) = self
+                .active_workspace()
+                .and_then(|ws| ws.active_ignored_floating_window_in_grid())
+            {
+                return Some(win);
+            }
+
+            if let Some(id) = self.grid_focused_window_id() {
+                // While a cell is being dragged, the grid focus is the dragged window, which is
+                // held by the interactive move rather than by any workspace.
+                if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+                    if move_.tile.window().id() == &id {
+                        return Some(move_.tile.window());
+                    }
+                }
+
+                if let Some(win) = self
+                    .workspaces()
+                    .find_map(|(_, _, ws)| ws.windows().find(|w| *w.id() == id))
+                {
+                    return Some(win);
+                }
+            }
+        }
         self.focus_with_output().map(|(win, _out)| win)
     }
 
@@ -2907,10 +3344,11 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<(&W, HitType)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.output == *output {
-                if self.overview_progress.is_some() {
-                    let zoom = self.overview_zoom();
+                let zoom = self.overview_zoom();
+                let total_scale = move_.total_scale(zoom);
+                if self.overview_progress.is_some() || (move_.visual_scale - 1.).abs() > 0.0001 {
                     let tile_pos = move_.tile_render_location(zoom);
-                    let pos_within_tile = (pos_within_output - tile_pos).downscale(zoom);
+                    let pos_within_tile = (pos_within_output - tile_pos).downscale(total_scale);
                     // During the overview animation, we cannot do input hits because we cannot
                     // really represent scaled windows properly.
                     let (win, hit) =
@@ -2981,41 +3419,6 @@ impl<W: LayoutElement> Layout<W> {
 
         let zoom = self.overview_zoom();
 
-        // A minimized window must be in the pool exactly once, must not also be in a workspace,
-        // and must agree with its own minimized flag.
-        for (idx, min) in self.minimized.iter().enumerate() {
-            let win = min.tile.window();
-            assert_eq!(self.clock, min.tile.clock);
-            assert!(
-                win.is_minimized(),
-                "a window in the minimized pool must have its minimized flag set"
-            );
-
-            let dupes = self
-                .minimized
-                .iter()
-                .enumerate()
-                .any(|(other, m)| other != idx && m.tile.window().id() == win.id());
-            assert!(!dupes, "a window must not be in the minimized pool twice");
-
-            let in_workspace = self.workspaces().any(|(_, _, ws)| ws.has_window(win.id()));
-            assert!(
-                !in_workspace,
-                "a minimized window must not also be in a workspace"
-            );
-
-            min.tile.verify_invariants();
-        }
-
-        for (_, _, ws) in self.workspaces() {
-            for win in ws.windows() {
-                assert!(
-                    !win.is_minimized(),
-                    "a window in a workspace must not have its minimized flag set"
-                );
-            }
-        }
-
         let mut move_win_id = None;
         if let Some(state) = &self.interactive_move {
             match state {
@@ -3023,6 +3426,7 @@ impl<W: LayoutElement> Layout<W> {
                     window_id,
                     pointer_delta: _,
                     pointer_ratio_within_window: _,
+                    visual_scale: _,
                 } => {
                     assert!(
                         self.has_window(window_id),
@@ -3032,7 +3436,13 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 InteractiveMoveState::Moving(move_) => {
                     assert_eq!(self.clock, move_.tile.clock);
-                    assert!(move_.tile.window().pending_sizing_mode().is_normal());
+                    if move_.is_floating {
+                        assert!(
+                            move_.tile.window().pending_sizing_mode().is_normal(),
+                            "interactively moved floating tile cannot be fullscreen or maximized"
+                        );
+                        assert!(!move_.is_maximized);
+                    }
 
                     move_.tile.verify_invariants();
 
@@ -3088,6 +3498,16 @@ impl<W: LayoutElement> Layout<W> {
         let mut seen_workspace_id = HashSet::new();
         let mut seen_workspace_name = Vec::<String>::new();
 
+        if let MonitorSet::Normal { monitors, .. } = &self.monitor_set {
+            if self.grid_all_monitors() {
+                let open = monitors[0].is_grid_overview_open();
+                assert!(
+                    monitors.iter().all(|mon| mon.is_grid_overview_open() == open),
+                    "with grid-all-monitors, the grid overview must be open on all monitors or none"
+                );
+            }
+        }
+
         let (monitors, &primary_idx, &active_monitor_idx) = match &self.monitor_set {
             MonitorSet::Normal {
                 monitors,
@@ -3099,6 +3519,11 @@ impl<W: LayoutElement> Layout<W> {
                     assert!(
                         workspace.has_windows_or_name(),
                         "with no outputs there cannot be empty unnamed workspaces"
+                    );
+
+                    assert!(
+                        !workspace.is_grid_overview_open(),
+                        "with no outputs there cannot be an open grid overview"
                     );
 
                     assert_eq!(self.clock, workspace.clock);
@@ -3398,6 +3823,7 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if output.is_none_or(|output| move_.output == *output) {
                 let pos_within_output = move_.tile_render_location(zoom);
+                let total_scale = move_.total_scale(zoom);
 
                 // We're not on any specific workspace so we can't compute a "workspace view" rect.
                 // Let's instead compute a rect relative to the output.
@@ -3408,7 +3834,7 @@ impl<W: LayoutElement> Layout<W> {
                 // workspace.
                 let view_rect =
                     Rectangle::new(pos_within_output.upscale(-1.), output_size(&move_.output))
-                        .downscale(zoom);
+                        .downscale(total_scale);
 
                 move_.tile.update_render_elements(true, view_rect);
             }
@@ -3487,10 +3913,17 @@ impl<W: LayoutElement> Layout<W> {
                     let ws = &mut mon.workspaces[idx];
                     let pos_within_workspace =
                         (move_.pointer_pos_within_output - geo.loc).downscale(zoom);
-                    let position = if move_.is_floating {
-                        InsertPosition::Floating
+                    let (position, area) = if move_.is_floating {
+                        (InsertPosition::Floating, None)
+                    } else if let Some((position, area)) =
+                        ws.grid_insert_position_and_hint_area(pos_within_workspace)
+                    {
+                        (position, Some(area))
+                    } else if ws.is_grid_overview_open() {
+                        self.interactive_move = Some(InteractiveMoveState::Moving(move_));
+                        return;
                     } else {
-                        ws.scrolling_insert_position(pos_within_workspace)
+                        (ws.scrolling_insert_position(pos_within_workspace), None)
                     };
 
                     let border_width = move_.tile.effective_border_width().unwrap_or(0.);
@@ -3502,6 +3935,7 @@ impl<W: LayoutElement> Layout<W> {
                     mon.insert_hint = Some(InsertHint {
                         workspace: insert_ws,
                         position,
+                        area,
                         corner_radius,
                     });
                 }
@@ -3514,6 +3948,7 @@ impl<W: LayoutElement> Layout<W> {
                     mon.insert_hint = Some(InsertHint {
                         workspace: insert_ws,
                         position,
+                        area: None,
                         corner_radius: CornerRadius::default(),
                     });
                 }
@@ -3595,8 +4030,15 @@ impl<W: LayoutElement> Layout<W> {
 
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
+                // Turning grid-all-monitors on while the grid is open on some monitor opens it on
+                // the others too.
+                let all_monitors = options.grid_overview.grid_all_monitors;
+                let any_open = monitors.iter().any(|mon| mon.is_grid_overview_open());
                 for mon in monitors {
                     mon.update_config(options.clone());
+                    if all_monitors && any_open && !mon.is_grid_overview_open() {
+                        mon.set_grid_overview_open(true);
+                    }
                 }
             }
             MonitorSet::NoOutputs { workspaces } => {
@@ -3610,6 +4052,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_width(&mut self, forwards: bool) {
+        // In the grid overview, these act on the grid focus, which is the grabbed window while it
+        // is being moved; it isn't in any workspace then.
+        if self.is_grid_overview_open() && self.interactive_move_is_moving() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3617,6 +4064,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3640,6 +4093,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3663,6 +4122,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_full_width(&mut self) {
+        if self.is_grid_overview_open() && self.interactive_move_is_moving() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3670,13 +4132,26 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_column_width(&mut self, change: SizeChange) {
+        if self.is_grid_overview_open() && self.interactive_move_is_moving() {
+            return;
+        }
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
         workspace.set_column_width(change);
     }
 
+    fn interactive_move_is_moving(&self) -> bool {
+        matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
+    }
+
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3700,6 +4175,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3723,6 +4204,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3753,6 +4240,23 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_floating(&mut self, window: Option<&W::Id>) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
+        if self.grid_move_guard() {
+            let moving_target = self.interactive_move.as_ref().is_some_and(|move_| {
+                move_.moving().is_some_and(|move_| {
+                    window.is_none() || window == Some(move_.tile.window().id())
+                })
+            });
+            if !moving_target {
+                self.run_grid_window_action(window, |ws, window| ws.toggle_window_floating(window));
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 move_.is_floating = !move_.is_floating;
@@ -3816,6 +4320,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = window {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 if move_.is_floating != floating {
@@ -3823,6 +4333,12 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 return;
             }
+        }
+        if self.grid_move_guard() {
+            self.run_grid_window_action(window, |ws, window| {
+                ws.set_window_floating(window, floating)
+            });
+            return;
         }
 
         let workspace = if let Some(window) = window {
@@ -3869,6 +4385,12 @@ impl<W: LayoutElement> Layout<W> {
         y: PositionChange,
         animate: bool,
     ) {
+        // Layout operations are no-ops for minimized windows.
+        if let Some(id) = id {
+            if self.is_window_minimized(id) {
+                return;
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
@@ -3876,11 +4398,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            // A minimized window is in no workspace, so there is nothing to position.
-            let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) else {
-                return;
-            };
-            Some(ws)
+            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -3908,6 +4426,35 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_output(
+        &mut self,
+        window: Option<&W::Id>,
+        output: &Output,
+        target_ws_idx: Option<usize>,
+        activate: ActivateWindow,
+    ) {
+        if window.is_none() {
+            if let Some((ws_id, focus_id, window_visual_snapshots)) =
+                self.active_grid_overview_action()
+            {
+                self.move_to_output_unchecked(None, output, target_ws_idx, activate);
+                self.refresh_grid_workspace_after_action(
+                    ws_id,
+                    Some(focus_id),
+                    true,
+                    window_visual_snapshots,
+                );
+                return;
+            }
+        }
+
+        let source_grid = window.and_then(|window| self.grid_snapshot_for_window(window));
+        self.move_to_output_unchecked(window, output, target_ws_idx, activate);
+        if let Some((ws_id, focus, snapshots)) = source_grid {
+            self.refresh_grid_workspace_after_action(ws_id, focus, true, snapshots);
+        }
+    }
+
+    fn move_to_output_unchecked(
         &mut self,
         window: Option<&W::Id>,
         output: &Output,
@@ -3998,6 +4545,11 @@ impl<W: LayoutElement> Layout<W> {
                 removed.is_floating,
                 None,
             );
+            // Give the window a cell in the target grid right away, rather than on its next
+            // commit, and move the grid focus to it when it became active.
+            if let Some(ws) = mon.workspaces.iter_mut().find(|ws| ws.id() == ws_id) {
+                ws.on_window_added_in_grid(&window);
+            }
             if activate.map_smart(|| false) {
                 *active_monitor_idx = new_idx;
             }
@@ -4010,6 +4562,27 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_output(
+        &mut self,
+        output: &Output,
+        target_ws_idx: Option<usize>,
+        activate: bool,
+    ) {
+        if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_overview_action()
+        {
+            self.move_column_to_output_unchecked(output, target_ws_idx, activate);
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+            return;
+        }
+
+        self.move_column_to_output_unchecked(output, target_ws_idx, activate);
+    }
+
+    fn move_column_to_output_unchecked(
         &mut self,
         output: &Output,
         target_ws_idx: Option<usize>,
@@ -4121,6 +4694,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_fullscreen(&mut self, id: &W::Id, is_fullscreen: bool) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         // Check if this is a request to unset the windowed fullscreen state.
         if !is_fullscreen {
             let mut handled = false;
@@ -4143,13 +4719,18 @@ impl<W: LayoutElement> Layout<W> {
 
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
+                let snapshots = ws.grid_window_visual_snapshots();
                 ws.set_fullscreen(id, is_fullscreen);
+                ws.refresh_grid_overview_layout(snapshots);
                 return;
             }
         }
     }
 
     pub fn toggle_fullscreen(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return;
@@ -4158,13 +4739,18 @@ impl<W: LayoutElement> Layout<W> {
 
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
+                let snapshots = ws.grid_window_visual_snapshots();
                 ws.toggle_fullscreen(id);
+                ws.refresh_grid_overview_layout(snapshots);
                 return;
             }
         }
     }
 
     pub fn toggle_windowed_fullscreen(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
         if window.pending_sizing_mode().is_fullscreen() {
             // Remove the real fullscreen.
@@ -4185,6 +4771,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_maximized(&mut self, id: &W::Id, maximize: bool) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return;
@@ -4193,13 +4782,18 @@ impl<W: LayoutElement> Layout<W> {
 
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
+                let snapshots = ws.grid_window_visual_snapshots();
                 ws.set_maximized(id, maximize);
+                ws.refresh_grid_overview_layout(snapshots);
                 return;
             }
         }
     }
 
     pub fn toggle_maximized(&mut self, id: &W::Id) {
+        if self.is_window_minimized(id) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == id {
                 return;
@@ -4208,7 +4802,9 @@ impl<W: LayoutElement> Layout<W> {
 
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
+                let snapshots = ws.grid_window_visual_snapshots();
                 ws.toggle_maximized(id);
+                ws.refresh_grid_overview_layout(snapshots);
                 return;
             }
         }
@@ -4417,12 +5013,126 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
+    // ===== ported from shorin: grid gesture (4-finger swipe) =====
+    /// Starts a touchpad gesture that opens the grid overview, or closes it if it's open, with
+    /// the fingers.
+    pub fn grid_gesture_begin(&mut self) {
+        let opening = !self.grid_overview_open_in_scope();
+        if opening {
+            self.set_grid_overview_open_in_scope(true);
+        } else {
+            self.close_grid_overview();
+        }
+
+        // Opening or closing started an animation from where the grid was; the gesture takes
+        // over from there.
+        let start = self
+            .grid_overviews_in_scope()
+            .find_map(|go| go.progress.as_ref().map(|p| p.value()))
+            .unwrap_or(if opening { 0. } else { 1. });
+        for go in self.grid_overviews_in_scope() {
+            go.set_gesture_progress(start);
+        }
+        self.grid_gesture = Some(OverviewGesture {
+            tracker: SwipeTracker::new(),
+            start,
+            value: start,
+        });
+    }
+
+    pub fn grid_gesture_update(&mut self, delta_y: f64, timestamp: Duration) -> Option<bool> {
+        let gesture = self.grid_gesture.as_mut()?;
+        gesture.tracker.push(delta_y, timestamp);
+
+        // Unlike the overview, the grid doesn't stretch past open or closed: the windows stop
+        // where they belong.
+        let pos = gesture.tracker.pos() / OVERVIEW_GESTURE_MOVEMENT;
+        let new_value = (gesture.start + pos).clamp(0., 1.);
+        if gesture.value == new_value {
+            return Some(false);
+        }
+        gesture.value = new_value;
+
+        for go in self.grid_overviews_in_scope() {
+            go.set_gesture_progress(new_value);
+        }
+        Some(true)
+    }
+
+    pub fn grid_gesture_end(&mut self) -> bool {
+        let Some(mut gesture) = self.grid_gesture.take() else {
+            return false;
+        };
+
+        // Take into account any idle time between the last event and now.
+        gesture.tracker.push(0., self.clock.now_unadjusted());
+
+        let mut velocity = gesture.tracker.velocity() / OVERVIEW_GESTURE_MOVEMENT;
+        let current_pos = gesture.tracker.pos() / OVERVIEW_GESTURE_MOVEMENT;
+        let pos = gesture.tracker.projected_end_pos() / OVERVIEW_GESTURE_MOVEMENT;
+        let open = (gesture.start + pos).clamp(0., 1.).round() == 1.;
+        // Pushing on past the end doesn't carry speed into the animation.
+        if !(0. ..=1.).contains(&(gesture.start + current_pos)) {
+            velocity = 0.;
+        }
+
+        let mut from = gesture.value;
+        if open != self.grid_overview_open_in_scope() {
+            // Ending the other way than the gesture started goes the usual way of opening or
+            // closing: closing confirms the focused cell, and opening again starts from where
+            // the windows are now.
+            if open {
+                self.set_grid_overview_open_in_scope(true);
+                from = 0.;
+            } else {
+                self.close_grid_overview();
+            }
+        }
+        let to = if open { 1. } else { 0. };
+        for go in self.grid_overviews_in_scope() {
+            go.end_gesture(from, to, velocity);
+        }
+
+        true
+    }
+
+    /// The grids of the workspaces that the grid overview opens and closes on.
+    fn grid_overviews_in_scope(
+        &mut self,
+    ) -> impl Iterator<Item = &mut grid_overview::GridOverview<W>> + '_ {
+        let all_monitors = self.grid_all_monitors();
+        let monitors: &mut [Monitor<W>] = match &mut self.monitor_set {
+            MonitorSet::Normal {
+                monitors,
+                active_monitor_idx,
+                ..
+            } => {
+                if all_monitors {
+                    &mut monitors[..]
+                } else {
+                    let idx = *active_monitor_idx;
+                    &mut monitors[idx..=idx]
+                }
+            }
+            MonitorSet::NoOutputs { .. } => &mut [],
+        };
+        monitors
+            .iter_mut()
+            .flat_map(|mon| mon.workspaces.iter_mut())
+            .filter_map(|ws| ws.grid_overview_mut())
+    }
+
     pub fn interactive_move_begin(
         &mut self,
         window_id: W::Id,
         output: &Output,
         start_pos_within_output: Point<f64, Logical>,
     ) -> bool {
+        // Grabbing a minimized window (possible in the grid overview) restores and activates
+        // it first.
+        if self.is_window_minimized(&window_id) {
+            self.set_window_minimized(&window_id, false);
+        }
         if self.interactive_move.is_some() {
             return false;
         }
@@ -4447,12 +5157,18 @@ impl<W: LayoutElement> Layout<W> {
             .find(|(tile, _, _)| tile.window().id() == &window_id)
             .unwrap();
         let window_offset = tile.window_loc();
+        let grid_visual_transform = ws.grid_window_visual_transform(&window_id);
+        let visual_scale = grid_visual_transform.map_or(1., |(_, scale)| scale);
 
-        let tile_pos = ws_geo.loc + tile_offset.upscale(zoom);
+        let tile_pos = if let Some((grid_tile_pos, _)) = grid_visual_transform {
+            ws_geo.loc + grid_tile_pos.upscale(zoom)
+        } else {
+            ws_geo.loc + tile_offset.upscale(zoom)
+        };
 
         let pointer_offset_within_window =
-            start_pos_within_output - tile_pos - window_offset.upscale(zoom);
-        let window_size = tile.window_size().upscale(zoom);
+            start_pos_within_output - tile_pos - window_offset.upscale(visual_scale * zoom);
+        let window_size = tile.window_size().upscale(visual_scale * zoom);
         let pointer_ratio_within_window = (
             f64::clamp(pointer_offset_within_window.x / window_size.w, 0., 1.),
             f64::clamp(pointer_offset_within_window.y / window_size.h, 0., 1.),
@@ -4462,6 +5178,7 @@ impl<W: LayoutElement> Layout<W> {
             window_id,
             pointer_delta: Point::from((0., 0.)),
             pointer_ratio_within_window,
+            visual_scale,
         });
 
         for mon in self.monitors_mut() {
@@ -4494,12 +5211,14 @@ impl<W: LayoutElement> Layout<W> {
                 window_id,
                 mut pointer_delta,
                 pointer_ratio_within_window,
+                visual_scale,
             } => {
                 if window_id != *window {
                     self.interactive_move = Some(InteractiveMoveState::Starting {
                         window_id,
                         pointer_delta,
                         pointer_ratio_within_window,
+                        visual_scale,
                     });
                     return false;
                 }
@@ -4511,12 +5230,17 @@ impl<W: LayoutElement> Layout<W> {
 
                 let (cx, cy) = (pointer_delta.x, pointer_delta.y);
                 let sq_dist = cx * cx + cy * cy;
+                let move_start_threshold = if self.window_is_in_open_grid_overview(&window_id) {
+                    GRID_INTERACTIVE_MOVE_START_THRESHOLD
+                } else {
+                    INTERACTIVE_MOVE_START_THRESHOLD
+                };
 
                 let factor = RubberBand {
                     stiffness: 1.0,
                     limit: 0.5,
                 }
-                .band(sq_dist / INTERACTIVE_MOVE_START_THRESHOLD);
+                .band(sq_dist / move_start_threshold);
 
                 let (is_floating, tile, workspace_config) = self
                     .workspaces_mut()
@@ -4539,9 +5263,10 @@ impl<W: LayoutElement> Layout<W> {
                     window_id: window_id.clone(),
                     pointer_delta,
                     pointer_ratio_within_window,
+                    visual_scale,
                 });
 
-                if !is_floating && sq_dist < INTERACTIVE_MOVE_START_THRESHOLD {
+                if !is_floating && sq_dist < move_start_threshold {
                     return true;
                 }
 
@@ -4564,13 +5289,19 @@ impl<W: LayoutElement> Layout<W> {
                         .map(|rv| (mon, rv))
                 }) {
                     if mon.output() == &output {
-                        let (_, tile_offset, _) = ws
-                            .tiles_with_render_positions()
-                            .find(|(tile, _, _)| tile.window().id() == window)
-                            .unwrap();
-
                         let zoom = mon.overview_zoom();
-                        tile_pos = Some((ws_geo.loc + tile_offset.upscale(zoom), zoom));
+                        let pos = if let Some((grid_tile_pos, _)) =
+                            ws.grid_window_visual_transform(window)
+                        {
+                            ws_geo.loc + grid_tile_pos.upscale(zoom)
+                        } else {
+                            let (_, tile_offset, _) = ws
+                                .tiles_with_render_positions()
+                                .find(|(tile, _, _)| tile.window().id() == window)
+                                .unwrap();
+                            ws_geo.loc + tile_offset.upscale(zoom)
+                        };
+                        tile_pos = Some((pos, zoom));
                     }
                 }
 
@@ -4578,14 +5309,36 @@ impl<W: LayoutElement> Layout<W> {
                 // in the middle of interactive_move_update() and the confusion that causes.
                 self.interactive_move = None;
 
-                // Unset fullscreen before removing the tile. This will restore its size properly,
-                // and move it to floating if needed, so we don't have to deal with that here.
-                let ws = self
-                    .workspaces_mut()
-                    .find(|ws| ws.has_window(&window_id))
-                    .unwrap();
-                ws.set_fullscreen(window, false);
-                ws.set_maximized(window, false);
+                // While the grab is ongoing, the grid focus follows the grabbed window itself.
+                // Otherwise the focus ring would jump to some other cell on grab and back on
+                // drop.
+                if self.is_grid_overview_open() {
+                    let grabbed = window_id.clone();
+                    for ws in self.workspaces_mut() {
+                        ws.set_grid_grabbed_window(Some(grabbed.clone()));
+                    }
+                }
+
+                // Remember whether this drag started in the grid before the window leaves its
+                // workspace. Ordinary drags retain the compositor's existing behavior of
+                // unfullscreening/unmaximizing first; grid drags carry the mode with the cell.
+                let started_in_grid = self.window_is_in_open_grid_overview(window);
+
+                // Fullscreen and maximized windows keep their state when grabbed from the grid.
+                let is_maximized = started_in_grid
+                    && self
+                        .workspaces()
+                        .find_map(|(_, _, ws)| {
+                            ws.scrolling().columns().find(|col| col.contains(window))
+                        })
+                        .is_some_and(|col| col.is_pending_maximized());
+
+                if !started_in_grid {
+                    if let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(window)) {
+                        ws.set_fullscreen(window, false);
+                        ws.set_maximized(window, false);
+                    }
+                }
 
                 let RemovedTile {
                     mut tile,
@@ -4611,8 +5364,7 @@ impl<W: LayoutElement> Layout<W> {
                 tile.update_config(view_size, scale, Rc::new(options));
 
                 if is_floating {
-                    // Unlock the view in case we locked it moving a fullscreen window that is
-                    // going to unfullscreen to floating.
+                    // Floating moves don't scroll the view; make sure it's unlocked.
                     for ws in self.workspaces_mut() {
                         ws.dnd_scroll_gesture_end();
                     }
@@ -4632,16 +5384,19 @@ impl<W: LayoutElement> Layout<W> {
                     pointer_pos_within_output,
                     width,
                     is_full_width,
+                    is_maximized,
                     is_floating,
                     pointer_ratio_within_window,
+                    visual_scale,
                     output_config,
                     workspace_config,
                 };
 
                 if let Some((tile_pos, zoom)) = tile_pos {
                     let new_tile_pos = data.tile_render_location(zoom);
-                    data.tile
-                        .animate_move_from((tile_pos - new_tile_pos).downscale(zoom));
+                    data.tile.animate_move_from(
+                        (tile_pos - new_tile_pos).downscale(data.total_scale(zoom)),
+                    );
                 }
 
                 self.interactive_move = Some(InteractiveMoveState::Moving(data));
@@ -4759,6 +5514,11 @@ impl<W: LayoutElement> Layout<W> {
             unreachable!()
         };
 
+        // The grab is over; let the grid focus settle on the drop target normally.
+        for ws in self.workspaces_mut() {
+            ws.set_grid_grabbed_window(None);
+        }
+
         for mon in self.monitors_mut() {
             mon.dnd_scroll_gesture_end();
         }
@@ -4801,7 +5561,10 @@ impl<W: LayoutElement> Layout<W> {
                                     let pos_within_workspace =
                                         (move_.pointer_pos_within_output - geo.loc).downscale(zoom);
                                     let ws = &mut mon.workspaces[ws_idx];
-                                    ws.scrolling_insert_position(pos_within_workspace)
+                                    ws.grid_insert_position(pos_within_workspace)
+                                        .unwrap_or_else(|| {
+                                            ws.scrolling_insert_position(pos_within_workspace)
+                                        })
                                 };
 
                                 (position, Some(geo.loc))
@@ -4837,6 +5600,8 @@ impl<W: LayoutElement> Layout<W> {
 
                 let win_id = move_.tile.window().id().clone();
                 let tile_render_loc = move_.tile_render_location(zoom);
+                let restore_to_floating = move_.tile.restore_to_floating;
+                let visual_scale = move_.visual_scale;
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon.idx_of_ws(ws_id).unwrap(),
@@ -4853,7 +5618,8 @@ impl<W: LayoutElement> Layout<W> {
                         }
                     }
                 };
-
+                let preserve_grid_move_animations =
+                    matches!(position, InsertPosition::InColumn(..));
                 match position {
                     InsertPosition::NewColumn(column_idx) => {
                         let ws_id = mon.workspaces[ws_idx].id();
@@ -4888,7 +5654,17 @@ impl<W: LayoutElement> Layout<W> {
                         match insert_ws {
                             InsertWorkspace::Existing(_) => {
                                 if let Some(offset) = offset {
-                                    let pos = (tile_render_loc - offset).downscale(zoom);
+                                    let mut pos = (tile_render_loc - offset).downscale(zoom);
+                                    // The grid shows a floating window around where its middle
+                                    // is, at a smaller scale: put the middle where it was let go.
+                                    if mon.workspaces[ws_idx].is_grid_overview_open() {
+                                        let size = tile.tile_size();
+                                        let shown = size.upscale(visual_scale);
+                                        pos += Point::from((
+                                            (shown.w - size.w) / 2.,
+                                            (shown.h - size.h) / 2.,
+                                        ));
+                                    }
                                     let pos =
                                         mon.workspaces[ws_idx].floating_logical_to_size_frac(pos);
                                     tile.floating_pos = Some(pos);
@@ -4928,18 +5704,51 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
+                if let Some(ws) = mon.workspaces.iter_mut().find(|ws| ws.has_window(&win_id)) {
+                    // A fullscreen window that was also maximized should unfullscreen back into
+                    // maximized. Its own state only says fullscreen, so restore the column's.
+                    if move_.is_maximized && matches!(position, InsertPosition::NewColumn(_)) {
+                        ws.set_maximized(&win_id, true);
+                    }
+
+                    // The grid moves the window on from where it was let go of, rather than showing
+                    // it in its spot right away.
+                    if let Some(offset) = offset {
+                        let pos = (tile_render_loc - offset).downscale(zoom);
+                        ws.start_grid_cell_at(&win_id, pos, visual_scale);
+                    }
+
+                    if preserve_grid_move_animations {
+                        ws.on_window_added_in_grid_preserving_move_animations(&win_id);
+                    } else {
+                        ws.on_window_added_in_grid(&win_id);
+                    }
+                }
+
                 // needed because empty_workspace_above_first could have modified the idx
-                let (tile, tile_offset, ws_geo) = mon
+                let (tile, tile_offset, ws_geo, grid_target) = mon
                     .workspaces_with_render_geo_mut(false)
                     .find_map(|(ws, geo)| {
+                        let grid_target = ws
+                            .grid_window_visual_transform(&win_id)
+                            .map(|(pos, scale)| (geo.loc + pos.upscale(zoom), scale));
                         ws.tiles_with_render_positions_mut(false)
                             .find(|(tile, _)| tile.window().id() == &win_id)
-                            .map(|(tile, tile_offset)| (tile, tile_offset, geo))
+                            .map(|(tile, tile_offset)| (tile, tile_offset, geo, grid_target))
                     })
                     .unwrap();
-                let new_tile_render_loc = ws_geo.loc + tile_offset.upscale(zoom);
+                let (new_tile_render_loc, new_scale) =
+                    grid_target.unwrap_or_else(|| (ws_geo.loc + tile_offset.upscale(zoom), 1.));
 
-                tile.animate_move_from((tile_render_loc - new_tile_render_loc).downscale(zoom));
+                // Adding the tile as a new column reset this. A window that was floating before
+                // it got maximized should still unmaximize back into floating after the drop.
+                if matches!(position, InsertPosition::NewColumn(_)) {
+                    tile.restore_to_floating = restore_to_floating;
+                }
+
+                tile.animate_move_from(
+                    (tile_render_loc - new_tile_render_loc).downscale(new_scale * zoom),
+                );
 
                 // Interactive move into floating barely animates (it doesn't really move after
                 // being dropped), so setting it as moving between workspaces would just cause it to
@@ -4957,6 +5766,9 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 let ws = &mut workspaces[0];
 
+                let win_id = move_.tile.window().id().clone();
+                let restore_to_floating = move_.tile.restore_to_floating;
+
                 // No point in trying to use the pointer position without outputs.
                 ws.add_tile(
                     move_.tile,
@@ -4967,6 +5779,18 @@ impl<W: LayoutElement> Layout<W> {
                     move_.is_floating,
                     None,
                 );
+
+                if !move_.is_floating {
+                    if move_.is_maximized {
+                        ws.set_maximized(&win_id, true);
+                    }
+
+                    let tile = ws
+                        .tiles_mut()
+                        .find(|tile| *tile.window().id() == win_id)
+                        .unwrap();
+                    tile.restore_to_floating = restore_to_floating;
+                }
             }
         }
     }
@@ -5016,6 +5840,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+        // Minimized windows have no on-screen presence to interact with.
+        if self.is_window_minimized(&window) {
+            return false;
+        }
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -5296,18 +6124,19 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 let pos_within_output = move_.tile_render_location(zoom);
+                let total_scale = move_.total_scale(zoom);
 
                 // Computation matches update_render_elements().
                 let view_rect =
                     Rectangle::new(pos_within_output.upscale(-1.), output_size(&move_.output))
-                        .downscale(zoom);
+                        .downscale(total_scale);
                 move_.tile.update_render_elements(false, view_rect);
 
                 move_.tile.store_unmap_snapshot_if_empty(
                     renderer,
                     xray,
                     xray_has_blocked_out_layers,
-                    XrayPos::new(pos_within_output, zoom),
+                    XrayPos::new(pos_within_output, total_scale),
                 );
                 return;
             }
@@ -5463,8 +6292,9 @@ impl<W: LayoutElement> Layout<W> {
 
         let scale = Scale::from(move_.output.current_scale().fractional_scale());
         let zoom = self.overview_zoom();
+        let total_scale = move_.total_scale(zoom);
         let pos_in_backdrop = move_.tile_render_location(zoom);
-        let xray_pos = XrayPos::new(pos_in_backdrop, zoom);
+        let xray_pos = XrayPos::new(pos_in_backdrop, total_scale);
 
         move_
             .tile
@@ -5472,7 +6302,7 @@ impl<W: LayoutElement> Layout<W> {
                 push(RescaleRenderElement::from_element(
                     elem,
                     pos_in_backdrop.to_physical_precise_round(scale),
-                    zoom,
+                    total_scale,
                 ));
             });
     }
@@ -5499,16 +6329,6 @@ impl<W: LayoutElement> Layout<W> {
             win.refresh();
 
             ongoing_scrolling_dnd.get_or_insert(!move_.is_floating);
-        }
-
-        // Minimized windows are not in any workspace, so nothing else will refresh them. They must
-        // still get their pending configures sent, or a client waiting on one would hang forever.
-        for min in &mut self.minimized {
-            let win = min.tile.window_mut();
-            win.set_activated(false);
-            win.set_interactive_resize(None);
-            win.send_pending_configure();
-            win.refresh();
         }
 
         if let Some(InteractiveMoveState::Starting { window_id, .. }) = &self.interactive_move {
@@ -5626,13 +6446,11 @@ impl<W: LayoutElement> Layout<W> {
             .map(|move_| (self.monitor_for_output(&move_.output), move_.tile.window()))
             .into_iter();
 
-        let minimized = self.minimized.iter().map(|min| (None, min.tile.window()));
-
         let rest = self
             .workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
 
-        moving_window.chain(minimized).chain(rest)
+        moving_window.chain(rest)
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
@@ -5640,19 +6458,207 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Whether the window is currently minimized.
-    pub fn is_minimized(&self, window: &W::Id) -> bool {
-        self.minimized
-            .iter()
-            .any(|min| min.tile.window().id() == window)
+    pub fn is_window_minimized(&self, window: &W::Id) -> bool {
+        self.windows()
+            .any(|(_, win)| win.id() == window && win.is_minimized())
     }
 
     /// Iterates over the currently minimized windows, most recently minimized last.
+    ///
+    /// TRANSITION (P4): the minimized-strip still consumes this for its thumbnails and click
+    /// restore. In the placeholder model minimized tiles live in their workspaces, so collect
+    /// them here and sort by the `minimized_at` sequence; removed together with the strip in P4.
     pub fn minimized_windows(&self) -> impl Iterator<Item = &W> + '_ {
-        self.minimized.iter().map(|min| min.tile.window())
+        let mut tiles: Vec<(u64, &Tile<W>)> = self
+            .workspaces()
+            .flat_map(|(_, _, ws)| ws.tiles())
+            .filter_map(|tile| tile.minimized_at.map(|at| (at, tile)))
+            .collect();
+        tiles.sort_by_key(|(at, _)| *at);
+        tiles.into_iter().map(|(_, tile)| tile.window())
     }
 
     pub fn is_overview_open(&self) -> bool {
         self.overview_open
+    }
+
+    fn active_grid_overview_action(
+        &mut self,
+    ) -> Option<(WorkspaceId, W::Id, Vec<GridWindowVisual<W>>)> {
+        self.active_grid_action_target(false)
+    }
+
+    /// Like [`Self::active_grid_overview_action`], but for moves of the focused cell.
+    ///
+    /// A minimized cell can never become the strip's active column, so it must not be restored and
+    /// activated here: the workspace's move methods reorder its placeholder column in place, which
+    /// keeps it minimized.
+    fn active_grid_move_action(
+        &mut self,
+    ) -> Option<(WorkspaceId, W::Id, Vec<GridWindowVisual<W>>)> {
+        self.active_grid_action_target(true)
+    }
+
+    fn active_grid_action_target(
+        &mut self,
+        allow_minimized: bool,
+    ) -> Option<(WorkspaceId, W::Id, Vec<GridWindowVisual<W>>)> {
+        let ws = self.active_workspace_mut()?;
+        // A window outside the grid that has the focus (an ignore-grid-overview window the user
+        // clicked) takes actions as if the grid weren't open, rather than the grid's focused cell.
+        if !ws.is_grid_overview_open() || ws.active_ignored_floating_window_in_grid().is_some() {
+            return None;
+        }
+
+        let window_visual_snapshots = ws.grid_window_visual_snapshots();
+        let id = ws.grid_focused_window_id()?;
+        let keep_minimized = allow_minimized && ws.has_minimized_window(&id);
+        if !keep_minimized && !ws.activate_window_from_grid(&id) {
+            return None;
+        }
+        Some((ws.id(), id, window_visual_snapshots))
+    }
+
+    fn refresh_grid_workspace_after_action(
+        &mut self,
+        ws_id: WorkspaceId,
+        preferred_focus: Option<W::Id>,
+        stop_move_animations: bool,
+        window_visual_snapshots: Vec<GridWindowVisual<W>>,
+    ) {
+        let Some(ws) = self.workspaces_mut().find(|ws| ws.id() == ws_id) else {
+            return;
+        };
+
+        ws.refresh_grid_overview_after_action(
+            preferred_focus.as_ref(),
+            stop_move_animations,
+            window_visual_snapshots,
+        );
+    }
+
+    fn run_active_grid_overview_action<R>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        self.run_active_grid_overview_action_inner(action, true, false)
+    }
+
+    /// Like [`Self::run_active_grid_overview_action`], but for moves: a minimized focused cell is
+    /// reordered as-is instead of being restored first.
+    fn run_active_grid_move_action<R>(&mut self, action: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        self.run_active_grid_overview_action_inner(action, true, true)
+    }
+
+    /// [`Self::run_active_grid_move_action`] that keeps in-flight move animations, for moves
+    /// within a column.
+    fn run_active_grid_move_action_preserving_move_animations<R>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        self.run_active_grid_overview_action_inner(action, false, true)
+    }
+
+    /// Like [`Self::run_active_grid_overview_action`], but skips the grid refresh when the
+    /// action was a no-op (e.g. pressing move-to-workspace at the edge of the workspace list).
+    /// Refreshing a no-op move would otherwise restart the rearrange animation and make the
+    /// moved window/column jump.
+    fn run_active_grid_overview_action_if_moved(
+        &mut self,
+        target_workspace_idx: impl FnOnce(&Monitor<W>) -> usize,
+        action: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        // Moving to the workspace the window is already on does nothing. Check that before
+        // active_grid_overview_action(), which restores a minimized focused cell.
+        let Some(mon) = self.active_monitor_ref() else {
+            return false;
+        };
+        if target_workspace_idx(mon) == mon.active_workspace_idx {
+            return false;
+        }
+
+        let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_overview_action()
+        else {
+            return false;
+        };
+        let moved = action(self);
+        if moved {
+            self.refresh_grid_workspace_after_action(
+                ws_id,
+                Some(focus_id),
+                true,
+                window_visual_snapshots,
+            );
+        }
+        moved
+    }
+
+    fn run_active_grid_overview_action_inner<R>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> R,
+        stop_move_animations: bool,
+        allow_minimized: bool,
+    ) -> Option<R> {
+        let (ws_id, focus_id, window_visual_snapshots) =
+            self.active_grid_action_target(allow_minimized)?;
+        let rv = action(self);
+        self.refresh_grid_workspace_after_action(
+            ws_id,
+            Some(focus_id),
+            stop_move_animations,
+            window_visual_snapshots,
+        );
+        Some(rv)
+    }
+
+    /// Runs `action` on `window`'s workspace while the grid shows, then refreshes the grid. Without
+    /// a window, it acts on the window in the grid's focused cell, like the move binds.
+    fn run_grid_window_action(
+        &mut self,
+        window: Option<&W::Id>,
+        action: impl FnOnce(&mut Workspace<W>, Option<&W::Id>),
+    ) {
+        let Some(id) = window else {
+            self.run_active_grid_move_action(|this| {
+                if let Some(ws) = this.active_workspace_mut() {
+                    action(ws, None);
+                }
+            });
+            return;
+        };
+        let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) else {
+            return;
+        };
+        let window_visual_snapshots = ws.grid_window_visual_snapshots();
+        action(ws, Some(id));
+        ws.refresh_grid_overview_after_action(Some(id), true, window_visual_snapshots);
+    }
+
+    fn grid_move_guard(&self) -> bool {
+        // Actions on a window outside the grid that has the focus go through as if the grid
+        // weren't open.
+        self.is_grid_overview_open()
+            && self
+                .active_workspace()
+                .is_none_or(|ws| ws.active_ignored_floating_window_in_grid().is_none())
+    }
+
+    /// For a window about to leave a workspace with an open grid, that workspace and what to
+    /// refresh its grid with afterwards: the grid focus to keep (unless it's the window) and the
+    /// visuals to animate from.
+    fn grid_snapshot_for_window(
+        &self,
+        window: &W::Id,
+    ) -> Option<(WorkspaceId, Option<W::Id>, Vec<GridWindowVisual<W>>)> {
+        let ws = self
+            .workspaces()
+            .map(|(_, _, ws)| ws)
+            .find(|ws| ws.has_window(window))?;
+        if !ws.is_grid_overview_open() {
+            return None;
+        }
+        let focus = ws.grid_focused_window_id().filter(|focus| focus != window);
+        Some((ws.id(), focus, ws.grid_window_visual_snapshots()))
     }
 }
 

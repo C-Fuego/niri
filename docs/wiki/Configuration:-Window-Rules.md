@@ -47,6 +47,7 @@ window-rule {
     open-maximized-to-edges true
     open-fullscreen true
     open-floating true
+    open-minimized true
     open-focused false
 
     // Properties that apply continuously.
@@ -504,6 +505,25 @@ window-rule {
 }
 ```
 
+#### `open-minimized`
+
+Make the window open minimized. The window is minimized in the same commit in which it is mapped,
+so it does not appear in-between, take focus, or play the window-open animation.
+
+```kdl
+// Open a chat application minimized.
+window-rule {
+    match app-id="^org\.example\.Chat$"
+
+    open-minimized true
+}
+```
+
+This rule controls only the window's initial state when it opens. It is independent of
+[`block-minimize`](#block-minimize), which ignores the client's own `xdg_toplevel.set_minimized`
+requests. `block-minimize` does not affect minimizing through key bindings, `niri msg`, or
+foreign-toplevel taskbars, while `open-minimized` does not block any later minimize requests.
+
 #### `open-focused`
 
 <sup>Since: 25.01</sup>
@@ -629,6 +649,10 @@ window-rule {
 #### `block-minimize`
 
 Ignore `xdg_toplevel.set_minimized` requests coming from the window itself.
+
+This is independent of [`open-minimized`](#open-minimized): that rule makes a window start out
+minimized, whereas this one only rejects minimize requests that the client sends for an existing
+window.
 
 Minimizing the window through a key binding, through `niri msg action minimize-window`, or from a taskbar still works; only the window's own requests are ignored.
 
