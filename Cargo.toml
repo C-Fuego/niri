@@ -198,5 +198,5 @@ assets = [
 # protocol from Smithay PR #1143. To be removed once both are upstream.
 # 依赖独立的 Smithay-fork（发布时把 file:// 换成本仓库的 GitHub URL，rev 跟着 bump）
 [patch."https://github.com/Smithay/smithay.git"]
-smithay = { git = "file:///home/ignacio/Projects/smithay-fork", rev = "647a88f4c1de2c0cb4324b73fdcea9514a7b2bfc" }
-smithay-drm-extras = { git = "file:///home/ignacio/Projects/smithay-fork", rev = "647a88f4c1de2c0cb4324b73fdcea9514a7b2bfc" }
+smithay = { git = "https://github.com/C-Fuego/smithay.git", rev = "647a88f4c1de2c0cb4324b73fdcea9514a7b2bfc" }
+smithay-drm-extras = { git = "https://github.com/C-Fuego/smithay.git", rev = "647a88f4c1de2c0cb4324b73fdcea9514a7b2bfc" }
