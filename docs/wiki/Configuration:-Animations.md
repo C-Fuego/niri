@@ -381,6 +381,20 @@ animations {
 }
 ```
 
+#### `cursor-enlarge`
+
+<sup>Since: 26.04</sup>
+
+The grow/shrink animation when the [shake-to-enlarge](./Configuration:-Miscellaneous.md#shake-to-enlarge) cursor feature triggers.
+
+```kdl
+animations {
+    cursor-enlarge {
+        spring damping-ratio=0.82 stiffness=400 epsilon=0.0001
+    }
+}
+```
+
 #### `exit-confirmation-open-close`
 
 <sup>Since: 25.08</sup>

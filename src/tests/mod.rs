@@ -20,6 +20,7 @@ mod floating;
 mod fullscreen;
 mod layer_shell;
 mod minimized_suspend;
+mod shake_to_enlarge;
 mod pick_color;
 mod remove_output;
 mod shader_runtime;
