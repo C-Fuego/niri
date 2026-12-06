@@ -441,8 +441,17 @@ pub struct Niri {
     /// Shake-to-enlarge detection and animation state.
     pub pointer_shake_energy: f64,
     pub pointer_last_position: Option<Point<f64, Logical>>,
+    /// Time of the last shake sample.
+    ///
+    /// Shake energy and the hold use real monotonic `Instant`s, not the animation `clock`, so
+    /// they are unaffected by animation slowdown and by the frozen/rewound presentation time.
     pub pointer_last_time: Option<Instant>,
+    /// Deadline when the enlarged cursor retreats.
     pub pointer_enlarged_until: Option<Instant>,
+    /// Single one-shot absolute-deadline wakeup for `pointer_enlarged_until`.
+    ///
+    /// Extending the hold does not re-register it: it re-arms itself when it fires early.
+    pub pointer_hold_timer: Option<RegistrationToken>,
     pub pointer_grow_zoom: f64,
     pub pointer_scale_animation: Option<Animation>,
     pub cursor_shape_manager_state: CursorShapeManagerState,
@@ -3720,6 +3729,7 @@ impl Niri {
             pointer_last_position: None,
             pointer_last_time: None,
             pointer_enlarged_until: None,
+            pointer_hold_timer: None,
             pointer_grow_zoom: 1.,
             pointer_scale_animation: None,
             cursor_shape_manager_state,
@@ -4943,13 +4953,17 @@ impl Niri {
     }
 
     pub fn pointer_motion_absolute_shake(&mut self, pos: Point<f64, Logical>) {
+        self.pointer_motion_absolute_shake_at(pos, Instant::now());
+    }
+
+    /// Shake detection at `now`, a real monotonic time (injectable for tests).
+    pub fn pointer_motion_absolute_shake_at(&mut self, pos: Point<f64, Logical>, now: Instant) {
         let Some(config) = self.config.borrow().cursor.shake_to_enlarge else {
             return;
         };
         if config.off {
             return;
         }
-        let now = Instant::now();
         self.pointer_shake_energy = update_pointer_shake_energy(
             self.pointer_shake_energy,
             self.pointer_last_position,
@@ -4961,48 +4975,93 @@ impl Niri {
         self.pointer_last_time = Some(now);
         let growing = self.pointer_shake_energy > config.threshold.max(1.);
         if growing {
-            if config.grow && self.pointer_enlarged_until.is_some_and(|until| now < until) {
+            if config.grow && self.pointer_hold_active(now) {
                 self.pointer_grow_zoom = (self.pointer_grow_zoom + config.grow_speed).min(30.);
             } else {
                 self.pointer_grow_zoom = config.zoom_factor;
             }
-            self.pointer_enlarged_until =
-                Some(now + Duration::from_millis(config.hold_duration_ms.into()));
+            let until = now + Duration::from_millis(config.hold_duration_ms.into());
+            self.pointer_enlarged_until = Some(until);
+            self.arm_pointer_hold_timer(until);
         }
-        self.update_pointer_scale_animation(growing);
+        if self.sync_pointer_scale(now, growing) {
+            self.queue_redraw_all();
+        }
     }
 
-    pub fn update_pointer_scale_animation(&mut self, growing: bool) {
+    /// Whether the enlarged-cursor hold is still running at `now`.
+    fn pointer_hold_active(&self, now: Instant) -> bool {
+        self.pointer_enlarged_until.is_some_and(|until| now < until)
+    }
+
+    /// Whether the cursor scale animation needs more frames.
+    ///
+    /// The hold itself does not: it is covered by the one-shot deadline wakeup.
+    pub fn pointer_scale_animation_ongoing(&self) -> bool {
+        self.pointer_scale_animation
+            .as_ref()
+            .is_some_and(|anim| !anim.is_done())
+    }
+
+    /// Updates the cursor scale animation; returns whether it was (re)started.
+    ///
+    /// `now` is the real monotonic time deciding the hold; the animation itself runs on the
+    /// animation `clock`. With `growing` the animation is retargeted to the grow zoom. Without
+    /// it, an active hold leaves any in-progress animation alone, and an expired hold retreats to
+    /// 1 from the current value.
+    fn sync_pointer_scale(&mut self, now: Instant, growing: bool) -> bool {
         let Some(config) = self.config.borrow().cursor.shake_to_enlarge else {
-            return;
+            return false;
         };
         if config.off {
-            return;
+            return false;
         }
-        let now = Instant::now();
-        let enlarged = self.pointer_enlarged_until.is_some_and(|until| now < until);
+
+        let hold = self.pointer_hold_active(now);
+        if !hold && self.pointer_enlarged_until.is_some() {
+            self.pointer_enlarged_until = None;
+            self.pointer_grow_zoom = 1.;
+            self.cancel_pointer_hold_timer();
+        }
+
+        if !hold {
+            // Drop a finished retreat so rendering stops going through the scale path.
+            if self
+                .pointer_scale_animation
+                .as_ref()
+                .is_some_and(|a| a.is_done() && (a.to() - 1.).abs() <= 0.01)
+            {
+                self.pointer_scale_animation = None;
+            }
+        }
+
+        let target = if hold {
+            if !growing {
+                return false;
+            }
+            self.pointer_grow_zoom.max(config.zoom_factor)
+        } else {
+            1.
+        };
+
         let current = self
             .pointer_scale_animation
             .as_ref()
             .map(Animation::value)
             .unwrap_or(1.);
-        let target = if enlarged {
-            if growing {
-                self.pointer_grow_zoom.max(config.zoom_factor)
-            } else {
-                current
-            }
-        } else {
-            1.
-        };
-        if self
+        let ongoing_to_target = self
             .pointer_scale_animation
             .as_ref()
-            .is_some_and(|anim| (anim.to() - target).abs() <= 0.01)
-            || (current - target).abs() <= 0.001
-        {
-            return;
+            .is_some_and(|anim| !anim.is_done() && (anim.to() - target).abs() <= 0.01);
+        let settled = self
+            .pointer_scale_animation
+            .as_ref()
+            .is_none_or(|anim| anim.is_done())
+            && (current - target).abs() <= 0.001;
+        if ongoing_to_target || settled {
+            return false;
         }
+
         self.pointer_scale_animation = Some(Animation::new(
             self.clock.clone(),
             current,
@@ -5013,7 +5072,62 @@ impl Niri {
                 kind: self.config.borrow().animations.cursor_enlarge.0.kind,
             },
         ));
-        self.queue_redraw_all();
+        true
+    }
+
+    /// Redraw-time pointer scale step.
+    ///
+    /// The hold is judged at the real `now`, never at the redraw's frozen presentation time, so a
+    /// redraw cannot end it early. Only retreats an expired hold; never retargets an in-progress
+    /// enlargement. Returns whether more frames are needed for the scale animation. Outputs other
+    /// than `output` get a redraw if the animation changed, since `output` is being rendered
+    /// right now.
+    pub fn prepare_pointer_scale_for_redraw(&mut self, output: &Output, now: Instant) -> bool {
+        if self.sync_pointer_scale(now, false) {
+            for (out, state) in self.output_state.iter_mut() {
+                if out != output {
+                    state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+                }
+            }
+        }
+        self.pointer_scale_animation_ongoing()
+    }
+
+    fn cancel_pointer_hold_timer(&mut self) {
+        if let Some(token) = self.pointer_hold_timer.take() {
+            self.event_loop.remove(token);
+        }
+    }
+
+    /// Makes sure exactly one wakeup is pending, at the absolute `deadline` if none is yet.
+    fn arm_pointer_hold_timer(&mut self, deadline: Instant) {
+        if self.pointer_hold_timer.is_some() {
+            return;
+        }
+        let token = self
+            .event_loop
+            .insert_source(Timer::from_deadline(deadline), |_, _, state| {
+                state.niri.pointer_hold_timer_fired(Instant::now())
+            })
+            .unwrap();
+        self.pointer_hold_timer = Some(token);
+    }
+
+    /// Hold deadline wakeup at real time `now`: re-arm for the (extended) deadline if the hold
+    /// is still running, otherwise retreat.
+    pub fn pointer_hold_timer_fired(&mut self, now: Instant) -> TimeoutAction {
+        if let Some(until) = self.pointer_enlarged_until.filter(|&until| now < until) {
+            return TimeoutAction::ToInstant(until);
+        }
+
+        // This registration is going away by returning Drop.
+        self.pointer_hold_timer = None;
+        // The animation starts at the animation clock's lazy sample for this event loop
+        // iteration; the retreat does not depend on a presentation time.
+        if self.sync_pointer_scale(now, false) && self.monitors_active {
+            self.queue_redraw_all();
+        }
+        TimeoutAction::Drop
     }
 
     fn reconcile_shake_config(&mut self, was_off: bool, now_off: bool) {
@@ -5024,6 +5138,7 @@ impl Niri {
             self.pointer_shake_energy = 0.;
             self.pointer_last_position = None;
             self.pointer_last_time = None;
+            self.cancel_pointer_hold_timer();
             self.queue_redraw_all();
         }
     }
@@ -6129,14 +6244,7 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         if self.monitors_active {
-            self.update_pointer_scale_animation(false);
-            let pointer_anim_ongoing = self
-                .pointer_scale_animation
-                .as_ref()
-                .is_some_and(|anim| !anim.is_done())
-                || self
-                    .pointer_enlarged_until
-                    .is_some_and(|until| Instant::now() < until);
+            let pointer_anim_ongoing = self.prepare_pointer_scale_for_redraw(output, Instant::now());
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
@@ -8874,7 +8982,7 @@ fn update_pointer_shake_energy(
     now: Instant,
 ) -> f64 {
     let decayed = last_time
-        .map(|t| energy * (-now.duration_since(t).as_secs_f64() * 3.).exp())
+        .map(|t| energy * (-now.saturating_duration_since(t).as_secs_f64() * 3.).exp())
         .unwrap_or(energy);
     decayed + last.map(|p| (pos.x - p.x).hypot(pos.y - p.y)).unwrap_or(0.)
 }
