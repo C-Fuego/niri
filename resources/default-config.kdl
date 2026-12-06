@@ -358,6 +358,15 @@ grid-overview {
     }
 }
 
+// Cursor shake-to-enlarge defaults to enabled. Set off to disable it.
+cursor {
+    shake-to-enlarge {
+        zoom-factor 5
+        hold-duration-ms 1500
+        threshold 2000
+    }
+}
+
 // Animation settings.
 // The wiki explains how to configure individual animations:
 // https://niri-wm.github.io/niri/Configuration:-Animations

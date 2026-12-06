@@ -14,12 +14,65 @@ pub struct SpawnShAtStartup {
     pub command: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShakeToEnlarge {
+    pub off: bool,
+    pub zoom_factor: f64,
+    pub hold_duration_ms: u32,
+    pub threshold: f64,
+    pub grow: bool,
+    pub grow_speed: f64,
+}
+
+impl Default for ShakeToEnlarge {
+    fn default() -> Self {
+        Self {
+            off: false,
+            zoom_factor: 5.0,
+            hold_duration_ms: 1500,
+            threshold: 2000.0,
+            grow: false,
+            grow_speed: 0.01,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Clone, PartialEq)]
+pub struct ShakeToEnlargePart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child, unwrap(argument))]
+    pub zoom_factor: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub hold_duration_ms: Option<u32>,
+    #[knuffel(child, unwrap(argument))]
+    pub threshold: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child)]
+    pub grow: Option<Flag>,
+    #[knuffel(child, unwrap(argument))]
+    pub grow_speed: Option<FloatOrInt<0, { i32::MAX }>>,
+}
+
+impl MergeWith<ShakeToEnlargePart> for ShakeToEnlarge {
+    fn merge_with(&mut self, part: &ShakeToEnlargePart) {
+        self.off |= part.off;
+        if part.on {
+            self.off = false;
+        }
+        merge!((self, part), zoom_factor, threshold, grow_speed, grow);
+        merge_clone!((self, part), hold_duration_ms);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Cursor {
     pub xcursor_theme: String,
     pub xcursor_size: u8,
     pub hide_when_typing: bool,
     pub hide_after_inactive_ms: Option<u32>,
+    pub shake_to_enlarge: Option<ShakeToEnlarge>,
 }
 
 impl Default for Cursor {
@@ -29,6 +82,7 @@ impl Default for Cursor {
             xcursor_size: 24,
             hide_when_typing: false,
             hide_after_inactive_ms: None,
+            shake_to_enlarge: Some(ShakeToEnlarge::default()),
         }
     }
 }
@@ -43,6 +97,8 @@ pub struct CursorPart {
     pub hide_when_typing: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
     pub hide_after_inactive_ms: Option<u32>,
+    #[knuffel(child)]
+    pub shake_to_enlarge: Option<ShakeToEnlargePart>,
 }
 
 impl MergeWith<CursorPart> for Cursor {
@@ -50,6 +106,15 @@ impl MergeWith<CursorPart> for Cursor {
         merge_clone!((self, part), xcursor_theme, xcursor_size);
         merge!((self, part), hide_when_typing);
         merge_clone_opt!((self, part), hide_after_inactive_ms);
+        if let Some(part) = &part.shake_to_enlarge {
+            if let Some(current) = &mut self.shake_to_enlarge {
+                current.merge_with(part);
+            } else {
+                let mut current = ShakeToEnlarge::default();
+                current.merge_with(part);
+                self.shake_to_enlarge = Some(current);
+            }
+        }
     }
 }
 

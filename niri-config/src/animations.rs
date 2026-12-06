@@ -25,6 +25,7 @@ pub struct Animations {
     pub overview_open_close: OverviewOpenCloseAnim,
     pub grid_overview_open_close: GridOverviewOpenCloseAnim,
     pub focus_ring: FocusRingAnim,
+    pub cursor_enlarge: CursorEnlargeAnim,
     pub recent_windows_close: RecentWindowsCloseAnim,
 }
 
@@ -45,6 +46,7 @@ impl Default for Animations {
             overview_open_close: Default::default(),
             grid_overview_open_close: Default::default(),
             focus_ring: Default::default(),
+            cursor_enlarge: Default::default(),
             recent_windows_close: Default::default(),
         }
     }
@@ -83,6 +85,8 @@ pub struct AnimationsPart {
     #[knuffel(child)]
     pub focus_ring: Option<FocusRingAnim>,
     #[knuffel(child)]
+    pub cursor_enlarge: Option<CursorEnlargeAnim>,
+    #[knuffel(child)]
     pub recent_windows_close: Option<RecentWindowsCloseAnim>,
 }
 
@@ -111,6 +115,7 @@ impl MergeWith<AnimationsPart> for Animations {
             overview_open_close,
             grid_overview_open_close,
             focus_ring,
+            cursor_enlarge,
             recent_windows_close,
         );
     }
@@ -148,6 +153,37 @@ pub struct SpringParams {
     pub damping_ratio: f64,
     pub stiffness: u32,
     pub epsilon: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorEnlargeAnim(pub Animation);
+
+impl Default for CursorEnlargeAnim {
+    fn default() -> Self {
+        Self(Animation {
+            off: false,
+            kind: Kind::Spring(SpringParams {
+                damping_ratio: 0.82,
+                stiffness: 400,
+                epsilon: 0.0001,
+            }),
+        })
+    }
+}
+
+impl<S> knuffel::Decode<S> for CursorEnlargeAnim
+where
+    S: knuffel::traits::ErrorSpan,
+{
+    fn decode_node(
+        node: &SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let default = Self::default().0;
+        Ok(Self(Animation::decode_node(node, ctx, default, |_, _| {
+            Ok(false)
+        })?))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1343,6 +1343,33 @@ mod tests {
     }
 
     #[test]
+    fn shake_to_enlarge_options_merge_and_disable() {
+        let config = Config::parse_mem(
+            "cursor { shake-to-enlarge { off; zoom-factor 4; threshold 1200; grow; grow-speed 0.2; }; }",
+        )
+        .unwrap();
+        let shake = config.cursor.shake_to_enlarge.unwrap();
+        assert!(shake.off);
+        assert_eq!(shake.zoom_factor, 4.);
+        assert_eq!(shake.threshold, 1200.);
+        assert!(shake.grow);
+        assert_eq!(shake.grow_speed, 0.2);
+
+        let mut cursor = Cursor::default();
+        let mut part: ShakeToEnlargePart = knuffel::parse("shake-to-enlarge", "off").unwrap();
+        part.on = true;
+        let cursor_part = CursorPart {
+            xcursor_theme: None,
+            xcursor_size: None,
+            hide_when_typing: None,
+            hide_after_inactive_ms: None,
+            shake_to_enlarge: Some(part),
+        };
+        cursor.merge_with(&cursor_part);
+        assert!(!cursor.shake_to_enlarge.unwrap().off);
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"
@@ -1675,6 +1702,18 @@ mod tests {
                 }
             }
             "##,
+        );
+
+        assert_eq!(
+            parsed.cursor.shake_to_enlarge,
+            Some(ShakeToEnlarge {
+                off: false,
+                zoom_factor: 5.0,
+                hold_duration_ms: 1500,
+                threshold: 2000.0,
+                grow: false,
+                grow_speed: 0.01,
+            })
         );
 
         assert_debug_snapshot!(parsed, @r#"
@@ -2240,6 +2279,16 @@ mod tests {
                 hide_after_inactive_ms: Some(
                     3000,
                 ),
+                shake_to_enlarge: Some(
+                    ShakeToEnlarge {
+                        off: false,
+                        zoom_factor: 5.0,
+                        hold_duration_ms: 1500,
+                        threshold: 2000.0,
+                        grow: false,
+                        grow_speed: 0.01,
+                    },
+                ),
             },
             screenshot_path: ScreenshotPath(
                 Some(
@@ -2402,6 +2451,18 @@ mod tests {
                             EasingParams {
                                 duration_ms: 300,
                                 curve: EaseOutCubic,
+                            },
+                        ),
+                    },
+                ),
+                cursor_enlarge: CursorEnlargeAnim(
+                    Animation {
+                        off: false,
+                        kind: Spring(
+                            SpringParams {
+                                damping_ratio: 0.82,
+                                stiffness: 400,
+                                epsilon: 0.0001,
                             },
                         ),
                     },

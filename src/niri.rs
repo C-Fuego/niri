@@ -27,7 +27,9 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::ScanoutColorTransform;
 use smithay::backend::input::{InputTime, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
+use smithay::backend::renderer::element::memory::{
+    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+};
 use smithay::backend::renderer::element::utils::{
     select_dmabuf_feedback, CropRenderElement, Relocate, RelocateRenderElement,
     RescaleRenderElement,
@@ -138,7 +140,7 @@ use wayland_server::protocol::wl_output::WlOutput;
 
 #[cfg(feature = "dbus")]
 use crate::a11y::A11y;
-use crate::animation::Clock;
+use crate::animation::{Animation, Clock};
 use crate::backend::tty::SurfaceDmabufFeedback;
 use crate::backend::{Backend, Headless, OutputHdrCaps, RenderResult, Tty, Winit};
 use crate::cursor::{CursorManager, CursorTextureCache, RenderCursor, XCursor};
@@ -436,6 +438,13 @@ pub struct Niri {
 
     pub cursor_manager: CursorManager,
     pub cursor_texture_cache: CursorTextureCache,
+    /// Shake-to-enlarge detection and animation state.
+    pub pointer_shake_energy: f64,
+    pub pointer_last_position: Option<Point<f64, Logical>>,
+    pub pointer_last_time: Option<Instant>,
+    pub pointer_enlarged_until: Option<Instant>,
+    pub pointer_grow_zoom: f64,
+    pub pointer_scale_animation: Option<Animation>,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub dnd_icon: Option<DndIcon>,
     /// Contents under pointer.
@@ -2087,6 +2096,16 @@ impl State {
         let mut cursor_inactivity_timeout_changed = false;
         let mut recent_windows_changed = false;
         let mut xwls_changed = false;
+        let old_shake_off = self
+            .niri
+            .config
+            .borrow()
+            .cursor
+            .shake_to_enlarge
+            .is_none_or(|c| c.off);
+        let new_shake_off = config.cursor.shake_to_enlarge.is_none_or(|c| c.off);
+        self.niri
+            .reconcile_shake_config(old_shake_off, new_shake_off);
         let mut old_config = self.niri.config.borrow_mut();
 
         // Reload the cursor.
@@ -3697,6 +3716,12 @@ impl Niri {
             configured_keymap: None,
             cursor_manager,
             cursor_texture_cache: Default::default(),
+            pointer_shake_energy: 0.,
+            pointer_last_position: None,
+            pointer_last_time: None,
+            pointer_enlarged_until: None,
+            pointer_grow_zoom: 1.,
+            pointer_scale_animation: None,
             cursor_shape_manager_state,
             dnd_icon: None,
             pointer_contents: PointContents::default(),
@@ -4917,6 +4942,92 @@ impl Niri {
         state.lock_surface.as_ref().map(|s| s.wl_surface()).cloned()
     }
 
+    pub fn pointer_motion_absolute_shake(&mut self, pos: Point<f64, Logical>) {
+        let Some(config) = self.config.borrow().cursor.shake_to_enlarge else {
+            return;
+        };
+        if config.off {
+            return;
+        }
+        let now = Instant::now();
+        self.pointer_shake_energy = update_pointer_shake_energy(
+            self.pointer_shake_energy,
+            self.pointer_last_position,
+            self.pointer_last_time,
+            pos,
+            now,
+        );
+        self.pointer_last_position = Some(pos);
+        self.pointer_last_time = Some(now);
+        let growing = self.pointer_shake_energy > config.threshold.max(1.);
+        if growing {
+            if config.grow && self.pointer_enlarged_until.is_some_and(|until| now < until) {
+                self.pointer_grow_zoom = (self.pointer_grow_zoom + config.grow_speed).min(30.);
+            } else {
+                self.pointer_grow_zoom = config.zoom_factor;
+            }
+            self.pointer_enlarged_until =
+                Some(now + Duration::from_millis(config.hold_duration_ms.into()));
+        }
+        self.update_pointer_scale_animation(growing);
+    }
+
+    pub fn update_pointer_scale_animation(&mut self, growing: bool) {
+        let Some(config) = self.config.borrow().cursor.shake_to_enlarge else {
+            return;
+        };
+        if config.off {
+            return;
+        }
+        let now = Instant::now();
+        let enlarged = self.pointer_enlarged_until.is_some_and(|until| now < until);
+        let current = self
+            .pointer_scale_animation
+            .as_ref()
+            .map(Animation::value)
+            .unwrap_or(1.);
+        let target = if enlarged {
+            if growing {
+                self.pointer_grow_zoom.max(config.zoom_factor)
+            } else {
+                current
+            }
+        } else {
+            1.
+        };
+        if self
+            .pointer_scale_animation
+            .as_ref()
+            .is_some_and(|anim| (anim.to() - target).abs() <= 0.01)
+            || (current - target).abs() <= 0.001
+        {
+            return;
+        }
+        self.pointer_scale_animation = Some(Animation::new(
+            self.clock.clone(),
+            current,
+            target,
+            0.,
+            niri_config::Animation {
+                off: false,
+                kind: self.config.borrow().animations.cursor_enlarge.0.kind,
+            },
+        ));
+        self.queue_redraw_all();
+    }
+
+    fn reconcile_shake_config(&mut self, was_off: bool, now_off: bool) {
+        if !was_off && now_off {
+            self.pointer_scale_animation = None;
+            self.pointer_enlarged_until = None;
+            self.pointer_grow_zoom = 1.;
+            self.pointer_shake_energy = 0.;
+            self.pointer_last_position = None;
+            self.pointer_last_time = None;
+            self.queue_redraw_all();
+        }
+    }
+
     /// Schedules an immediate redraw on all outputs if one is not already scheduled.
     pub fn queue_redraw_all(&mut self) {
         for state in self.output_state.values_mut() {
@@ -4958,11 +5069,68 @@ impl Niri {
             .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
         let pointer_pos = pointer_pos - output_pos.to_f64();
 
-        // Get the render cursor to draw.
-        let cursor_scale = output_scale.integer_scale();
-        let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
-
+        // Load a larger Xcursor source while enlarging so the transform downscales a crisp image.
+        let output_int_scale = output_scale.integer_scale();
+        let load_mult = self
+            .pointer_scale_animation
+            .as_ref()
+            .map(|a| a.value())
+            .filter(|z| (*z - 1.).abs() > 0.001)
+            .map(|z| (z.ceil() as i32).max(1))
+            .unwrap_or(1)
+            .min(30);
+        let render_cursor = self
+            .cursor_manager
+            .get_render_cursor(output_int_scale * load_mult);
+        let (enlarged_width, normal_width) =
+            if let RenderCursor::Named { cursor, .. } = &render_cursor {
+                let (_, frame) = cursor.frame(0);
+                let normal = if load_mult > 1 {
+                    match self.cursor_manager.get_render_cursor(output_int_scale) {
+                        RenderCursor::Named { cursor, .. } => Some(cursor.frame(0).1.width),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (Some(frame.width), normal)
+            } else {
+                (None, None)
+            };
         let output_scale = Scale::from(output.current_scale().fractional_scale());
+        let pivot = pointer_pos.to_physical_precise_round(output_scale);
+        let mut push_cursor = |elem: PointerRenderElements<R>| {
+            if let Some(anim) = &self.pointer_scale_animation {
+                let zoom = anim.value();
+                if (zoom - 1.).abs() > 0.001 {
+                    match elem {
+                        PointerRenderElements::Wayland(e) => {
+                            push(PointerRenderElements::RescaledWayland(
+                                RescaleRenderElement::from_element(e, pivot, zoom),
+                            ));
+                            return;
+                        }
+                        PointerRenderElements::NamedPointer(e) => {
+                            let adjusted = match (enlarged_width, normal_width) {
+                                (Some(e), Some(n)) if e > 0 && n > 0 => zoom * n as f64 / e as f64,
+                                _ => zoom / load_mult as f64,
+                            }
+                            .max(0.);
+                            if (adjusted - 1.).abs() > 0.001 && adjusted > 0.01 {
+                                push(PointerRenderElements::RescaledNamedPointer(
+                                    RescaleRenderElement::from_element(e, pivot, adjusted),
+                                ));
+                            } else {
+                                push(PointerRenderElements::NamedPointer(e));
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            push(elem);
+        };
 
         match render_cursor {
             RenderCursor::Hidden => (),
@@ -4977,7 +5145,7 @@ impl Niri {
                     output_scale,
                     1.,
                     Kind::Cursor,
-                    &mut |elem| push(elem.into()),
+                    &mut |elem| push_cursor(elem.into()),
                 );
             }
             RenderCursor::Named {
@@ -4986,11 +5154,22 @@ impl Niri {
                 cursor,
             } => {
                 let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
-                let hotspot = XCursor::hotspot(frame).to_logical(scale);
+                let hotspot = XCursor::hotspot(frame).to_logical(output_int_scale);
                 let pointer_pos =
                     (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
 
-                let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
+                let texture = if load_mult > 1 {
+                    MemoryRenderBuffer::from_slice(
+                        &frame.pixels_rgba,
+                        Fourcc::Argb8888,
+                        (frame.width as i32, frame.height as i32),
+                        output_int_scale,
+                        Transform::Normal,
+                        None,
+                    )
+                } else {
+                    self.cursor_texture_cache.get(icon, scale, &cursor, idx)
+                };
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     pointer_pos,
@@ -5000,7 +5179,7 @@ impl Niri {
                     None,
                     Kind::Cursor,
                 ) {
-                    Ok(element) => push(element.into()),
+                    Ok(element) => push_cursor(element.into()),
                     Err(err) => {
                         warn!("error importing a cursor texture: {err:?}");
                     }
@@ -5018,7 +5197,7 @@ impl Niri {
                 output_scale,
                 1.,
                 Kind::ScanoutCandidate,
-                &mut |elem| push(elem.into()),
+                &mut |elem| push_cursor(elem.into()),
             );
         }
     }
@@ -5950,6 +6129,14 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         if self.monitors_active {
+            self.update_pointer_scale_animation(false);
+            let pointer_anim_ongoing = self
+                .pointer_scale_animation
+                .as_ref()
+                .is_some_and(|anim| !anim.is_done())
+                || self
+                    .pointer_enlarged_until
+                    .is_some_and(|until| Instant::now() < until);
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
@@ -5958,6 +6145,7 @@ impl Niri {
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
+            state.unfinished_animations_remain |= pointer_anim_ongoing;
 
             // Also keep redrawing if the current cursor is animated.
             state.unfinished_animations_remain |= self
@@ -8678,6 +8866,46 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
     found
 }
 
+fn update_pointer_shake_energy(
+    energy: f64,
+    last: Option<Point<f64, Logical>>,
+    last_time: Option<Instant>,
+    pos: Point<f64, Logical>,
+    now: Instant,
+) -> f64 {
+    let decayed = last_time
+        .map(|t| energy * (-now.duration_since(t).as_secs_f64() * 3.).exp())
+        .unwrap_or(energy);
+    decayed + last.map(|p| (pos.x - p.x).hypot(pos.y - p.y)).unwrap_or(0.)
+}
+
+#[cfg(test)]
+mod shake_to_enlarge_tests {
+    use super::*;
+    #[test]
+    fn energy_accumulates_distance_and_decays_over_time() {
+        let now = Instant::now();
+        let first = update_pointer_shake_energy(0., None, None, Point::from((0., 0.)), now);
+        assert_eq!(first, 0.);
+        let second = update_pointer_shake_energy(
+            first,
+            Some(Point::from((0., 0.))),
+            Some(now),
+            Point::from((800., 0.)),
+            now + Duration::from_millis(10),
+        );
+        assert!(second > 790.);
+        let decayed = update_pointer_shake_energy(
+            second,
+            Some(Point::from((800., 0.))),
+            Some(now + Duration::from_millis(10)),
+            Point::from((800., 0.)),
+            now + Duration::from_secs(1),
+        );
+        assert!(decayed < second * 0.1);
+    }
+}
+
 fn scale_relocate_crop<E: Element>(
     elem: E,
     output_scale: Scale<f64>,
@@ -8694,6 +8922,8 @@ niri_render_elements! {
     PointerRenderElements<R> => {
         Wayland = BlendSurfaceRenderElement<R>,
         NamedPointer = MemoryRenderBufferRenderElement<R>,
+        RescaledWayland = RescaleRenderElement<BlendSurfaceRenderElement<R>>,
+        RescaledNamedPointer = RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
 }
 
