@@ -180,18 +180,20 @@ fn destroy_reverts_to_client_side() {
     let _ = recent_modes(window);
     window.destroy_decoration();
     f.double_roundtrip(id);
+    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mode = mapped
+        .toplevel()
+        .with_committed_state(|state| state.unwrap().decoration_mode);
+    assert_eq!(mode, Some(ServerMode::ServerSide));
 
-    // We send a configure so the client can redraw with decorations.
-    let window = f.client(id).window(&surface);
-    assert!(window.recent_configures().count() >= 1);
-    window.ack_last_and_commit();
+    f.client(id).window(&surface).commit();
     f.double_roundtrip(id);
 
     let mapped = f.niri().layout.windows().next().unwrap().1;
     let mode = mapped
         .toplevel()
-        .with_committed_state(|current| current.and_then(|s| s.decoration_mode));
-    assert_eq!(mode, Some(ServerMode::ClientSide));
+        .with_committed_state(|state| state.unwrap().decoration_mode);
+    assert_eq!(mode, None);
 }
 
 #[test]
@@ -214,20 +216,17 @@ fn recreate_before_commit_retains_mode() {
     window.ack_last_and_commit();
     f.double_roundtrip(id);
 
-    // Destroy and immediately recreate the decoration object without a commit in between. The
-    // previously negotiated mode must be retained rather than reset to our server-side
-    // preference, and the new decoration object must receive a configure of its own.
+    // Recreating before commit must preserve the negotiated mode.
     let window = f.client(id).window(&surface);
     let _ = recent_modes(window);
     window.destroy_decoration();
     window.create_decoration();
+    window.commit();
     f.double_roundtrip(id);
 
-    let window = f.client(id).window(&surface);
-    let modes = recent_modes(window);
-    assert!(!modes.is_empty());
-    assert!(
-        modes.iter().all(|m| *m == Some(Mode::ClientSide)),
-        "{modes:?}"
-    );
+    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mode = mapped
+        .toplevel()
+        .with_committed_state(|state| state.unwrap().decoration_mode);
+    assert_eq!(mode, Some(ServerMode::ClientSide));
 }

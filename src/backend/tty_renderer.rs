@@ -723,6 +723,13 @@ impl TtyGpuManager {
         }
     }
 
+    pub fn cleanup_texture_cache(&mut self) -> Result<(), TtyRendererError> {
+        match self {
+            Self::Gles(manager) => manager.cleanup_texture_cache().map_err(Into::into),
+            Self::Vulkan(manager) => manager.cleanup_texture_cache().map_err(Into::into),
+        }
+    }
+
     pub fn early_import(
         &mut self,
         target: smithay::backend::drm::DrmNode,
