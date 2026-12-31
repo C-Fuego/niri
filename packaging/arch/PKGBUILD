@@ -1,0 +1,52 @@
+pkgname=niri-spicy-git
+pkgver=26.12.r71.ge76a3e7
+pkgrel=1
+pkgdesc='Scrollable-tiling Wayland compositor with Spicy patches'
+arch=(x86_64)
+url=https://github.com/ColdLemonTea/niri-spicy
+license=(GPL-3.0-or-later)
+depends=(cairo glib2 libdisplay-info.so libinput libpipewire libxkbcommon mesa pango pixman seatd shaderc)
+makedepends=(clang git rust)
+provides=("niri=$pkgver" wayland-compositor)
+conflicts=(niri-bin niri)
+options=(!debug !lto strip)
+_niri=e76a3e788e46cc2e25cb5a5a532679c1aa8e9006
+_smithay=f4a4100557369fb90f7da0faa007a83538da1b5d
+source=("niri::git+$url.git#commit=$_niri"
+        "smithay::git+https://github.com/ColdLemonTea/smithay-spicy.git#commit=$_smithay"
+        'libdisplay-info-0.4.0.tar.gz::https://static.crates.io/crates/libdisplay-info/libdisplay-info-0.4.0.crate'
+        'libdisplay-info-0.4.patch')
+sha256sums=('712a898925b3685c9a37f647127a0c106305853b22d45c6490d74855b88eba22'
+            '53caab019394a22022b0f5e7582f939f3eb82da3ae08884f3d64fb312e4637c0'
+            '8a76d03f60b0fb9f6eb573e320ae6e98344801f05dd03afbd26de3f4595d3ea9'
+            '16bf3bd5d5fba6d9bcf9b0d8e3ef4a20cadc80c3a2cb47a985429a70205fd9bb')
+
+prepare() {
+    patch -Np1 --fuzz=0 -i libdisplay-info-0.4.patch
+    cd niri
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+    cd niri
+    export NIRI_BUILD_COMMIT="${_niri:0:8}"
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$srcdir=/"
+    cargo build --frozen --release
+}
+
+check() {
+    cd niri
+    sh -n resources/niri-session
+    target/release/niri --version
+    target/release/niri validate -c resources/default-config.kdl
+    readelf -d target/release/niri | grep -F '[libdisplay-info.so.4]'
+}
+
+package() {
+    cd niri
+    install -Dm755 target/release/niri resources/niri-session -t "$pkgdir/usr/bin"
+    install -Dm644 resources/default-config.kdl -t "$pkgdir/usr/share/doc/niri"
+    install -Dm644 resources/niri.desktop -t "$pkgdir/usr/share/wayland-sessions"
+    install -Dm644 resources/niri-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal"
+    install -Dm644 resources/niri.service resources/niri-shutdown.target -t "$pkgdir/usr/lib/systemd/user"
+}

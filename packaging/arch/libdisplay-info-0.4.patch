@@ -1,0 +1,20 @@
+--- a/libdisplay-info-0.4.0/src/cta.rs
++++ b/libdisplay-info-0.4.0/src/cta.rs
+@@ -1803,12 +1803,17 @@
+     FirstT8vtdb = ffi::cta::di_cta_svr_type_DI_CTA_SVR_TYPE_FIRST_T8VTDB,
+ }
+ 
++fn svr_vic_code(svr: &ffi::cta::di_cta_svr) -> u8 {
++    svr.vic.code
++}
++
+ /// Short Video Reference, defined in section 7.5.12.
+ #[derive(Debug, Copy, Clone, FFIFrom)]
+ #[ffi(ffi::cta::di_cta_svr)]
+ #[cfg(any(feature = "v0_2", feature = "v0_3"))]
+ pub struct Svr {
+     pub type_: SvrType,
++    #[get_with(svr_vic_code)]
+     pub vic: u8,
+     pub dtd_index: u8,
+     pub t7_t10_vtdb_index: u8,
