@@ -27,7 +27,10 @@ jobs:
 
   arch:
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container:
+      image: archlinux:base-devel
+      # Lavapipe needs DMA-BUF export to advertise VK_EXT_image_drm_format_modifier.
+      options: --device=/dev/udmabuf:/dev/udmabuf:rw
     defaults:
       run:
         shell: bash
@@ -38,7 +41,10 @@ jobs:
       - name: Install build tools and test drivers
         run: |
           pacman -Syu --needed --noconfirm git libadwaita vulkan-icd-loader vulkan-swrast
-          useradd -m builder
+          useradd -m -U builder
+          chgrp builder /dev/udmabuf
+          chmod g+rw /dev/udmabuf
+          runuser -u builder -- bash -c 'exec 3<>/dev/udmabuf'
 
       - uses: actions/checkout@v6
         with:
