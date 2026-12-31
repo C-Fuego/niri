@@ -276,7 +276,7 @@ this setting entirely, as it bypasses the window-side check too.
 
 ### `drm-lease`
 
-<sup>Since: next release</sup>
+<sup>Since: 26.12</sup>
 
 Force this output to be offered for [DRM leasing](https://wayland.app/protocols/drm-lease-v1) instead of being used as a regular monitor.
 
@@ -346,7 +346,7 @@ output "HDMI-A-1" {
 
 ### `max-bpc`
 
-<sup>Since: next release</sup>
+<sup>Since: 26.12</sup>
 
 Set the maximum bits per channel (BPC) for this output.
 
