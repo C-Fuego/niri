@@ -562,7 +562,17 @@ pub struct GridOverview {
     pub pick_labels_mode: PickLabelsMode,
     /// Activate the picked window right away instead of only selecting it.
     pub pick_labels_direct_activate: bool,
+    /// When true, the grid overview shows only the active workspace and displays a workspace strip.
+    pub only_active_workspace: bool,
+    pub workspace_strip_anchor: WorkspaceStripAnchor,
+    pub workspace_strip_thickness: f64,
+    pub workspace_strip_gap: f64,
+    pub workspace_strip_background_color: Color,
+    pub workspace_strip_inactive_color: Color,
+    pub workspace_strip_active_color: Color,
+    pub workspace_strip_empty_color: Color,
 }
+
 
 
 /// How the focus ring goes from one grid cell to another.
@@ -587,6 +597,15 @@ pub enum PickLabelsMode {
     Sequential,
     /// Keys placed by keyboard geometry.
     Spatial,
+}
+
+/// Edge of the output where the workspace strip sits when `only-active-workspace` is enabled.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceStripAnchor {
+    #[default]
+    Left,
+    Right,
+    Top,
 }
 
 /// Moving the mouse moves the grid focus to the cell under the pointer.
@@ -730,6 +749,14 @@ impl Default for GridOverview {
             pick_labels_show: true,
             pick_labels_mode: PickLabelsMode::Sequential,
             pick_labels_direct_activate: false,
+            only_active_workspace: false,
+            workspace_strip_anchor: WorkspaceStripAnchor::Left,
+            workspace_strip_thickness: 160.,
+            workspace_strip_gap: 24.,
+            workspace_strip_background_color: Color::from_rgba8_unpremul(0x08, 0x12, 0x24, 0x3d),
+            workspace_strip_inactive_color: Color::from_rgba8_unpremul(0x0d, 0x17, 0x26, 0x66),
+            workspace_strip_active_color: Color::from_rgba8_unpremul(0x1a, 0x2e, 0x52, 0x99),
+            workspace_strip_empty_color: Color::from_rgba8_unpremul(0x0f, 0x1a, 0x29, 0x44),
         }
     }
 }
@@ -897,6 +924,22 @@ pub struct GridOverviewPart {
     pub pick_labels_mode: Option<PickLabelsMode>,
     #[knuffel(child, unwrap(argument))]
     pub pick_labels_direct_activate: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub only_active_workspace: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub workspace_strip_anchor: Option<WorkspaceStripAnchor>,
+    #[knuffel(child, unwrap(argument))]
+    pub workspace_strip_thickness: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub workspace_strip_gap: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child)]
+    pub workspace_strip_background_color: Option<Color>,
+    #[knuffel(child)]
+    pub workspace_strip_inactive_color: Option<Color>,
+    #[knuffel(child)]
+    pub workspace_strip_active_color: Option<Color>,
+    #[knuffel(child)]
+    pub workspace_strip_empty_color: Option<Color>,
 }
 
 
@@ -962,6 +1005,25 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         if let Some(pick_labels_direct_activate) = part.pick_labels_direct_activate {
             self.pick_labels_direct_activate = pick_labels_direct_activate;
         }
+        if let Some(only_active_workspace) = part.only_active_workspace {
+            self.only_active_workspace = only_active_workspace;
+        }
+        if let Some(workspace_strip_anchor) = part.workspace_strip_anchor {
+            self.workspace_strip_anchor = workspace_strip_anchor;
+        }
+        if let Some(workspace_strip_thickness) = &part.workspace_strip_thickness {
+            self.workspace_strip_thickness = workspace_strip_thickness.0;
+        }
+        if let Some(workspace_strip_gap) = &part.workspace_strip_gap {
+            self.workspace_strip_gap = workspace_strip_gap.0;
+        }
+        merge_clone!(
+            (self, part),
+            workspace_strip_background_color,
+            workspace_strip_inactive_color,
+            workspace_strip_active_color,
+            workspace_strip_empty_color
+        );
     }
 }
 

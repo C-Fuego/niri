@@ -437,6 +437,32 @@ impl<W: LayoutElement> Workspace<W> {
             .map_or(false, |g| g.is_animation())
     }
 
+    fn grid_overview_area(&self) -> Rectangle<f64, Logical> {
+        let mut area = self.working_area;
+        let cfg = &self.options.grid_overview;
+        if !cfg.only_active_workspace {
+            return area;
+        }
+        let reserve = cfg.workspace_strip_thickness.max(48.) + cfg.workspace_strip_gap.max(0.);
+        match cfg.workspace_strip_anchor {
+            niri_config::WorkspaceStripAnchor::Left => {
+                let cut = reserve.min((area.size.w - 64.).max(0.));
+                area.loc.x += cut;
+                area.size.w -= cut;
+            }
+            niri_config::WorkspaceStripAnchor::Right => {
+                let cut = reserve.min((area.size.w - 64.).max(0.));
+                area.size.w -= cut;
+            }
+            niri_config::WorkspaceStripAnchor::Top => {
+                let cut = reserve.min((area.size.h - 64.).max(0.));
+                area.loc.y += cut;
+                area.size.h -= cut;
+            }
+        }
+        area
+    }
+
     pub fn toggle_grid_overview(&mut self) {
         let was_open = self.is_grid_overview_open();
         if !was_open {
@@ -511,7 +537,7 @@ impl<W: LayoutElement> Workspace<W> {
                     go.entry_positions.push((item.clone(), normal));
                 }
 
-                go.compute_layout(&items, self.working_area, false);
+                go.compute_layout(&items, self.grid_overview_area(), false);
 
                 // Initialize column_tile_focus for Column items.
                 for (item, _) in &go.layout.entries {
@@ -1199,7 +1225,7 @@ impl<W: LayoutElement> Workspace<W> {
 
     fn recompute_grid_overview_layout(&mut self, restart_rearrange: bool) -> bool {
         let items = self.grid_overview_items();
-        let working_area = self.working_area;
+        let working_area = self.grid_overview_area();
 
         let mut go = match self.grid_overview.take() {
             Some(go) => go,

@@ -144,6 +144,24 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 hash_color(&mut h, *fg);
                 font_size.to_bits().hash(&mut h);
             }
+            GridOverlayChipKind::StripBand { bg } => {
+                2u8.hash(&mut h);
+                hash_color(&mut h, *bg);
+            }
+            GridOverlayChipKind::WorkspaceCard {
+                label,
+                bg,
+                fg,
+                active,
+                hovered,
+            } => {
+                3u8.hash(&mut h);
+                label.hash(&mut h);
+                hash_color(&mut h, *bg);
+                hash_color(&mut h, *fg);
+                active.hash(&mut h);
+                hovered.hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -244,6 +262,63 @@ fn render_chips<R: NiriRenderer>(
                 layout.context().set_round_glyph_positions(false);
                 layout.set_font_description(Some(&font));
                 layout.set_text(text);
+                let (tw, th) = layout.pixel_size();
+
+                let [fr, fgc, fb, fa] = fg.to_array_unpremul();
+                cr.set_source_rgba(fr as f64, fgc as f64, fb as f64, fa as f64);
+                cr.move_to(x + (w - f64::from(tw)) / 2., y + (h - f64::from(th)) / 2.);
+                pangocairo::functions::show_layout(&cr, &layout);
+            }
+            GridOverlayChipKind::StripBand { bg } => {
+                let x = c.rect.loc.x * scale - f64::from(px0);
+                let y = c.rect.loc.y * scale - f64::from(py0);
+                let w = c.rect.size.w * scale;
+                let h = c.rect.size.h * scale;
+                let [br, bgc, bb, ba] = bg.to_array_unpremul();
+                cr.set_source_rgba(br as f64, bgc as f64, bb as f64, ba as f64);
+                cr.rectangle(x, y, w, h);
+                cr.fill()?;
+            }
+            GridOverlayChipKind::WorkspaceCard {
+                label,
+                bg,
+                fg,
+                active,
+                hovered,
+            } => {
+                let x = c.rect.loc.x * scale - f64::from(px0);
+                let y = c.rect.loc.y * scale - f64::from(py0);
+                let w = c.rect.size.w * scale;
+                let h = c.rect.size.h * scale;
+                let radius = (h * 0.1).min(12. * scale);
+
+                rounded_rect(&cr, x, y, w, h, radius);
+                let [br, bgc, bb, ba] = bg.to_array_unpremul();
+                cr.set_source_rgba(br as f64, bgc as f64, bb as f64, ba as f64);
+                cr.fill_preserve()?;
+
+                if *hovered {
+                    cr.set_source_rgba(1., 1., 1., 0.10);
+                    cr.fill_preserve()?;
+                }
+
+                if *active {
+                    cr.set_source_rgba(0.24, 0.78, 1.0, 0.95);
+                    cr.set_line_width((2.5 * scale).max(1.5));
+                    cr.stroke()?;
+                } else {
+                    cr.set_source_rgba(1., 1., 1., 0.18);
+                    cr.set_line_width((1.0 * scale).max(1.0));
+                    cr.stroke()?;
+                }
+
+                let font_size = (h * 0.24).clamp(11. * scale, 22. * scale);
+                let mut font = FontDescription::from_string(&format!("sans {font_size:.1}px"));
+                font.set_absolute_size(font_size * 1024.);
+                let layout = pangocairo::functions::create_layout(&cr);
+                layout.context().set_round_glyph_positions(false);
+                layout.set_font_description(Some(&font));
+                layout.set_text(label);
                 let (tw, th) = layout.pixel_size();
 
                 let [fr, fgc, fb, fa] = fg.to_array_unpremul();

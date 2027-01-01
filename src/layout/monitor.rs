@@ -1723,7 +1723,139 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
+        if cfg.only_active_workspace && self.grid_overview_open {
+            if let Some((band, cards)) = self.workspace_strip_layout() {
+                chips.push(GridOverlayChip {
+                    rect: band,
+                    kind: GridOverlayChipKind::StripBand {
+                        bg: cfg.workspace_strip_background_color,
+                    },
+                });
+                for (idx, rect, label, empty) in cards {
+                    let active = idx == self.active_workspace_idx;
+                    let hovered = pointer.is_some_and(|p| rect.contains(p));
+                    let bg = if active {
+                        cfg.workspace_strip_active_color
+                    } else if empty {
+                        cfg.workspace_strip_empty_color
+                    } else {
+                        cfg.workspace_strip_inactive_color
+                    };
+                    chips.push(GridOverlayChip {
+                        rect,
+                        kind: GridOverlayChipKind::WorkspaceCard {
+                            label,
+                            bg,
+                            fg: cfg.close_button_glyph_color,
+                            active,
+                            hovered,
+                        },
+                    });
+                }
+            }
+        }
+
         chips
+    }
+
+    /// Computes the workspace strip band and card rects in monitor logical coords.
+    fn workspace_strip_layout(
+        &self,
+    ) -> Option<(Rectangle<f64, Logical>, Vec<(usize, Rectangle<f64, Logical>, String, bool)>)> {
+        use niri_config::WorkspaceStripAnchor;
+
+        let cfg = &self.options.grid_overview;
+        let wa = self.working_area;
+        let thickness = cfg.workspace_strip_thickness.max(48.);
+        let gap = cfg.workspace_strip_gap.max(0.);
+        let pad = 10.;
+        let count = self.workspaces.len();
+        if count == 0 {
+            return None;
+        }
+
+        let (band, is_horizontal) = match cfg.workspace_strip_anchor {
+            WorkspaceStripAnchor::Left => (
+                Rectangle::new(wa.loc, Size::from((thickness, wa.size.h))),
+                false,
+            ),
+            WorkspaceStripAnchor::Right => (
+                Rectangle::new(
+                    Point::from((wa.loc.x + wa.size.w - thickness, wa.loc.y)),
+                    Size::from((thickness, wa.size.h)),
+                ),
+                false,
+            ),
+            WorkspaceStripAnchor::Top => (
+                Rectangle::new(wa.loc, Size::from((wa.size.w, thickness))),
+                true,
+            ),
+        };
+
+        let aspect = (self.view_size.w / self.view_size.h.max(1.)).clamp(0.5, 3.0);
+        let mut cards = Vec::with_capacity(count);
+        let card_gap = (gap * 0.5).max(8.);
+
+        if is_horizontal {
+            let card_h = (band.size.h - pad * 2.).max(24.);
+            let card_w = (card_h * aspect).min((band.size.w - pad * 2.) / count as f64 - card_gap).max(32.);
+            let total_w = card_w * count as f64 + card_gap * (count.saturating_sub(1) as f64);
+            let mut x = band.loc.x + ((band.size.w - total_w) / 2.).max(pad);
+            let y = band.loc.y + (band.size.h - card_h) / 2.;
+            for (idx, ws) in self.workspaces.iter().enumerate() {
+                let label = ws
+                    .name()
+                    .cloned()
+                    .unwrap_or_else(|| (idx + 1).to_string());
+                let rect = Rectangle::new(Point::from((x, y)), Size::from((card_w, card_h)));
+                cards.push((idx, rect, label, !ws.has_windows()));
+                x += card_w + card_gap;
+            }
+        } else {
+            let card_w = (band.size.w - pad * 2.).max(32.);
+            let card_h = (card_w / aspect).min((band.size.h - pad * 2.) / count as f64 - card_gap).max(24.);
+            let total_h = card_h * count as f64 + card_gap * (count.saturating_sub(1) as f64);
+            let x = band.loc.x + (band.size.w - card_w) / 2.;
+            let mut y = band.loc.y + ((band.size.h - total_h) / 2.).max(pad);
+            for (idx, ws) in self.workspaces.iter().enumerate() {
+                let label = ws
+                    .name()
+                    .cloned()
+                    .unwrap_or_else(|| (idx + 1).to_string());
+                let rect = Rectangle::new(Point::from((x, y)), Size::from((card_w, card_h)));
+                cards.push((idx, rect, label, !ws.has_windows()));
+                y += card_h + card_gap;
+            }
+        }
+
+        Some((band, cards))
+    }
+
+    /// Returns the workspace index whose strip card contains `pos`, if the strip is active.
+    pub fn grid_workspace_strip_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
+        if !self.options.grid_overview.only_active_workspace || !self.grid_overview_open {
+            return None;
+        }
+        let (_band, cards) = self.workspace_strip_layout()?;
+        cards
+            .into_iter()
+            .find_map(|(idx, rect, _label, _empty)| rect.contains(pos).then_some(idx))
+    }
+
+    /// Switches the active workspace while keeping the grid overview open on the new workspace.
+    pub fn switch_workspace_in_grid_overview(&mut self, idx: usize) {
+        if idx >= self.workspaces.len() || idx == self.active_workspace_idx {
+            return;
+        }
+        if let Some(old) = self.workspaces.get_mut(self.active_workspace_idx) {
+            old.close_grid_overview();
+        }
+        self.activate_workspace(idx);
+        if let Some(new_ws) = self.workspaces.get_mut(idx) {
+            if new_ws.has_windows() {
+                new_ws.open_grid_overview();
+            }
+        }
     }
 
     /// The grid window whose close button contains `pos` (monitor logical coords).
@@ -1766,9 +1898,17 @@ impl<W: LayoutElement> Monitor<W> {
         self.grid_overview_open = open;
 
         if open {
-            for ws in &mut self.workspaces {
-                if ws.has_windows() {
-                    ws.open_grid_overview();
+            if self.options.grid_overview.only_active_workspace {
+                if let Some(ws) = self.workspaces.get_mut(self.active_workspace_idx) {
+                    if ws.has_windows() {
+                        ws.open_grid_overview();
+                    }
+                }
+            } else {
+                for ws in &mut self.workspaces {
+                    if ws.has_windows() {
+                        ws.open_grid_overview();
+                    }
                 }
             }
         } else {
@@ -1782,10 +1922,12 @@ impl<W: LayoutElement> Monitor<W> {
     /// Opens or closes the grid of a workspace that came from elsewhere to match this monitor.
     fn sync_workspace_grid_overview(&mut self, workspace_idx: usize) {
         let open = self.grid_overview_open;
+        let only_active = self.options.grid_overview.only_active_workspace;
+        let is_active = workspace_idx == self.active_workspace_idx;
         let Some(ws) = self.workspaces.get_mut(workspace_idx) else {
             return;
         };
-        if open {
+        if open && (!only_active || is_active) {
             if ws.has_windows() {
                 ws.open_grid_overview();
             }
@@ -1796,6 +1938,11 @@ impl<W: LayoutElement> Monitor<W> {
 
     fn open_grid_for_workspace_if_needed(&mut self, workspace_idx: usize) {
         if !self.grid_overview_open {
+            return;
+        }
+        if self.options.grid_overview.only_active_workspace
+            && workspace_idx != self.active_workspace_idx
+        {
             return;
         }
 

@@ -4053,6 +4053,25 @@ impl State {
                 }
             }
 
+            // Workspace strip clicks switch workspaces while keeping the grid overview open.
+            if button == Some(MouseButton::Left)
+                && !pointer.is_grabbed()
+                && self.niri.layout.is_grid_overview_open()
+            {
+                let location = pointer.current_location();
+                if let Some((output, pos)) = self.niri.output_under(location) {
+                    if let Some(ws_idx) = self.niri.layout.grid_workspace_strip_at_pos(output, pos) {
+                        let output = output.clone();
+                        self.niri
+                            .layout
+                            .switch_workspace_in_grid_overview(&output, ws_idx);
+                        self.niri.suppressed_buttons.insert(button_code);
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                }
+            }
+
             // Close buttons in the grid overview take precedence over clicking/dragging a preview.
             if button == Some(MouseButton::Left)
                 && !pointer.is_grabbed()

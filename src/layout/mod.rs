@@ -6872,6 +6872,36 @@ impl<W: LayoutElement> Layout<W> {
         self.set_grid_overview_open_in_scope(false)
     }
 
+    /// If `pos` hits a workspace strip card on `output`, returns its workspace index.
+    pub fn grid_workspace_strip_at_pos(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Option<usize> {
+        let mon = self.monitor_for_output(output)?;
+        mon.grid_workspace_strip_at(pos)
+    }
+
+    /// Switches to `ws_idx` on `output` while keeping the grid overview open.
+    pub fn switch_workspace_in_grid_overview(&mut self, output: &Output, ws_idx: usize) {
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return;
+        };
+        if let Some((mon_idx, mon)) = monitors
+            .iter_mut()
+            .enumerate()
+            .find(|(_, m)| m.output() == output)
+        {
+            mon.switch_workspace_in_grid_overview(ws_idx);
+            *active_monitor_idx = mon_idx;
+        }
+    }
+
     /// The grid window whose close button contains `pos` (logical coords within `output`).
     pub fn grid_close_button_at_pos(
         &self,
