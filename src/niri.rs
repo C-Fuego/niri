@@ -7551,6 +7551,8 @@ impl Niri {
 
             push_grid_overlay!();
 
+            mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()));
+
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 
             push_backdrop_dim!();
@@ -7593,6 +7595,8 @@ impl Niri {
             }
 
             push_grid_overlay!();
+
+            mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()));
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 

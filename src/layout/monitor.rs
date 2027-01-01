@@ -7,7 +7,9 @@ use niri_config::{CornerRadius, LayoutPart};
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement,
 };
-use smithay::backend::renderer::element::RenderElement;
+use smithay::backend::renderer::element::{Id, Kind, RenderElement};
+use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::Color32F;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -1724,31 +1726,28 @@ impl<W: LayoutElement> Monitor<W> {
         }
 
         if cfg.only_active_workspace && self.grid_overview_open {
-            if let Some((band, cards)) = self.workspace_strip_layout() {
-                chips.push(GridOverlayChip {
-                    rect: band,
-                    kind: GridOverlayChipKind::StripBand {
-                        bg: cfg.workspace_strip_background_color,
-                    },
-                });
-                for (idx, rect, label, empty) in cards {
+            if let Some((_band, cards)) = self.workspace_strip_layout() {
+                for (idx, rect, _label, empty) in cards {
                     let active = idx == self.active_workspace_idx;
                     let hovered = pointer.is_some_and(|p| rect.contains(p));
-                    let bg = if active {
-                        cfg.workspace_strip_active_color
+                    // hymission draws the workspace thumbnail first and a state tint on top:
+                    // hover tint wins, then active tint, with inactive tint usually transparent.
+                    let bg = if hovered {
+                        cfg.workspace_strip_hover_tint_color
+                    } else if active {
+                        cfg.workspace_strip_active_tint_color
                     } else if empty {
                         cfg.workspace_strip_empty_color
                     } else {
-                        cfg.workspace_strip_inactive_color
+                        cfg.workspace_strip_inactive_tint_color
                     };
                     chips.push(GridOverlayChip {
                         rect,
                         kind: GridOverlayChipKind::WorkspaceCard {
-                            label,
                             bg,
-                            fg: cfg.close_button_glyph_color,
                             active,
                             hovered,
+                            empty,
                         },
                     });
                 }
@@ -2541,6 +2540,77 @@ impl<W: LayoutElement> Monitor<W> {
                 }
             }
         }
+    }
+
+    /// Renders live workspace thumbnails into the workspace-strip cards.
+    ///
+    /// Elements are pushed in reverse draw order: thumbnails first, then the strip band background
+    /// (so the band sits beneath the thumbnails), while the caller pushes the chip overlay before
+    /// this call so tints/borders land on top.
+    pub fn render_workspace_strip_previews<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        push: &mut dyn FnMut(MonitorRenderElement<R>),
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        let cfg = &self.options.grid_overview;
+        if !cfg.only_active_workspace || !self.grid_overview_open {
+            return;
+        }
+        let Some((band, cards)) = self.workspace_strip_layout() else {
+            return;
+        };
+
+        let scale = self.scale.fractional_scale();
+        let view = self.view_size;
+        let crop_bounds = Rectangle::from_size(view).to_physical_precise_round(scale);
+
+        for (idx, card, _label, _empty) in cards {
+            let Some(ws) = self.workspaces.get(idx) else {
+                continue;
+            };
+            if !ws.has_windows() {
+                continue;
+            }
+
+            let thumb_scale = (card.size.w / view.w.max(1.)).min(card.size.h / view.h.max(1.));
+            let off_x = card.loc.x + (card.size.w - view.w * thumb_scale) / 2.;
+            let off_y = card.loc.y + (card.size.h - view.h * thumb_scale) / 2.;
+            let loc_phys = Point::from((off_x, off_y)).to_physical_precise_round(scale);
+
+            let xray_pos = XrayPos::default();
+            let mut push_ws = |elem: WorkspaceRenderElement<R>| {
+                let Some(elem) = CropRenderElement::from_element(elem, scale, crop_bounds) else {
+                    return;
+                };
+                let elem = MonitorInnerRenderElement::from(elem);
+                let elem =
+                    OverviewRescaleRenderElement::from_element(elem, Point::from((0, 0)), thumb_scale);
+                let elem =
+                    RelocateRenderElement::from_element(elem, loc_phys, Relocate::Relative);
+                push(elem);
+            };
+            ws.render_scrolling(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
+            ws.render_floating(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
+        }
+
+        // Band background last so it draws underneath the thumbnails pushed above.
+        let [r, g, b, a] = cfg.workspace_strip_background_color.to_array_unpremul();
+        let elem = SolidColorRenderElement::new(
+            Id::new(),
+            band,
+            CommitCounter::default(),
+            Color32F::from([r as f32, g as f32, b as f32, a as f32]),
+            Kind::Unspecified,
+        );
+        let elem = MonitorInnerRenderElement::from(elem);
+        let elem = OverviewRescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
+        let elem = RelocateRenderElement::from_element(elem, Point::from((0, 0)), Relocate::Relative);
+        push(elem);
     }
 
     pub fn render_workspace_shadows<R: NiriRenderer>(

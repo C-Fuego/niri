@@ -2073,15 +2073,11 @@ pub enum GridOverlayChipKind {
         fg: niri_config::Color,
         font_size: f64,
     },
-    StripBand {
-        bg: niri_config::Color,
-    },
     WorkspaceCard {
-        label: String,
         bg: niri_config::Color,
-        fg: niri_config::Color,
         active: bool,
         hovered: bool,
+        empty: bool,
     },
 }
 

@@ -571,6 +571,9 @@ pub struct GridOverview {
     pub workspace_strip_inactive_color: Color,
     pub workspace_strip_active_color: Color,
     pub workspace_strip_empty_color: Color,
+    pub workspace_strip_hover_tint_color: Color,
+    pub workspace_strip_active_tint_color: Color,
+    pub workspace_strip_inactive_tint_color: Color,
 }
 
 
@@ -754,9 +757,12 @@ impl Default for GridOverview {
             workspace_strip_thickness: 160.,
             workspace_strip_gap: 24.,
             workspace_strip_background_color: Color::from_rgba8_unpremul(0x08, 0x12, 0x24, 0x3d),
-            workspace_strip_inactive_color: Color::from_rgba8_unpremul(0x0d, 0x17, 0x26, 0x66),
-            workspace_strip_active_color: Color::from_rgba8_unpremul(0x1a, 0x2e, 0x52, 0x99),
-            workspace_strip_empty_color: Color::from_rgba8_unpremul(0x0f, 0x1a, 0x29, 0x44),
+            workspace_strip_inactive_color: Color::from_rgba8_unpremul(0x0d, 0x17, 0x26, 0x2e),
+            workspace_strip_active_color: Color::from_rgba8_unpremul(0x1a, 0x2e, 0x52, 0x3d),
+            workspace_strip_empty_color: Color::from_rgba8_unpremul(0x0f, 0x1a, 0x29, 0x2e),
+            workspace_strip_hover_tint_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0x0f),
+            workspace_strip_active_tint_color: Color::from_rgba8_unpremul(0x57, 0x94, 0xf2, 0x1a),
+            workspace_strip_inactive_tint_color: Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0x00),
         }
     }
 }
@@ -940,6 +946,12 @@ pub struct GridOverviewPart {
     pub workspace_strip_active_color: Option<Color>,
     #[knuffel(child)]
     pub workspace_strip_empty_color: Option<Color>,
+    #[knuffel(child)]
+    pub workspace_strip_hover_tint_color: Option<Color>,
+    #[knuffel(child)]
+    pub workspace_strip_active_tint_color: Option<Color>,
+    #[knuffel(child)]
+    pub workspace_strip_inactive_tint_color: Option<Color>,
 }
 
 
@@ -1022,7 +1034,10 @@ impl MergeWith<GridOverviewPart> for GridOverview {
             workspace_strip_background_color,
             workspace_strip_inactive_color,
             workspace_strip_active_color,
-            workspace_strip_empty_color
+            workspace_strip_empty_color,
+            workspace_strip_hover_tint_color,
+            workspace_strip_active_tint_color,
+            workspace_strip_inactive_tint_color
         );
     }
 }
