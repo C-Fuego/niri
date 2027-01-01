@@ -3795,7 +3795,9 @@ impl Niri {
             // Also create a restricted Wayland socket for easy binding into sandboxes and such.
             let mut restricted_name = socket_name.clone();
             restricted_name.push("-restricted");
-            match ListeningSocketSource::with_name(restricted_name) {
+            // FIXME(upstream merge): upstream Smithay takes an OsString here; Shorin's Smithay
+            // fork (39198da) still takes &str.
+            match ListeningSocketSource::with_name(&restricted_name.to_string_lossy()) {
                 Ok(restricted) => {
                     event_loop
                         .insert_source(restricted, move |client, _, state| {

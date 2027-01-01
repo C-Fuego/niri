@@ -667,34 +667,9 @@ impl SessionLockHandler for State {
         self.niri.new_lock_surface(surface, &output);
     }
 
-    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {
-        let _span = debug_span!("lock_destroyed").entered();
-
-        // The lock got destroyed before we sent it locked or finished. We need to clear it out,
-        // so as not to show the lock surface from this destroyed lock.
-        match &self.niri.lock_state {
-            LockState::Unlocked => {
-                // This cannot happen because it would imply the SessionLocker got dropped, and that
-                // stops this method from being reachable.
-                error!("unexpected Unlocked state");
-            }
-            LockState::Locked(_) => {
-                // This cannot happen for the same reason as above.
-                error!("unexpected Locked state");
-
-                // Just in case.
-                for output_state in self.niri.output_state.values_mut() {
-                    output_state.lock_surface = None;
-                }
-                self.niri.queue_redraw_all();
-            }
-            LockState::WaitingForSurfaces { .. } | LockState::Locking(_) => {
-                // We're still waiting for this lock, and there's no other lock (replacing a
-                // complete lock goes straight to Locked state). So, we can just cancel.
-                self.niri.unlock();
-            }
-        }
-    }
+    // FIXME(upstream merge): upstream Smithay added `SessionLockHandler::lock_destroyed`
+    // for locks destroyed before locked/finished. Shorin's Smithay fork (39198da) does
+    // not have this trait method yet; restore this impl after rebasing the Smithay rev.
 }
 
 pub fn configure_lock_surface(surface: &LockSurface, output: &Output) {
