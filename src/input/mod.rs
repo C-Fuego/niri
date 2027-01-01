@@ -812,6 +812,17 @@ impl State {
                     }
                 }
 
+                // Grid overview pick labels: digits pick directly, letters start a prefix.
+                if pressed
+                    && modifiers.is_empty()
+                    && grid_overview_takes_keys(&this.niri)
+                    && this.handle_grid_pick_label(modified)
+                {
+                    this.niri.suppressed_keys.insert(key_code);
+                    this.niri.queue_redraw_all();
+                    return ShouldInterceptResult::InterceptOnly;
+                }
+
                 if modified == Some(Keysym::space) {
                     this.niri.screenshot_ui.set_space_down(pressed);
                 }
@@ -5842,6 +5853,83 @@ impl State {
     /// `keysym` is the modified keysym that just got pressed.
     ///
     /// Returns `true` if some surface got focused.
+    /// Handle a pick-label keypress in the grid overview. Returns true if the key was consumed.
+    fn handle_grid_pick_label(&mut self, keysym: Option<Keysym>) -> bool {
+        use std::time::{Duration, Instant};
+
+        let cfg = self.niri.config.borrow().grid_overview;
+        if !cfg.pick_labels_enabled {
+            return false;
+        }
+        let Some(output) = self.niri.layout.active_output().cloned() else {
+            return false;
+        };
+        let labels = self.niri.layout.grid_pick_labels_for_output(&output);
+        if labels.len() < 2 {
+            return false;
+        }
+
+        let Some(ch) = keysym.and_then(|k| k.key_char()) else {
+            self.niri.pick_label_prefix.replace(None);
+            return false;
+        };
+
+        let direct = cfg.pick_labels_direct_activate;
+        let prefix = self
+            .niri
+            .pick_label_prefix
+            .borrow()
+            .clone()
+            .filter(|(_, t)| t.elapsed() < Duration::from_millis(1500));
+
+        if let Some((letter, _)) = prefix {
+            if let Some(d) = ch.to_digit(10) {
+                if (1..=9).contains(&d) {
+                    let want = format!("{letter}{d}");
+                    if let Some((_, id)) = labels
+                        .iter()
+                        .find(|(t, _)| t.as_str().eq_ignore_ascii_case(&want))
+                    {
+                        let id = id.clone();
+                        self.niri.pick_label_prefix.replace(None);
+                        self.niri.layout.pick_grid_label_window(&id, direct);
+                        return true;
+                    }
+                }
+            }
+            self.niri.pick_label_prefix.replace(None);
+            return false;
+        }
+
+        if let Some(d) = ch.to_digit(10) {
+            if (1..=9).contains(&d) {
+                let want = d.to_string();
+                if let Some((_, id)) = labels.iter().find(|(t, _)| t.as_str() == want) {
+                    let id = id.clone();
+                    self.niri.layout.pick_grid_label_window(&id, direct);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if ch.is_ascii_alphabetic() {
+            let letter = ch.to_ascii_uppercase();
+            if labels
+                .iter()
+                .any(|(t, _)| t.len() >= 2 && t.as_str().starts_with(letter))
+            {
+                self.niri
+                    .pick_label_prefix
+                    .replace(Some((letter, Instant::now())));
+                return true;
+            }
+        }
+
+        self.niri.pick_label_prefix.replace(None);
+        false
+    }
+
     fn handle_focus_on_type_in_overview(&mut self, keysym: Option<Keysym>) -> bool {
         /// Checks whether the key should trigger focus-on-type.
         ///

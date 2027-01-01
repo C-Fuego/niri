@@ -2058,12 +2058,37 @@ pub fn close_button_rect(
     Some(Rectangle::new(loc, Size::from((size, size))))
 }
 
-/// One close button chip handed to the overlay renderer.
+/// What an overlay chip shows.
 #[derive(Debug, Clone)]
-pub struct GridCloseButtonChip {
+pub enum GridOverlayChipKind {
+    CloseButton {
+        hovered: bool,
+        color: niri_config::Color,
+        hover_color: niri_config::Color,
+        glyph_color: niri_config::Color,
+    },
+    PickLabel {
+        text: String,
+        bg: niri_config::Color,
+        fg: niri_config::Color,
+        font_size: f64,
+    },
+}
+
+/// One overlay chip (close button or pick label) in monitor logical coordinates.
+#[derive(Debug, Clone)]
+pub struct GridOverlayChip {
     pub rect: Rectangle<f64, Logical>,
-    pub hovered: bool,
-    pub color: niri_config::Color,
-    pub hover_color: niri_config::Color,
-    pub glyph_color: niri_config::Color,
+    pub kind: GridOverlayChipKind,
+}
+
+/// Pick label text for the 1-based index: 1-9, then A1-A9, B1-B9, ...
+pub fn pick_label_text(index: usize) -> String {
+    if index < 9 {
+        (index + 1).to_string()
+    } else {
+        let j = index - 9;
+        let letter = (b'A' + (j / 9) as u8) as char;
+        format!("{}{}", letter, j % 9 + 1)
+    }
 }

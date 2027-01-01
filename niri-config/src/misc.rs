@@ -555,7 +555,15 @@ pub struct GridOverview {
     pub close_button_hover_color: Color,
     /// Color of the "x" glyph inside the close button.
     pub close_button_glyph_color: Color,
+    /// Whether pick labels and keyboard picking are enabled.
+    pub pick_labels_enabled: bool,
+    /// Whether to draw pick label chips (keyboard picking still works when off).
+    pub pick_labels_show: bool,
+    pub pick_labels_mode: PickLabelsMode,
+    /// Activate the picked window right away instead of only selecting it.
+    pub pick_labels_direct_activate: bool,
 }
+
 
 /// How the focus ring goes from one grid cell to another.
 ///
@@ -569,6 +577,16 @@ pub enum GridFocusRingTransition {
     Grow,
     /// One ring slides from the old cell to the new one.
     Slide,
+}
+
+/// How pick labels map keys to previews.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PickLabelsMode {
+    /// 1-9, then A1-A9, B1-B9, ...
+    #[default]
+    Sequential,
+    /// Keys placed by keyboard geometry.
+    Spatial,
 }
 
 /// Moving the mouse moves the grid focus to the cell under the pointer.
@@ -708,6 +726,10 @@ impl Default for GridOverview {
             close_button_color: Color::from_rgba8_unpremul(0x29, 0x29, 0x2e, 0xeb),
             close_button_hover_color: Color::from_rgba8_unpremul(0xf2, 0x4d, 0x47, 0xf2),
             close_button_glyph_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0xfa),
+            pick_labels_enabled: false,
+            pick_labels_show: true,
+            pick_labels_mode: PickLabelsMode::Sequential,
+            pick_labels_direct_activate: false,
         }
     }
 }
@@ -867,7 +889,16 @@ pub struct GridOverviewPart {
     pub close_button_hover_color: Option<Color>,
     #[knuffel(child)]
     pub close_button_glyph_color: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub pick_labels_enabled: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub pick_labels_show: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub pick_labels_mode: Option<PickLabelsMode>,
+    #[knuffel(child, unwrap(argument))]
+    pub pick_labels_direct_activate: Option<bool>,
 }
+
 
 impl MergeWith<GridOverviewPart> for GridOverview {
     fn merge_with(&mut self, part: &GridOverviewPart) {
@@ -919,6 +950,18 @@ impl MergeWith<GridOverviewPart> for GridOverview {
             close_button_hover_color,
             close_button_glyph_color
         );
+        if let Some(pick_labels_enabled) = part.pick_labels_enabled {
+            self.pick_labels_enabled = pick_labels_enabled;
+        }
+        if let Some(pick_labels_show) = part.pick_labels_show {
+            self.pick_labels_show = pick_labels_show;
+        }
+        if let Some(pick_labels_mode) = part.pick_labels_mode {
+            self.pick_labels_mode = pick_labels_mode;
+        }
+        if let Some(pick_labels_direct_activate) = part.pick_labels_direct_activate {
+            self.pick_labels_direct_activate = pick_labels_direct_activate;
+        }
     }
 }
 

@@ -6882,6 +6882,46 @@ impl<W: LayoutElement> Layout<W> {
         mon.grid_close_button_at(pos)
     }
 
+    /// Pick labels and their windows for the grid overview on `output`, in reading order.
+    pub fn grid_pick_labels_for_output(&self, output: &Output) -> Vec<(String, W::Id)> {
+        self.monitor_for_output(output)
+            .map(|mon| {
+                mon.grid_pick_labels()
+                    .into_iter()
+                    .map(|(text, id, _rect)| (text, id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Pick a window by pick label. With `activate`, closes the overview and activates it;
+    /// otherwise just moves the grid focus to its cell.
+    pub fn pick_grid_label_window(&mut self, id: &W::Id, activate: bool) -> bool {
+        if activate {
+            return self.confirm_grid_selection_for_window(id);
+        }
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return false;
+        };
+        for (idx, mon) in monitors.iter_mut().enumerate() {
+            for ws in &mut mon.workspaces {
+                if ws.is_grid_overview_open()
+                    && ws.has_window(id)
+                    && ws.set_grid_focus_for_window(id)
+                {
+                    *active_monitor_idx = idx;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn grid_focused_window_id(&self) -> Option<W::Id> {
         self.active_workspace()
             .and_then(|ws| ws.grid_focused_window_id())

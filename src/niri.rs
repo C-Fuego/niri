@@ -530,6 +530,7 @@ pub struct Niri {
     pub config_error_notification: ConfigErrorNotification,
     pub hotkey_overlay: HotkeyOverlay,
     pub grid_overlay_ui: GridOverlayUi,
+    pub pick_label_prefix: RefCell<Option<(char, std::time::Instant)>>,
     pub exit_confirm_dialog: ExitConfirmDialog,
     #[cfg(feature = "dbus")]
     pub global_shortcuts_portal_binds: GlobalShortcutsPortalBinds,
@@ -4584,6 +4585,7 @@ impl Niri {
             config_error_notification,
             hotkey_overlay,
             grid_overlay_ui: GridOverlayUi::new(),
+            pick_label_prefix: RefCell::new(None),
             exit_confirm_dialog,
             #[cfg(feature = "dbus")]
             global_shortcuts_portal_binds: global_shortcuts,
@@ -7532,7 +7534,7 @@ impl Niri {
                     self.output_under(pos)
                         .and_then(|(o, p)| (o == output).then_some(p))
                 });
-                let chips = mon.grid_close_button_chips(pointer_in_output);
+                let chips = mon.grid_overlay_chips(pointer_in_output);
                 if let Some(elem) = self.grid_overlay_ui.render(ctx.renderer, output, &chips) {
                     push(OutputRenderElements::UniversalTexture(elem));
                 }

@@ -1,4 +1,4 @@
-//! Overlay chips (close buttons, later pick labels) drawn on top of the grid overview.
+//! Overlay chips (close buttons and pick labels) drawn on top of the grid overview.
 //!
 //! Chips are rendered into a single cairo image and turned into one cached texture element, so
 //! adding them needs no per-cell render element plumbing.
@@ -8,17 +8,19 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use pangocairo::cairo::{self, ImageSurface};
+use pangocairo::pango::FontDescription;
 use smithay::backend::renderer::element::Kind;
 use smithay::output::{Output, WeakOutput};
 use smithay::reexports::gbm::Format as Fourcc;
 use smithay::utils::{Logical, Point, Transform};
 
 use crate::backend::tty_renderer::TtyOffscreen;
-use crate::layout::grid_overview::GridCloseButtonChip;
+use crate::layout::grid_overview::{GridOverlayChip, GridOverlayChipKind};
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::texture::{
     TextureBuffer, TextureRenderElement, UniversalTextureRenderElement,
 };
+use crate::utils::to_physical_precise_round;
 
 pub struct GridOverlayUi {
     cache: RefCell<HashMap<WeakOutput, Cached>>,
@@ -41,7 +43,7 @@ impl GridOverlayUi {
         &self,
         renderer: &mut R,
         output: &Output,
-        chips: &[GridCloseButtonChip],
+        chips: &[GridOverlayChip],
     ) -> Option<UniversalTextureRenderElement> {
         if chips.is_empty() {
             return None;
@@ -102,7 +104,12 @@ impl GridOverlayUi {
     }
 }
 
-fn signature(chips: &[GridCloseButtonChip], scale: f64) -> u64 {
+fn hash_color(h: &mut impl Hasher, col: niri_config::Color) {
+    let [r, g, b, a] = col.to_array_unpremul();
+    [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()].hash(h);
+}
+
+fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scale.to_bits().hash(&mut h);
     chips.len().hash(&mut h);
@@ -112,18 +119,49 @@ fn signature(chips: &[GridCloseButtonChip], scale: f64) -> u64 {
         q(c.rect.loc.y).hash(&mut h);
         q(c.rect.size.w).hash(&mut h);
         q(c.rect.size.h).hash(&mut h);
-        c.hovered.hash(&mut h);
-        for col in [c.color, c.hover_color, c.glyph_color] {
-            let [r, g, b, a] = col.to_array_unpremul();
-            [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()].hash(&mut h);
+        match &c.kind {
+            GridOverlayChipKind::CloseButton {
+                hovered,
+                color,
+                hover_color,
+                glyph_color,
+            } => {
+                0u8.hash(&mut h);
+                hovered.hash(&mut h);
+                hash_color(&mut h, *color);
+                hash_color(&mut h, *hover_color);
+                hash_color(&mut h, *glyph_color);
+            }
+            GridOverlayChipKind::PickLabel {
+                text,
+                bg,
+                fg,
+                font_size,
+            } => {
+                1u8.hash(&mut h);
+                text.hash(&mut h);
+                hash_color(&mut h, *bg);
+                hash_color(&mut h, *fg);
+                font_size.to_bits().hash(&mut h);
+            }
         }
     }
     h.finish()
 }
 
+fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.).min(h / 2.).max(0.);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.);
+    cr.arc(x + w - r, y + h - r, r, 0., std::f64::consts::FRAC_PI_2);
+    cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(x + r, y + r, r, std::f64::consts::PI, 3. * std::f64::consts::FRAC_PI_2);
+    cr.close_path();
+}
+
 fn render_chips<R: NiriRenderer>(
     renderer: &mut R,
-    chips: &[GridCloseButtonChip],
+    chips: &[GridOverlayChip],
     scale: f64,
 ) -> anyhow::Result<(TextureBuffer<TtyOffscreen>, Point<f64, Logical>)> {
     let mut min_x = f64::INFINITY;
@@ -154,28 +192,66 @@ fn render_chips<R: NiriRenderer>(
     cr.set_antialias(cairo::Antialias::Best);
 
     for c in chips {
-        let cx = (c.rect.loc.x + c.rect.size.w / 2.) * scale - f64::from(px0);
-        let cy = (c.rect.loc.y + c.rect.size.h / 2.) * scale - f64::from(py0);
-        let r = c.rect.size.w * scale / 2.;
+        match &c.kind {
+            GridOverlayChipKind::CloseButton {
+                hovered,
+                color,
+                hover_color,
+                glyph_color,
+            } => {
+                let cx = (c.rect.loc.x + c.rect.size.w / 2.) * scale - f64::from(px0);
+                let cy = (c.rect.loc.y + c.rect.size.h / 2.) * scale - f64::from(py0);
+                let r = c.rect.size.w * scale / 2.;
 
-        let fill = if c.hovered { c.hover_color } else { c.color };
-        let [fr, fg, fb, fa] = fill.to_array_unpremul();
-        cr.set_source_rgba(fr as f64, fg as f64, fb as f64, fa as f64);
-        cr.new_sub_path();
-        cr.arc(cx, cy, r, 0., 2. * std::f64::consts::PI);
-        cr.fill()?;
+                let fill = if *hovered { *hover_color } else { *color };
+                let [fr, fg, fb, fa] = fill.to_array_unpremul();
+                cr.set_source_rgba(fr as f64, fg as f64, fb as f64, fa as f64);
+                cr.new_sub_path();
+                cr.arc(cx, cy, r, 0., 2. * std::f64::consts::PI);
+                cr.fill()?;
 
-        let [gr, gg, gb, ga] = c.glyph_color.to_array_unpremul();
-        cr.set_source_rgba(gr as f64, gg as f64, gb as f64, ga as f64);
-        cr.set_line_width((c.rect.size.w * scale * 0.085).max(1.));
-        cr.set_line_cap(cairo::LineCap::Round);
-        let d = r * 0.32;
-        cr.move_to(cx - d, cy - d);
-        cr.line_to(cx + d, cy + d);
-        cr.stroke()?;
-        cr.move_to(cx + d, cy - d);
-        cr.line_to(cx - d, cy + d);
-        cr.stroke()?;
+                let [gr, gg, gb, ga] = glyph_color.to_array_unpremul();
+                cr.set_source_rgba(gr as f64, gg as f64, gb as f64, ga as f64);
+                cr.set_line_width((c.rect.size.w * scale * 0.085).max(1.));
+                cr.set_line_cap(cairo::LineCap::Round);
+                let d = r * 0.32;
+                cr.move_to(cx - d, cy - d);
+                cr.line_to(cx + d, cy + d);
+                cr.stroke()?;
+                cr.move_to(cx + d, cy - d);
+                cr.line_to(cx - d, cy + d);
+                cr.stroke()?;
+            }
+            GridOverlayChipKind::PickLabel {
+                text,
+                bg,
+                fg,
+                font_size,
+            } => {
+                let x = c.rect.loc.x * scale - f64::from(px0);
+                let y = c.rect.loc.y * scale - f64::from(py0);
+                let w = c.rect.size.w * scale;
+                let h = c.rect.size.h * scale;
+
+                rounded_rect(&cr, x, y, w, h, h * 0.28);
+                let [br, bgc, bb, ba] = bg.to_array_unpremul();
+                cr.set_source_rgba(br as f64, bgc as f64, bb as f64, ba as f64);
+                cr.fill()?;
+
+                let mut font = FontDescription::from_string(&format!("sans {font_size}px"));
+                font.set_absolute_size(to_physical_precise_round::<f64>(scale, font.size()));
+                let layout = pangocairo::functions::create_layout(&cr);
+                layout.context().set_round_glyph_positions(false);
+                layout.set_font_description(Some(&font));
+                layout.set_text(text);
+                let (tw, th) = layout.pixel_size();
+
+                let [fr, fgc, fb, fa] = fg.to_array_unpremul();
+                cr.set_source_rgba(fr as f64, fgc as f64, fb as f64, fa as f64);
+                cr.move_to(x + (w - f64::from(tw)) / 2., y + (h - f64::from(th)) / 2.);
+                pangocairo::functions::show_layout(&cr, &layout);
+            }
+        }
     }
 
     drop(cr);

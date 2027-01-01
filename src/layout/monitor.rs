@@ -1618,29 +1618,76 @@ impl<W: LayoutElement> Monitor<W> {
         items
     }
 
-    /// Close button chips for visible grid previews, with hover computed from `pointer`.
-    pub fn grid_close_button_chips(
+    /// Grid previews in approximate visual reading order, with their pick labels.
+    pub fn grid_pick_labels(&self) -> Vec<(String, W::Id, Rectangle<f64, Logical>)> {
+        let mut items = self.grid_overlay_items();
+        items.sort_by(|a, b| {
+            a.1.loc
+                .y
+                .total_cmp(&b.1.loc.y)
+                .then_with(|| a.1.loc.x.total_cmp(&b.1.loc.x))
+        });
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, rect))| (super::grid_overview::pick_label_text(i), id, rect))
+            .collect()
+    }
+
+    /// All overlay chips (close buttons and pick labels) for this monitor.
+    pub fn grid_overlay_chips(
         &self,
         pointer: Option<Point<f64, Logical>>,
-    ) -> Vec<super::grid_overview::GridCloseButtonChip> {
+    ) -> Vec<super::grid_overview::GridOverlayChip> {
+        use super::grid_overview::{GridOverlayChip, GridOverlayChipKind};
+
         let cfg = &self.options.grid_overview;
-        if !cfg.close_button_enabled {
-            return Vec::new();
-        }
         let mut chips = Vec::new();
-        for (_id, preview) in self.grid_overlay_items() {
-            let Some(rect) = super::grid_overview::close_button_rect(preview, cfg) else {
-                continue;
-            };
-            let hovered = pointer.is_some_and(|p| rect.contains(p));
-            chips.push(super::grid_overview::GridCloseButtonChip {
-                rect,
-                hovered,
-                color: cfg.close_button_color,
-                hover_color: cfg.close_button_hover_color,
-                glyph_color: cfg.close_button_glyph_color,
-            });
+
+        if cfg.close_button_enabled {
+            for (_id, preview) in self.grid_overlay_items() {
+                let Some(rect) = super::grid_overview::close_button_rect(preview, cfg) else {
+                    continue;
+                };
+                let hovered = pointer.is_some_and(|p| rect.contains(p));
+                chips.push(GridOverlayChip {
+                    rect,
+                    kind: GridOverlayChipKind::CloseButton {
+                        hovered,
+                        color: cfg.close_button_color,
+                        hover_color: cfg.close_button_hover_color,
+                        glyph_color: cfg.close_button_glyph_color,
+                    },
+                });
+            }
         }
+
+        if cfg.pick_labels_enabled && cfg.pick_labels_show {
+            let font_size = cfg.close_button_size.max(8.);
+            for (text, _id, preview) in self.grid_pick_labels() {
+                if preview.size.w < font_size * 4. || preview.size.h < font_size * 4. {
+                    continue;
+                }
+                let chars = text.chars().count() as f64;
+                let chip_h = font_size * 1.35;
+                let chip_w = font_size * (1.6 + 0.62 * chars);
+                let pad = 4.;
+                let loc = Point::from((
+                    preview.loc.x + preview.size.w - pad - chip_w,
+                    preview.loc.y + pad,
+                ));
+                chips.push(GridOverlayChip {
+                    rect: Rectangle::new(loc, Size::from((chip_w, chip_h))),
+                    kind: GridOverlayChipKind::PickLabel {
+                        text,
+                        bg: cfg.close_button_color,
+                        fg: cfg.close_button_glyph_color,
+                        font_size,
+                    },
+                });
+            }
+        }
+
         chips
     }
 

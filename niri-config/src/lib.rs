@@ -2709,6 +2709,10 @@ mod tests {
                     b: 1.0,
                     a: 0.98039216,
                 },
+                pick_labels_enabled: false,
+                pick_labels_show: true,
+                pick_labels_mode: Sequential,
+                pick_labels_direct_activate: false,
             },
             magnifier: Magnifier {
                 off: false,
