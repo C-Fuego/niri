@@ -1,0 +1,196 @@
+//! Overlay chips (close buttons, later pick labels) drawn on top of the grid overview.
+//!
+//! Chips are rendered into a single cairo image and turned into one cached texture element, so
+//! adding them needs no per-cell render element plumbing.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+use pangocairo::cairo::{self, ImageSurface};
+use smithay::backend::renderer::element::Kind;
+use smithay::output::{Output, WeakOutput};
+use smithay::reexports::gbm::Format as Fourcc;
+use smithay::utils::{Logical, Point, Transform};
+
+use crate::backend::tty_renderer::TtyOffscreen;
+use crate::layout::grid_overview::GridCloseButtonChip;
+use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::texture::{
+    TextureBuffer, TextureRenderElement, UniversalTextureRenderElement,
+};
+
+pub struct GridOverlayUi {
+    cache: RefCell<HashMap<WeakOutput, Cached>>,
+}
+
+struct Cached {
+    sig: u64,
+    buffer: Option<TextureBuffer<TtyOffscreen>>,
+    location: Point<f64, Logical>,
+}
+
+impl GridOverlayUi {
+    pub fn new() -> Self {
+        Self {
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn render<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        chips: &[GridCloseButtonChip],
+    ) -> Option<UniversalTextureRenderElement> {
+        if chips.is_empty() {
+            return None;
+        }
+
+        let scale = output.current_scale().fractional_scale();
+        let sig = signature(chips, scale);
+
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.retain(|o, _| o.is_alive());
+            if let Some(cached) = cache.get(&output.downgrade()) {
+                if cached.sig == sig {
+                    if let Some(buffer) = &cached.buffer {
+                        let elem = TextureRenderElement::from_texture_buffer(
+                            buffer.clone(),
+                            cached.location,
+                            1.0,
+                            None,
+                            None,
+                            Kind::Unspecified,
+                        );
+                        return Some(UniversalTextureRenderElement(elem));
+                    }
+                }
+            }
+        }
+
+        let (buffer, location) = match render_chips(renderer, chips, scale) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!("failed to render grid overlay: {err:?}");
+                return None;
+            }
+        };
+
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.insert(
+                output.downgrade(),
+                Cached {
+                    sig,
+                    buffer: Some(buffer.clone()),
+                    location,
+                },
+            );
+        }
+
+        let elem = TextureRenderElement::from_texture_buffer(
+            buffer,
+            location,
+            1.0,
+            None,
+            None,
+            Kind::Unspecified,
+        );
+        Some(UniversalTextureRenderElement(elem))
+    }
+}
+
+fn signature(chips: &[GridCloseButtonChip], scale: f64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    scale.to_bits().hash(&mut h);
+    chips.len().hash(&mut h);
+    let q = |v: f64| (v * 16.).round() as i64;
+    for c in chips {
+        q(c.rect.loc.x).hash(&mut h);
+        q(c.rect.loc.y).hash(&mut h);
+        q(c.rect.size.w).hash(&mut h);
+        q(c.rect.size.h).hash(&mut h);
+        c.hovered.hash(&mut h);
+        for col in [c.color, c.hover_color, c.glyph_color] {
+            let [r, g, b, a] = col.to_array_unpremul();
+            [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()].hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn render_chips<R: NiriRenderer>(
+    renderer: &mut R,
+    chips: &[GridCloseButtonChip],
+    scale: f64,
+) -> anyhow::Result<(TextureBuffer<TtyOffscreen>, Point<f64, Logical>)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for c in chips {
+        min_x = min_x.min(c.rect.loc.x);
+        min_y = min_y.min(c.rect.loc.y);
+        max_x = max_x.max(c.rect.loc.x + c.rect.size.w);
+        max_y = max_y.max(c.rect.loc.y + c.rect.size.h);
+    }
+    // 1px margin for antialiasing.
+    min_x -= 1.;
+    min_y -= 1.;
+    max_x += 1.;
+    max_y += 1.;
+
+    let px0 = (min_x * scale).floor() as i32;
+    let py0 = (min_y * scale).floor() as i32;
+    let px1 = (max_x * scale).ceil() as i32;
+    let py1 = (max_y * scale).ceil() as i32;
+    let width = (px1 - px0).max(1);
+    let height = (py1 - py0).max(1);
+
+    let surface = ImageSurface::create(cairo::Format::ARgb32, width, height)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.set_antialias(cairo::Antialias::Best);
+
+    for c in chips {
+        let cx = (c.rect.loc.x + c.rect.size.w / 2.) * scale - f64::from(px0);
+        let cy = (c.rect.loc.y + c.rect.size.h / 2.) * scale - f64::from(py0);
+        let r = c.rect.size.w * scale / 2.;
+
+        let fill = if c.hovered { c.hover_color } else { c.color };
+        let [fr, fg, fb, fa] = fill.to_array_unpremul();
+        cr.set_source_rgba(fr as f64, fg as f64, fb as f64, fa as f64);
+        cr.new_sub_path();
+        cr.arc(cx, cy, r, 0., 2. * std::f64::consts::PI);
+        cr.fill()?;
+
+        let [gr, gg, gb, ga] = c.glyph_color.to_array_unpremul();
+        cr.set_source_rgba(gr as f64, gg as f64, gb as f64, ga as f64);
+        cr.set_line_width((c.rect.size.w * scale * 0.085).max(1.));
+        cr.set_line_cap(cairo::LineCap::Round);
+        let d = r * 0.32;
+        cr.move_to(cx - d, cy - d);
+        cr.line_to(cx + d, cy + d);
+        cr.stroke()?;
+        cr.move_to(cx + d, cy - d);
+        cr.line_to(cx - d, cy + d);
+        cr.stroke()?;
+    }
+
+    drop(cr);
+    let data = surface.take_data()?;
+    let buffer = TextureBuffer::from_memory(
+        renderer,
+        &data,
+        Fourcc::Argb8888,
+        (width, height),
+        false,
+        scale,
+        Transform::Normal,
+        Vec::new(),
+    )?;
+    let buffer = buffer.map_texture(R::wrap_texture);
+    let location = Point::from((f64::from(px0) / scale, f64::from(py0) / scale));
+    Ok((buffer, location))
+}

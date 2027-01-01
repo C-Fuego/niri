@@ -6872,6 +6872,16 @@ impl<W: LayoutElement> Layout<W> {
         self.set_grid_overview_open_in_scope(false)
     }
 
+    /// The grid window whose close button contains `pos` (logical coords within `output`).
+    pub fn grid_close_button_at_pos(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Option<W::Id> {
+        let mon = self.monitor_for_output(output)?;
+        mon.grid_close_button_at(pos)
+    }
+
     pub fn grid_focused_window_id(&self) -> Option<W::Id> {
         self.active_workspace()
             .and_then(|ws| ws.grid_focused_window_id())

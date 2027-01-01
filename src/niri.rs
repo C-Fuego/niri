@@ -211,6 +211,7 @@ use crate::screencasting::Screencasting;
 use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
+use crate::ui::grid_overlay::GridOverlayUi;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::pick_color_ui::{clamp_to_output, PickColorUi, Region as PickColorRegion};
 use crate::ui::screen_transition::{self, ScreenTransition};
@@ -528,6 +529,7 @@ pub struct Niri {
     pub pick_color_ui: PickColorUi,
     pub config_error_notification: ConfigErrorNotification,
     pub hotkey_overlay: HotkeyOverlay,
+    pub grid_overlay_ui: GridOverlayUi,
     pub exit_confirm_dialog: ExitConfirmDialog,
     #[cfg(feature = "dbus")]
     pub global_shortcuts_portal_binds: GlobalShortcutsPortalBinds,
@@ -4581,6 +4583,7 @@ impl Niri {
             pick_color_ui: PickColorUi::new(),
             config_error_notification,
             hotkey_overlay,
+            grid_overlay_ui: GridOverlayUi::new(),
             exit_confirm_dialog,
             #[cfg(feature = "dbus")]
             global_shortcuts_portal_binds: global_shortcuts,
@@ -7521,6 +7524,21 @@ impl Niri {
             }};
         }
 
+        // Grid close buttons (and later pick labels), drawn above the windows.
+        macro_rules! push_grid_overlay {
+            () => {{
+                let pointer_in_output = self.seat.get_pointer().and_then(|p| {
+                    let pos = p.current_location();
+                    self.output_under(pos)
+                        .and_then(|(o, p)| (o == output).then_some(p))
+                });
+                let chips = mon.grid_close_button_chips(pointer_in_output);
+                if let Some(elem) = self.grid_overlay_ui.render(ctx.renderer, output, &chips) {
+                    push(OutputRenderElements::UniversalTexture(elem));
+                }
+            }};
+        }
+
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
@@ -7528,6 +7546,8 @@ impl Niri {
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
+
+            push_grid_overlay!();
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 
@@ -7569,6 +7589,8 @@ impl Niri {
                 push_popups_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                 push_popups_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
             }
+
+            push_grid_overlay!();
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 

@@ -1600,6 +1600,66 @@ impl<W: LayoutElement> Monitor<W> {
         Some(([r, g, b], alpha))
     }
 
+    /// Every visible grid overview entry, as (window id, preview rect in monitor logical coords).
+    pub fn grid_overlay_items(&self) -> Vec<(W::Id, Rectangle<f64, Logical>)> {
+        let mut items = Vec::new();
+        for (ws, geo) in self.workspaces_with_render_geo() {
+            let Some(go) = &ws.grid_overview else {
+                continue;
+            };
+            if !go.open && !go.is_animation() {
+                continue;
+            }
+            for (item, info) in &go.layout.entries {
+                let loc = geo.loc + info.target_pos;
+                items.push((item.window_id().clone(), Rectangle::new(loc, info.target_size)));
+            }
+        }
+        items
+    }
+
+    /// Close button chips for visible grid previews, with hover computed from `pointer`.
+    pub fn grid_close_button_chips(
+        &self,
+        pointer: Option<Point<f64, Logical>>,
+    ) -> Vec<super::grid_overview::GridCloseButtonChip> {
+        let cfg = &self.options.grid_overview;
+        if !cfg.close_button_enabled {
+            return Vec::new();
+        }
+        let mut chips = Vec::new();
+        for (_id, preview) in self.grid_overlay_items() {
+            let Some(rect) = super::grid_overview::close_button_rect(preview, cfg) else {
+                continue;
+            };
+            let hovered = pointer.is_some_and(|p| rect.contains(p));
+            chips.push(super::grid_overview::GridCloseButtonChip {
+                rect,
+                hovered,
+                color: cfg.close_button_color,
+                hover_color: cfg.close_button_hover_color,
+                glyph_color: cfg.close_button_glyph_color,
+            });
+        }
+        chips
+    }
+
+    /// The grid window whose close button contains `pos` (monitor logical coords).
+    pub fn grid_close_button_at(&self, pos: Point<f64, Logical>) -> Option<W::Id> {
+        let cfg = &self.options.grid_overview;
+        if !cfg.close_button_enabled {
+            return None;
+        }
+        for (id, preview) in self.grid_overlay_items() {
+            if let Some(rect) = super::grid_overview::close_button_rect(preview, cfg) {
+                if rect.contains(pos) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn set_overview_progress(&mut self, progress: Option<&super::OverviewProgress>) {
         let prev_render_idx = self.workspace_render_idx();
         self.overview_progress = progress.map(OverviewProgress::from);

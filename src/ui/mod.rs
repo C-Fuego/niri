@@ -1,6 +1,7 @@
 pub mod config_error_notification;
 pub mod exit_confirm_dialog;
 pub mod hotkey_overlay;
+pub mod grid_overlay;
 #[cfg(feature = "xdp-gnome-screencast")]
 pub(crate) mod i18n;
 pub mod mru;

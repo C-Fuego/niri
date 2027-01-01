@@ -4042,6 +4042,28 @@ impl State {
                 }
             }
 
+            // Close buttons in the grid overview take precedence over clicking/dragging a preview.
+            if button == Some(MouseButton::Left)
+                && !pointer.is_grabbed()
+                && self.niri.layout.is_grid_overview_open()
+            {
+                let location = pointer.current_location();
+                if let Some((output, pos)) = self.niri.output_under(location) {
+                    if let Some(window) = self.niri.layout.grid_close_button_at_pos(output, pos) {
+                        let mapped = self
+                            .niri
+                            .layout
+                            .windows()
+                            .find_map(|(_, mapped)| (mapped.window == window).then_some(mapped));
+                        if let Some(mapped) = mapped {
+                            mapped.toplevel().send_close();
+                        }
+                        self.niri.suppressed_buttons.insert(button_code);
+                        return;
+                    }
+                }
+            }
+
             if let Some(mapped) = self.niri.window_under_cursor() {
                 let window = mapped.window.clone();
 

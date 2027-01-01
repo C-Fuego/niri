@@ -2688,6 +2688,27 @@ mod tests {
                     dim: 0.4,
                 },
                 backdrop: None,
+                close_button_enabled: false,
+                close_button_size: 18.0,
+                close_button_inset: 0.0,
+                close_button_color: Color {
+                    r: 0.16078432,
+                    g: 0.16078432,
+                    b: 0.18039216,
+                    a: 0.92156863,
+                },
+                close_button_hover_color: Color {
+                    r: 0.9490196,
+                    g: 0.3019608,
+                    b: 0.2784314,
+                    a: 0.9490196,
+                },
+                close_button_glyph_color: Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.98039216,
+                },
             },
             magnifier: Magnifier {
                 off: false,

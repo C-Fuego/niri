@@ -543,6 +543,18 @@ pub struct GridOverview {
     pub minimized_highlight: GridMinimizedHighlight,
     /// Optional wallpaper dim behind the grid overview.
     pub backdrop: Option<GridBackdrop>,
+    /// Whether to draw a close button on grid overview previews.
+    pub close_button_enabled: bool,
+    /// Close button diameter in logical pixels, clamped to at least 8.
+    pub close_button_size: f64,
+    /// Extra inset applied to the close button position, in logical pixels.
+    pub close_button_inset: f64,
+    /// Idle fill color of the close button.
+    pub close_button_color: Color,
+    /// Fill color of the close button while hovered.
+    pub close_button_hover_color: Color,
+    /// Color of the "x" glyph inside the close button.
+    pub close_button_glyph_color: Color,
 }
 
 /// How the focus ring goes from one grid cell to another.
@@ -690,6 +702,12 @@ impl Default for GridOverview {
             default_mod_action: true,
             minimized_highlight: GridMinimizedHighlight::default(),
             backdrop: None,
+            close_button_enabled: false,
+            close_button_size: 18.,
+            close_button_inset: 0.,
+            close_button_color: Color::from_rgba8_unpremul(0x29, 0x29, 0x2e, 0xeb),
+            close_button_hover_color: Color::from_rgba8_unpremul(0xf2, 0x4d, 0x47, 0xf2),
+            close_button_glyph_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0xfa),
         }
     }
 }
@@ -837,6 +855,18 @@ pub struct GridOverviewPart {
     pub minimized_highlight: Option<GridMinimizedHighlightPart>,
     #[knuffel(child)]
     pub backdrop: Option<GridBackdropPart>,
+    #[knuffel(child, unwrap(argument))]
+    pub close_button_enabled: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub close_button_size: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub close_button_inset: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child)]
+    pub close_button_color: Option<Color>,
+    #[knuffel(child)]
+    pub close_button_hover_color: Option<Color>,
+    #[knuffel(child)]
+    pub close_button_glyph_color: Option<Color>,
 }
 
 impl MergeWith<GridOverviewPart> for GridOverview {
@@ -874,6 +904,21 @@ impl MergeWith<GridOverviewPart> for GridOverview {
             bd.merge_with(backdrop);
             self.backdrop = Some(bd);
         }
+        if let Some(close_button_enabled) = part.close_button_enabled {
+            self.close_button_enabled = close_button_enabled;
+        }
+        if let Some(close_button_size) = &part.close_button_size {
+            self.close_button_size = close_button_size.0;
+        }
+        if let Some(close_button_inset) = &part.close_button_inset {
+            self.close_button_inset = close_button_inset.0;
+        }
+        merge_clone!(
+            (self, part),
+            close_button_color,
+            close_button_hover_color,
+            close_button_glyph_color
+        );
     }
 }
 

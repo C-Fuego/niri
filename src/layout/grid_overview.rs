@@ -2036,3 +2036,34 @@ impl GridEntryInfo {
             && self.same_scale_target(other)
     }
 }
+
+
+/// The close button rectangle for a grid preview, in monitor logical coordinates.
+///
+/// Like hymission: a square centered on the preview's top-left corner, shifted inward by
+/// `close_button_inset`. Skipped when the preview is smaller than four button sizes.
+pub fn close_button_rect(
+    preview: Rectangle<f64, Logical>,
+    config: &niri_config::GridOverview,
+) -> Option<Rectangle<f64, Logical>> {
+    if !config.close_button_enabled {
+        return None;
+    }
+    let size = config.close_button_size.max(8.);
+    if preview.size.w < size * 4. || preview.size.h < size * 4. {
+        return None;
+    }
+    let offset = size * 0.5 + config.close_button_inset.max(0.);
+    let loc = preview.loc - Point::from((offset, offset));
+    Some(Rectangle::new(loc, Size::from((size, size))))
+}
+
+/// One close button chip handed to the overlay renderer.
+#[derive(Debug, Clone)]
+pub struct GridCloseButtonChip {
+    pub rect: Rectangle<f64, Logical>,
+    pub hovered: bool,
+    pub color: niri_config::Color,
+    pub hover_color: niri_config::Color,
+    pub glyph_color: niri_config::Color,
+}
