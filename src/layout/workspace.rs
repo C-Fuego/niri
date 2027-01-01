@@ -2236,6 +2236,19 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    /// Applies the `open-maximized-on-empty-workspace` rule: it is only in effect
+    /// while the whole workspace holds exactly one window.
+    pub fn update_single_window_full_width(&mut self) {
+        let single_with_rule = {
+            let mut windows = self.windows();
+            match (windows.next(), windows.next()) {
+                (Some(w), None) => w.rules().open_maximized_on_empty_workspace == Some(true),
+                _ => false,
+            }
+        };
+        self.scrolling.update_single_window_full_width(single_with_rule);
+    }
+
     pub fn add_tile_to_column(
         &mut self,
         col_idx: usize,
@@ -2250,6 +2263,8 @@ impl<W: LayoutElement> Workspace<W> {
         if activate {
             self.floating_is_active = FloatingActive::No;
         }
+
+        self.update_single_window_full_width();
     }
 
     pub fn add_column(
@@ -2267,6 +2282,8 @@ impl<W: LayoutElement> Workspace<W> {
         if activate {
             self.floating_is_active = FloatingActive::No;
         }
+
+        self.update_single_window_full_width();
     }
 
     fn update_focus_floating_tiling_after_removing(&mut self, removed_from_floating: bool) {
@@ -2307,6 +2324,8 @@ impl<W: LayoutElement> Workspace<W> {
 
         self.update_focus_floating_tiling_after_removing(from_floating);
 
+        self.update_single_window_full_width();
+
         removed
     }
 
@@ -2328,6 +2347,8 @@ impl<W: LayoutElement> Workspace<W> {
                 tile.window().output_leave(output);
             }
         }
+
+        self.update_single_window_full_width();
 
         self.update_focus_floating_tiling_after_removing(from_floating);
 

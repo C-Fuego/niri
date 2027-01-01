@@ -208,6 +208,10 @@ pub struct Column<W: LayoutElement> {
     /// Whether this column is full-width.
     is_full_width: bool,
 
+    /// Whether the full-width was applied automatically because this column holds the
+    /// only window in its workspace (`open-maximized-on-empty-workspace` window rule).
+    full_width_auto: bool,
+
     /// Whether this column is going to be fullscreen.
     ///
     /// This is the compositor-side fullscreen state, so it changes immediately upon
@@ -3683,6 +3687,33 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         cancel_resize_for_column(&mut self.interactive_resize, col);
     }
 
+    /// Keeps the `open-maximized-on-empty-workspace` invariant: when `single` is
+    /// true (the workspace holds exactly one window), that column is full-width;
+    /// otherwise any column we maximized automatically is restored to its width.
+    pub fn update_single_window_full_width(&mut self, single: bool) {
+        if single && self.columns.len() == 1 && self.columns[0].tiles.len() == 1 {
+            let col = &mut self.columns[0];
+            if !col.is_full_width {
+                col.is_full_width = true;
+                col.update_tile_sizes(true);
+            }
+            col.full_width_auto = true;
+            self.data[0].update(col);
+        } else {
+            for idx in 0..self.columns.len() {
+                let col = &mut self.columns[idx];
+                if col.full_width_auto {
+                    col.full_width_auto = false;
+                    if col.is_full_width {
+                        col.is_full_width = false;
+                        col.update_tile_sizes(true);
+                    }
+                    self.data[idx].update(col);
+                }
+            }
+        }
+    }
+
     pub fn toggle_full_width(&mut self) {
         if self.columns.is_empty() {
             return;
@@ -5153,6 +5184,7 @@ impl<W: LayoutElement> Column<W> {
             width,
             preset_width_idx,
             is_full_width,
+            full_width_auto: false,
             is_pending_maximized: false,
             is_pending_fullscreen: false,
             display_mode,
@@ -6236,6 +6268,7 @@ impl<W: LayoutElement> Column<W> {
     }
 
     fn toggle_full_width(&mut self) {
+        self.full_width_auto = false;
         if self.is_pending_maximized {
             // Treat it as unmaximize.
             self.is_pending_maximized = false;
@@ -6293,6 +6326,7 @@ impl<W: LayoutElement> Column<W> {
         self.width = width;
         self.preset_width_idx = None;
         self.is_full_width = false;
+        self.full_width_auto = false;
         self.is_pending_maximized = false;
         self.update_tile_sizes(animate);
     }
