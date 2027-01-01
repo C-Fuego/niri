@@ -1165,6 +1165,9 @@ impl<W: LayoutElement> Layout<W> {
 
                 let (ws_idx, _) = mon.resolve_add_window_target(target);
                 let ws = &mon.workspaces[ws_idx];
+                let is_full_width = is_full_width
+                    || (window.rules().open_maximized_on_empty_workspace == Some(true)
+                        && !ws.has_windows());
                 let scrolling_width = ws.resolve_scrolling_width(&window, width);
 
                 mon.add_window(
@@ -1249,6 +1252,9 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 };
                 let ws = &mut workspaces[ws_idx];
+                let is_full_width = is_full_width
+                    || (window.rules().open_maximized_on_empty_workspace == Some(true)
+                        && !ws.has_windows());
 
                 let scrolling_width = ws.resolve_scrolling_width(&window, width);
 

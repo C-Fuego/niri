@@ -64,6 +64,9 @@ pub struct ResolvedWindowRules {
     /// Whether the window should open maximized to edges (true maximized).
     pub open_maximized_to_edges: Option<bool>,
 
+    /// Whether the window should open full-width when its workspace is empty.
+    pub open_maximized_on_empty_workspace: Option<bool>,
+
     /// Whether the window should open fullscreen.
     pub open_fullscreen: Option<bool>,
 
@@ -273,6 +276,10 @@ impl ResolvedWindowRules {
 
                 if let Some(x) = rule.open_maximized_to_edges {
                     resolved.open_maximized_to_edges = Some(x);
+                }
+
+                if let Some(x) = rule.open_maximized_on_empty_workspace {
+                    resolved.open_maximized_on_empty_workspace = Some(x);
                 }
 
                 if let Some(x) = rule.open_fullscreen {

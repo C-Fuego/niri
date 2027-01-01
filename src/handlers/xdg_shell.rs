@@ -1224,7 +1224,7 @@ impl State {
         let mut floating_width = None;
         let mut height = None;
         let mut floating_height = None;
-        let is_full_width = rules.open_maximized.unwrap_or(false);
+        let mut is_full_width = rules.open_maximized.unwrap_or(false);
         let is_floating = rules.compute_open_floating(toplevel);
 
         // Tell the surface the preferred size and bounds for its likely output.
@@ -1239,6 +1239,11 @@ impl State {
 
         let mut is_pending_maximized = false;
         if let Some(ws) = ws {
+            // First window on an empty workspace opens full-width when the rule asks for it.
+            if rules.open_maximized_on_empty_workspace == Some(true) && !ws.has_windows() {
+                is_full_width = true;
+            }
+
             // Set a fullscreen and maximized state based on window request and window rule.
             is_pending_maximized = (*wants_maximized && rules.open_maximized_to_edges.is_none())
                 || rules.open_maximized_to_edges == Some(true);

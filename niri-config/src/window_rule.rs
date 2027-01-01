@@ -29,6 +29,9 @@ pub struct WindowRule {
     pub open_maximized: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub open_maximized_to_edges: Option<bool>,
+    /// Open full-width when the target workspace is empty (i.e. first window there).
+    #[knuffel(child, unwrap(argument))]
+    pub open_maximized_on_empty_workspace: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub open_fullscreen: Option<bool>,
     #[knuffel(child, unwrap(argument))]

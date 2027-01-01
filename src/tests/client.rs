@@ -779,6 +779,8 @@ impl Window {
         let data = Arc::new(SyncData::default());
         self.surface.frame(&self.qh, data.clone());
         data
+    }
+
     pub fn set_min_size(&self, w: i32, h: i32) {
         self.xdg_toplevel.set_min_size(w, h);
     }
