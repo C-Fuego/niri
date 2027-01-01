@@ -83,6 +83,34 @@ impl OffscreenBuffer {
     where
         R::Error: Send + Sync + 'static,
     {
+        let geo = encompassing_geo(scale, elements.iter());
+        self.render_with_geometry(renderer, scale, geo, false, elements)
+    }
+
+    pub fn render_with_bounds<R: NiriCaptureRenderer>(
+        &self,
+        renderer: &mut R,
+        scale: Scale<f64>,
+        bounds: Rectangle<i32, Physical>,
+        elements: &[impl RenderElement<R>],
+    ) -> anyhow::Result<(OffscreenRenderElement, SyncPoint, OffscreenData)>
+    where
+        R::Error: Send + Sync + 'static,
+    {
+        self.render_with_geometry(renderer, scale, bounds, true, elements)
+    }
+
+    fn render_with_geometry<R: NiriCaptureRenderer>(
+        &self,
+        renderer: &mut R,
+        scale: Scale<f64>,
+        geo: Rectangle<i32, Physical>,
+        exact_size: bool,
+        elements: &[impl RenderElement<R>],
+    ) -> anyhow::Result<(OffscreenRenderElement, SyncPoint, OffscreenData)>
+    where
+        R::Error: Send + Sync + 'static,
+    {
         let _span = tracy_client::span!("OffscreenBuffer::render");
 
         let elements = Vec::from_iter(elements.iter().map(|ele| {

@@ -217,12 +217,6 @@ impl LayoutElement for TestWindow {
 
     fn set_floating(&mut self, _floating: bool) {}
 
-    fn set_minimized(&mut self, _minimized: bool) {}
-
-    fn is_minimized(&self) -> bool {
-        false
-    }
-
     fn is_blocking_minimize(&self) -> bool {
         false
     }

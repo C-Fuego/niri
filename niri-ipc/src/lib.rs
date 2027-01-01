@@ -1160,30 +1160,6 @@ pub enum Action {
     DebugToggleOpaqueRegions {},
     /// Toggle visualization of output damage.
     DebugToggleDamage {},
-    /// Minimize a window, taking it out of the layout.
-    MinimizeWindow {
-        /// Id of the window to minimize.
-        ///
-        /// If `None`, uses the focused window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: Option<u64>,
-    },
-    /// Restore a minimized window to its workspace and focus it.
-    UnminimizeWindow {
-        /// Id of the window to restore.
-        ///
-        /// If `None`, restores the most recently minimized window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: Option<u64>,
-    },
-    /// Minimize a window, or restore it if it is already minimized.
-    ToggleWindowMinimized {
-        /// Id of the window to minimize or restore.
-        ///
-        /// If `None`, uses the focused window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: Option<u64>,
-    },
     /// Toggle the touchpad on/off at runtime.
     ToggleTouchpad {},
     /// Move the focused window between the floating and the tiling layout.

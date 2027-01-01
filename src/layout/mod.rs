@@ -261,9 +261,6 @@ pub trait LayoutElement {
 
     fn is_urgent(&self) -> bool;
 
-    fn is_minimized(&self) -> bool;
-    fn set_minimized(&mut self, minimized: bool);
-
     /// Sets the xdg-toplevel suspended state hint on the window.
     ///
     /// Minimized windows are suspended so that clients stop rendering; the hint is lifted while
@@ -1478,96 +1475,6 @@ impl<W: LayoutElement> Layout<W> {
     /// Restores a minimized window, putting it back on its original workspace and activating it.
     ///
     /// Returns the output the window was restored to, if any.
-    pub fn unminimize_window(&mut self, window: &W::Id) -> Option<&Output> {
-        let idx = self
-            .minimized
-            .iter()
-            .position(|min| min.tile.window().id() == window)?;
-
-        let MinimizedTile {
-            mut tile,
-            width,
-            is_full_width,
-            is_floating,
-            workspace_id,
-        } = self.minimized.remove(idx);
-
-        tile.window_mut().set_minimized(false);
-
-        match &mut self.monitor_set {
-            MonitorSet::Normal {
-                monitors,
-                active_monitor_idx,
-                ..
-            } => {
-                // Restore to the original workspace if it's still around, otherwise to the active
-                // monitor.
-                let (mon_idx, target) = match monitors
-                    .iter()
-                    .position(|mon| mon.workspaces.iter().any(|ws| ws.id() == workspace_id))
-                {
-                    Some(mon_idx) => (
-                        mon_idx,
-                        MonitorAddWindowTarget::Workspace {
-                            id: workspace_id,
-                            column_idx: None,
-                        },
-                    ),
-                    None => (*active_monitor_idx, MonitorAddWindowTarget::Auto),
-                };
-
-                let mon = &mut monitors[mon_idx];
-                mon.add_tile(
-                    tile,
-                    target,
-                    ActivateWindow::Yes,
-                    true,
-                    width,
-                    is_full_width,
-                    is_floating,
-                    None,
-                );
-
-                *active_monitor_idx = mon_idx;
-                Some(&monitors[mon_idx].output)
-            }
-            MonitorSet::NoOutputs { workspaces } => {
-                let ws_idx = workspaces
-                    .iter()
-                    .position(|ws| ws.id() == workspace_id)
-                    .unwrap_or(0);
-
-                if workspaces.is_empty() {
-                    workspaces.push(Workspace::new_no_outputs(
-                        self.clock.clone(),
-                        self.options.clone(),
-                    ));
-                }
-
-                workspaces[ws_idx].add_tile(
-                    tile,
-                    WorkspaceAddWindowTarget::Auto,
-                    ActivateWindow::Yes,
-                    width,
-                    is_full_width,
-                    is_floating,
-                    None,
-                );
-
-                None
-            }
-        }
-    }
-
-    /// Minimizes the window if it isn't minimized, restores it if it is.
-    pub fn toggle_window_minimized(&mut self, window: &W::Id) {
-        if self.is_minimized(window) {
-            self.unminimize_window(window);
-        } else {
-            self.minimize_window(window);
-        }
-    }
-
     pub fn descendants_added(&mut self, id: &W::Id) -> bool {
         for ws in self.workspaces_mut() {
             if ws.descendants_added(id) {
@@ -1975,7 +1882,7 @@ impl<W: LayoutElement> Layout<W> {
         //
         // Note that focus-follows-mouse goes through activate_window_without_raising() instead,
         // which deliberately does not restore: a minimized window is never under the pointer.
-        self.unminimize_window(window);
+        self.unminimize_window(window, false);
 
         let MonitorSet::Normal {
             monitors,
@@ -6531,6 +6438,7 @@ impl<W: LayoutElement> Layout<W> {
         R::Error: Send + Sync + 'static,
         TileRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Layout::start_close_animation_for_window");
 

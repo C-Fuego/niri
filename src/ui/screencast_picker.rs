@@ -847,7 +847,7 @@ mod enabled {
             }
 
             let scale = output.current_scale().fractional_scale();
-            let mut ctx = ctx.as_gles();
+            let mut ctx = ctx.as_gles().expect("screencast picker requires a GLES renderer");
             let mut elements = Vec::new();
             self.render_contents(niri, output, ctx.r(), 1., &mut |element| {
                 elements.push(element)
@@ -935,8 +935,11 @@ mod enabled {
             });
             if stale {
                 cache.remove(&cache_key);
+                let Some(gles) = ctx.renderer.as_gles_renderer() else {
+                    return;
+                };
                 match render_panel(
-                    ctx.renderer.as_gles_renderer(),
+                    gles,
                     output,
                     state,
                     &palette,
@@ -1027,8 +1030,11 @@ mod enabled {
                 let key = WindowPreviewCacheKey { scale, items };
                 let mut cache = self.window_previews.borrow_mut();
                 if cache.should_refresh(key, self.clock.now_unadjusted()) {
+                    let Some(gles) = ctx.renderer.as_gles_renderer() else {
+                        return;
+                    };
                     let mut preview_ctx = RenderCtx {
-                        renderer: ctx.renderer.as_gles_renderer(),
+                        renderer: gles,
                         target: RenderTarget::Screencast,
                         intent: RenderIntent::PickerPreview,
                         xray: ctx.xray,

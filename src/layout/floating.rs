@@ -6,6 +6,7 @@ use niri_config::utils::MergeWith as _;
 use niri_config::{PresetSize, RelativeTo};
 use niri_ipc::{PositionChange, SizeChange, WindowLayout};
 use smithay::backend::renderer::element::RenderElement;
+use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 
 use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
@@ -600,14 +601,19 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
 
-    pub fn start_close_animation_for_window_at(
+    pub fn start_close_animation_for_window_at<R: NiriCaptureRenderer>(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         id: &W::Id,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
-    ) {
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
         let Some(snapshot) = self
             .tiles_with_render_positions_mut(false)
             .find(|(tile, _)| tile.window().id() == id)
@@ -1164,17 +1170,6 @@ impl<W: LayoutElement> FloatingSpace<W> {
     {
         let scale = Scale::from(self.scale);
 
-        // Draw the closing windows on top of the other windows.
-        //
-        // FIXME: I guess this should rather preserve the stacking order when the window is closed.
-        if layer.is_normal() {
-            for closing in self.closing_windows.iter().rev() {
-                if let Some(elem) = closing.render(ctx.r(), view_rect, scale) {
-                    push(elem.into());
-                }
-            }
-        }
-
         let active = self.active_window_id.clone();
         for (tile, tile_pos) in self.tiles_with_render_positions() {
             // Skip tiles belonging to a different render layer, and minimized tiles.
@@ -1207,8 +1202,10 @@ impl<W: LayoutElement> FloatingSpace<W> {
     ) {
         let scale = Scale::from(self.scale);
         for closing in self.closing_windows.iter().rev() {
-            if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
-                push(elem.into());
+            if let Some(gles_ctx) = ctx.as_gles() {
+                if let Some(elem) = closing.render(gles_ctx, view_rect, scale) {
+                    push(elem.into());
+                }
             }
         }
     }

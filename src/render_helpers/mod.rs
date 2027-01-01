@@ -93,6 +93,7 @@ impl<'a, R: AsGlesRenderer + AsVulkanRenderer> RenderCtx<'a, R> {
         Some(RenderCtx {
             renderer: self.renderer.as_vulkan_renderer()?,
             target: self.target,
+            intent: self.intent,
             xray: self.xray,
         })
     }

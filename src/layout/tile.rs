@@ -1503,7 +1503,12 @@ impl<W: LayoutElement> Tile<W> {
         xray_pos: XrayPos,
         focus_ring: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
-    ) {
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
         self.render_with_alpha_animations(ctx, location, xray_pos, focus_ring, true, push);
     }
 
@@ -1514,7 +1519,12 @@ impl<W: LayoutElement> Tile<W> {
         xray_pos: XrayPos,
         focus_ring: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
-    ) {
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
         self.render_with_alpha_animations(ctx, location, xray_pos, focus_ring, false, push);
     }
 
@@ -1591,13 +1601,12 @@ impl<W: LayoutElement> Tile<W> {
                     let offset = elem.offset();
                     let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
 
-                        self.window().set_offscreen_data(Some(data));
-                        push(elem.into());
-                        pushed = true;
-                    }
-                    Err(err) => {
-                        warn!("error rendering tile to offscreen for alpha animation: {err:?}");
-                    }
+                    self.window().set_offscreen_data(Some(data));
+                    push(elem.into());
+                    pushed = true;
+                }
+                Err(err) => {
+                    warn!("error rendering tile to offscreen for alpha animation: {err:?}");
                 }
             }
         }

@@ -62,7 +62,6 @@ use crate::layout::scrolling::ScrollDirection;
 use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, KeyboardFocus, Niri, PointContents, PointerVisibility, State};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
-use crate::ui::minimized_strip;
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
 use crate::utils::{center, get_monotonic_time, with_toplevel_role, CastSessionId, ResizeEdge};
@@ -1154,6 +1153,8 @@ impl State {
                             show_pointer,
                             send_notification,
                             path,
+                            None,
+                            None,
                         ) {
                             warn!("error taking screenshot: {err:?}");
                         }
@@ -1194,6 +1195,8 @@ impl State {
                             show_pointer,
                             send_notification,
                             path,
+                            None,
+                            None,
                         ) {
                             warn!("error taking screenshot: {err:?}");
                         }
@@ -1218,6 +1221,8 @@ impl State {
                             show_pointer,
                             send_notification,
                             path,
+                            None,
+                            None,
                         ) {
                             warn!("error taking screenshot: {err:?}");
                         }
@@ -2851,7 +2856,7 @@ impl State {
                     .last()
                     .map(|m| m.window.clone());
                 if let Some(window) = window {
-                    self.niri.layout.unminimize_window(&window);
+                    self.niri.layout.unminimize_window(&window, false);
                     self.niri.layout.activate_window(&window);
                     // FIXME: granular
                     self.niri.queue_redraw_all();
@@ -2861,7 +2866,7 @@ impl State {
                 let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
                 let window = window.map(|(_, m)| m.window.clone());
                 if let Some(window) = window {
-                    self.niri.layout.unminimize_window(&window);
+                    self.niri.layout.unminimize_window(&window, false);
                     self.niri.layout.activate_window(&window);
                     // FIXME: granular
                     self.niri.queue_redraw_all();

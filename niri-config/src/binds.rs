@@ -528,15 +528,6 @@ pub enum Action {
     MoveWorkspaceToMonitorUp,
     MoveWorkspaceToMonitorPrevious,
     MoveWorkspaceToMonitorNext,
-    MinimizeWindow,
-    #[knuffel(skip)]
-    MinimizeWindowById(u64),
-    UnminimizeWindow,
-    #[knuffel(skip)]
-    UnminimizeWindowById(u64),
-    ToggleWindowMinimized,
-    #[knuffel(skip)]
-    ToggleWindowMinimizedById(u64),
     ToggleWindowFloating,
     #[knuffel(skip)]
     ToggleWindowFloatingById(u64),

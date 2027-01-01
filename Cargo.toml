@@ -132,7 +132,7 @@ features = [
 
 [patch.crates-io]
 # libdisplay-info 0.4.0 needs the CTA SVR field conversion for native 0.4.
-libdisplay-info = { path = "../libdisplay-info-0.4.0" }
+libdisplay-info = { path = "vendor/libdisplay-info-0.4.0" }
 
 [dev-dependencies]
 approx = "0.5.1"

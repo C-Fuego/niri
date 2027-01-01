@@ -778,24 +778,6 @@ impl XdgShellHandler for State {
         }
     }
 
-    fn minimize_request(&mut self, toplevel: ToplevelSurface) {
-        // We advertise the minimize wm capability, so handle the client's request for real.
-        //
-        // No configure is required in response to set_minimized, but minimizing sends one anyway
-        // for the suspended state.
-        if let Some((mapped, _)) = self
-            .niri
-            .layout
-            .find_window_and_output(toplevel.wl_surface())
-        {
-            let window = mapped.window.clone();
-            self.minimize_window(&window);
-        }
-
-        // For unmapped windows the request is ignored: the initial map decides the window's state
-        // via the open-minimized window rule instead.
-    }
-
     fn unfullscreen_request(&mut self, toplevel: ToplevelSurface) {
         if let Some((mapped, _)) = self
             .niri
@@ -934,11 +916,7 @@ impl XdgShellHandler for State {
         }
 
         let window = mapped.window.clone();
-
-        if self.niri.layout.minimize_window(&window) {
-            // The minimized window may have had focus.
-            self.niri.queue_redraw_all();
-        }
+        self.minimize_window(&window);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {

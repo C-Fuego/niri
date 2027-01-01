@@ -3384,7 +3384,12 @@ impl<W: LayoutElement> Workspace<W> {
         xray_pos: XrayPos,
         focus_ring: bool,
         push: &mut dyn FnMut(WorkspaceRenderElement<R>),
-    ) {
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
         if !self.tiles_above_floating() {
             return;
         }
@@ -3461,7 +3466,12 @@ impl<W: LayoutElement> Workspace<W> {
         focus_ring: bool,
         is_active_workspace: bool,
         render_pass: GridRenderPass,
-    ) {
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
         let scale = self.scale.fractional_scale();
         let overview_zoom = base_xray_pos.zoom;
         let mindbg = std::env::var_os("NIRI_MINDBG").is_some();
@@ -3971,19 +3981,22 @@ impl<W: LayoutElement> Workspace<W> {
             GridRenderPass::All | GridRenderPass::NonFocused
         ) {
             let view_rect = Rectangle::new(Point::from((0., 0.)), self.view_size);
-            if self.is_floating_visible() {
-                for closing in self.floating.closing_windows() {
-                    if let Some(elem) = closing.render(ctx.as_gles(), view_rect, Scale::from(scale))
-                    {
-                        let elem: FloatingSpaceRenderElement<R> = elem.into();
-                        push(elem.into());
+            if let Some(mut gles_ctx) = ctx.as_gles() {
+                if self.is_floating_visible() {
+                    for closing in self.floating.closing_windows() {
+                        if let Some(elem) =
+                            closing.render(gles_ctx.r(), view_rect, Scale::from(scale))
+                        {
+                            let elem: FloatingSpaceRenderElement<R> = elem.into();
+                            push(elem.into());
+                        }
                     }
                 }
-            }
-            for closing in self.scrolling.closing_windows() {
-                if let Some(elem) = closing.render(ctx.as_gles(), view_rect, Scale::from(scale)) {
-                    let elem: ScrollingSpaceRenderElement<R> = elem.into();
-                    push(elem.into());
+                for closing in self.scrolling.closing_windows() {
+                    if let Some(elem) = closing.render(gles_ctx.r(), view_rect, Scale::from(scale)) {
+                        let elem: ScrollingSpaceRenderElement<R> = elem.into();
+                        push(elem.into());
+                    }
                 }
             }
         }
@@ -4070,7 +4083,12 @@ impl<W: LayoutElement> Workspace<W> {
         renderer: &mut R,
         window: &W::Id,
         blocker: TransactionBlocker,
-    ) {
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+    {
         let grid_target = {
             let go = self.grid_overview.as_ref().filter(|go| go.open);
             go.and_then(|go| {

@@ -553,7 +553,6 @@ impl Niri {
         CastRenderElement<R>: RenderElement<R>,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render_for_screen_cast");

@@ -32,6 +32,7 @@ use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::element::utils::{
     select_dmabuf_feedback, CropRenderElement, Relocate, RelocateRenderElement,
     RescaleRenderElement,
@@ -85,7 +86,8 @@ use smithay::utils::{
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::color::management::{
     get_surface_description, ColorManagementState, ColorManagementSurfaceCachedState, Feature,
-    ImageDescription, Primaries as CmPrimaries, PrimariesOption as CmPrimariesOption, RenderIntent,
+    ImageDescription, Primaries as CmPrimaries, PrimariesOption as CmPrimariesOption,
+    RenderIntent as CmRenderIntent,
     TransferFunction as CmTransferFunction,
 };
 use smithay::wayland::commit_timing::{
@@ -209,7 +211,6 @@ use crate::screencasting::Screencasting;
 use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
-use crate::ui::minimized_strip::{self, MinimizedStripRenderElement};
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::pick_color_ui::{clamp_to_output, PickColorUi, Region as PickColorRegion};
 use crate::ui::screen_transition::{self, ScreenTransition};
@@ -3386,7 +3387,10 @@ impl State {
         self.niri.layout.set_window_minimized(window, true);
 
         if !transaction.is_last() {
-            transaction.register_deadline_timer(&self.niri.event_loop);
+            transaction.register_deadline_timer(
+                &self.niri.event_loop,
+                &self.niri.display_handle,
+            );
         }
 
         if was_active {
@@ -3748,6 +3752,9 @@ impl Niri {
         #[cfg(not(feature = "xdp-gnome-screencast"))]
         {
             false
+        }
+    }
+
     /// For fullscreen HDR passthrough: if `output` is showing a fullscreen window whose surface
     /// carries an HDR (PQ / BT.2020) image description, returns that description. The TTY backend
     /// uses this to decide whether to signal HDR on the connector in auto mode, and which metadata
@@ -4190,7 +4197,7 @@ impl Niri {
                 Feature::WindowsScrgb,
                 Feature::WindowsBt2100,
             ],
-            [RenderIntent::Perceptual],
+            [CmRenderIntent::Perceptual],
             |_client| true,
         );
         let activation_state = XdgActivationState::new::<State>(&display_handle);
@@ -4577,7 +4584,6 @@ impl Niri {
             global_shortcuts_portal_binds: global_shortcuts,
 
             window_mru_ui,
-            minimized_strip_buffers: RefCell::new(HashMap::new()),
             pending_mru_commit: None,
 
             #[cfg(feature = "xdp-gnome-screencast")]
@@ -6261,6 +6267,21 @@ impl Niri {
     }
 
     /// Schedules an immediate redraw if one is not already scheduled.
+    pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
+        let _span = tracy_client::span!("Niri::redraw_queued_outputs");
+
+        while let Some((output, _)) = self.output_state.iter().find(|(_, state)| {
+            matches!(
+                state.redraw_state,
+                RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+            )
+        }) {
+            trace!("redrawing output");
+            let output = output.clone();
+            self.redraw(backend, &output);
+        }
+    }
+
     pub fn queue_redraw(&mut self, output: &Output) {
         #[cfg(feature = "xdp-gnome-screencast")]
         let picker_host = self.screen_cast_picker.preview_host_for_source(output);
@@ -6975,7 +6996,6 @@ impl Niri {
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let mut elements = Vec::new();
@@ -7127,7 +7147,6 @@ impl Niri {
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render");
@@ -7145,7 +7164,7 @@ impl Niri {
         #[cfg(feature = "xdp-gnome-screencast")]
         if rendering_output && self.screen_cast_picker.is_visible() {
             if let Some(gles) = ctx.as_gles() {
-                self.refresh_screen_cast_picker_display_previews(gles, output);
+                self.refresh_screen_cast_picker_display_previews(gles.renderer, output);
             }
         }
 
@@ -7201,7 +7220,6 @@ impl Niri {
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let state = self.output_state.get(output).unwrap();
@@ -7350,8 +7368,7 @@ impl Niri {
                 self.screenshot_ui
                     .render_output(output, ctx.target, &mut |elem| ui_elements.push(elem));
 
-                let renderer = ctx.renderer.as_gles_renderer();
-
+                if let Some(renderer) = ctx.renderer.as_gles_renderer() {
                 let res = render_to_texture(
                     renderer,
                     size,
@@ -7362,23 +7379,27 @@ impl Niri {
                 );
 
                 if let Ok((texture, _sync)) = res {
-                    let tex_buffer = TextureBuffer::from_texture(
-                        renderer,
-                        texture,
-                        scale,
-                        transform,
-                        Vec::new(),
-                    );
-                    let tex_elem =
-                        PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
-                            tex_buffer,
-                            (0., 0.),
-                            1.,
-                            None,
-                            None,
-                            Kind::Unspecified,
-                        ));
-                    push(OutputRenderElements::Texture(tex_elem));
+                    if let Some(texture) = texture.into_gles() {
+                        let tex_buffer = TextureBuffer::from_texture(
+                            renderer,
+                            texture,
+                            scale,
+                            transform,
+                            Vec::new(),
+                        );
+                        let tex_elem = PrimaryGpuTextureRenderElement(
+                            TextureRenderElement::from_texture_buffer(
+                                tex_buffer,
+                                (0., 0.),
+                                1.,
+                                None,
+                                None,
+                                Kind::Unspecified,
+                            ),
+                        );
+                        push(OutputRenderElements::Texture(tex_elem));
+                    }
+                }
                 }
             } else {
                 self.screenshot_ui
@@ -7409,10 +7430,6 @@ impl Niri {
         // Then, the Alt-Tab switcher.
         self.window_mru_ui
             .render_output(self, output, ctx.r(), &mut |elem| push(elem.into()));
-
-        // Then the minimized-window strip, below the Alt-Tab switcher but above the layout, since
-        // it's a persistent overlay rather than a modal one.
-        minimized_strip::render_output(self, output, ctx.r(), &mut |elem| push(elem.into()));
 
         // Don't draw the focus ring on the workspaces while interactively moving above those
         // workspaces, since the interactively-moved window already has a focus ring.
@@ -8859,7 +8876,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render_for_screencopy_with_damage");
@@ -8946,7 +8962,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render_for_screencopy");
@@ -9061,7 +9076,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
         let Some(mode) = output.current_mode() else {
@@ -9631,7 +9645,6 @@ impl Niri {
         Some(pixels.to_vec())
     }
 
-    pub fn capture_screenshots<'a>(
     pub fn capture_screenshots<'a, R: NiriCaptureRenderer>(
         &'a self,
         renderer: &'a mut R,
@@ -9640,7 +9653,6 @@ impl Niri {
         PointerRenderElements<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
         R::Error: Send + Sync + 'static,
@@ -9746,15 +9758,15 @@ impl Niri {
         WindowMruUiRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
     {
-    ) -> anyhow::Result<()> {
-        self.screenshot_with_reply(
+        self.screenshot_with_replies(
             renderer,
             output,
             write_to_disk,
             include_pointer,
             send_notification,
             path,
-            None,
+            ipc_reply,
+            path_reply,
         )
     }
 
@@ -9780,9 +9792,9 @@ impl Niri {
         )
     }
 
-    pub fn screenshot_with_replies(
+    pub fn screenshot_with_replies<R: NiriCaptureRenderer>(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         output: &Output,
         write_to_disk: bool,
         include_pointer: bool,
@@ -9790,7 +9802,15 @@ impl Niri {
         path: Option<String>,
         ipc_reply: Option<ScreenshotReplySender>,
         path_reply: Option<ScreenshotPathReplySender>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<()>
+    where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        OutputRenderElements<R>: RenderElement<R>,
+        WindowMruUiRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+    {
         let _span = tracy_client::span!("Niri::screenshot");
 
         self.update_render_elements(Some(output));
@@ -9846,8 +9866,7 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         WindowScreenshotRenderElement<R>: RenderElement<R>,
     {
-    ) -> anyhow::Result<()> {
-        self.screenshot_window_with_reply(
+        self.screenshot_window_with_replies(
             renderer,
             output,
             mapped,
@@ -9855,7 +9874,8 @@ impl Niri {
             show_pointer,
             send_notification,
             path,
-            None,
+            ipc_reply,
+            path_reply,
         )
     }
 
@@ -9883,9 +9903,9 @@ impl Niri {
         )
     }
 
-    pub fn screenshot_window_with_replies(
+    pub fn screenshot_window_with_replies<R: NiriCaptureRenderer>(
         &self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         output: &Output,
         mapped: &Mapped,
         write_to_disk: bool,
@@ -9894,7 +9914,11 @@ impl Niri {
         path: Option<String>,
         ipc_reply: Option<ScreenshotReplySender>,
         path_reply: Option<ScreenshotPathReplySender>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<()>
+    where
+        R::Error: Send + Sync + 'static,
+        WindowScreenshotRenderElement<R>: RenderElement<R>,
+    {
         let target = RenderTarget::ScreenCapture;
         if target.should_hide(mapped.rules().block_out_from) {
             // We won't have any elements to render. Saving a fully transparent picture is odd.
@@ -10904,7 +10928,6 @@ impl Niri {
     ) where
         TileRenderElement<R>: RenderElement<R>,
         WindowMruUiRenderElement<R>: RenderElement<R>,
-        MinimizedStripRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
         R::Error: Send + Sync + 'static,
@@ -11234,7 +11257,7 @@ niri_render_elements! {
     PointerRenderElements<R> => {
         Wayland = BlendSurfaceRenderElement<R>,
         NamedPointer = MemoryRenderBufferRenderElement<R>,
-        RescaledWayland = RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
+        RescaledWayland = RescaleRenderElement<BlendSurfaceRenderElement<R>>,
         RescaledNamedPointer = RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
 }
@@ -11270,7 +11293,6 @@ niri_render_elements! {
         ScreenshotUi = ScreenshotUiRenderElement,
         ScreenCastPicker = ScreenCastPickerRenderElement<R>,
         WindowMruUi = WindowMruUiRenderElement<R>,
-        MinimizedStrip = MinimizedStripRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         UniversalTexture = UniversalTextureRenderElement,
