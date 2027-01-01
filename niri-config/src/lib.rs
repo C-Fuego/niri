@@ -2686,6 +2686,7 @@ mod tests {
                     corner_radius: None,
                     dim: 0.4,
                 },
+                backdrop: None,
             },
             magnifier: Magnifier {
                 off: false,
@@ -2796,6 +2797,7 @@ mod tests {
                         true,
                     ),
                     open_maximized_to_edges: None,
+                    open_maximized_on_empty_workspace: None,
                     open_fullscreen: Some(
                         false,
                     ),

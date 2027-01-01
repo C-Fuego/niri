@@ -478,6 +478,51 @@ impl MergeWith<OverviewPart> for Overview {
     }
 }
 
+/// A tint drawn over the wallpaper behind the grid overview, below the windows.
+///
+/// The tint fades in together with the overview open animation. Enable it by
+/// adding a `backdrop { ... }` block inside `grid-overview { ... }`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridBackdrop {
+    pub off: bool,
+    pub color: Color,
+    /// Final tint opacity, from 0 (no dim) to 1 (opaque), scaled by the open animation.
+    pub opacity: f64,
+}
+
+impl Default for GridBackdrop {
+    fn default() -> Self {
+        Self {
+            off: false,
+            color: Color::from_array_unpremul([0., 0., 0., 1.]),
+            opacity: 0.15,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct GridBackdropPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child)]
+    pub color: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub opacity: Option<FloatOrInt<0, 1>>,
+}
+
+impl MergeWith<GridBackdropPart> for GridBackdrop {
+    fn merge_with(&mut self, part: &GridBackdropPart) {
+        self.off |= part.off;
+        if part.on {
+            self.off = false;
+        }
+        merge_clone!((self, part), color);
+        merge!((self, part), opacity);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridOverview {
     pub gap: f64,
@@ -494,6 +539,8 @@ pub struct GridOverview {
     pub grid_all_monitors: bool,
     pub default_mod_action: bool,
     pub minimized_highlight: GridMinimizedHighlight,
+    /// Optional wallpaper dim behind the grid overview.
+    pub backdrop: Option<GridBackdrop>,
 }
 
 /// How the focus ring goes from one grid cell to another.
@@ -639,6 +686,7 @@ impl Default for GridOverview {
             grid_all_monitors: true,
             default_mod_action: true,
             minimized_highlight: GridMinimizedHighlight::default(),
+            backdrop: None,
         }
     }
 }
@@ -782,6 +830,8 @@ pub struct GridOverviewPart {
     pub default_mod_action: Option<bool>,
     #[knuffel(child)]
     pub minimized_highlight: Option<GridMinimizedHighlightPart>,
+    #[knuffel(child)]
+    pub backdrop: Option<GridBackdropPart>,
 }
 
 impl MergeWith<GridOverviewPart> for GridOverview {
@@ -811,6 +861,11 @@ impl MergeWith<GridOverviewPart> for GridOverview {
             self.default_mod_action = default_mod_action;
         }
         merge!((self, part), minimized_highlight);
+        if let Some(backdrop) = &part.backdrop {
+            let mut bd = self.backdrop.unwrap_or_default();
+            bd.merge_with(backdrop);
+            self.backdrop = Some(bd);
+        }
     }
 }
 

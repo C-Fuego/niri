@@ -1574,6 +1574,32 @@ impl<W: LayoutElement> Monitor<W> {
         compute_overview_zoom(&self.options, progress)
     }
 
+    /// The grid overview opening progress across this monitor's workspaces, 0 (closed) to 1.
+    pub fn grid_overview_progress(&self) -> f64 {
+        self.workspaces
+            .iter()
+            .filter_map(|ws| ws.grid_overview_progress())
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Backdrop tint (rgb, alpha) for the grid overview, if enabled and opening.
+    pub fn grid_backdrop_dim(&self) -> Option<([f32; 3], f32)> {
+        let bd = self.options.grid_overview.backdrop?;
+        if bd.off {
+            return None;
+        }
+        let progress = self.grid_overview_progress();
+        if progress <= 0.0 {
+            return None;
+        }
+        let alpha = (bd.opacity * progress).clamp(0.0, 1.0) as f32;
+        if alpha <= 0.0 {
+            return None;
+        }
+        let [r, g, b, _a] = bd.color.to_array_unpremul();
+        Some(([r, g, b], alpha))
+    }
+
     pub(super) fn set_overview_progress(&mut self, progress: Option<&super::OverviewProgress>) {
         let prev_render_idx = self.workspace_render_idx();
         self.overview_progress = progress.map(OverviewProgress::from);

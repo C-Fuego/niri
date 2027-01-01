@@ -633,6 +633,8 @@ pub struct OutputState {
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
+    /// Solid color buffer for the grid overview backdrop tint (wallpaper dim).
+    pub backdrop_dim: RefCell<SolidColorBuffer>,
     pub xray: Xray,
     pub lock_render_state: LockRenderState,
     pub lock_surface: Option<LockSurface>,
@@ -4884,6 +4886,7 @@ impl Niri {
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
+            backdrop_dim: RefCell::new(SolidColorBuffer::new(size, Color32F::from([0.0, 0.0, 0.0, 0.0]))),
             xray: Xray::new(),
             lock_render_state,
             lock_surface: None,
@@ -5030,6 +5033,7 @@ impl Niri {
 
         if let Some(state) = self.output_state.get_mut(output) {
             state.backdrop_buffer.resize(output_size);
+            state.backdrop_dim.borrow_mut().resize(output_size);
 
             state.lock_color_buffer.resize(output_size);
             if let Some(lock_surface) = &state.lock_surface {
@@ -7501,6 +7505,22 @@ impl Niri {
         push_popups_from_layer!(Layer::Overlay);
         push_normal_from_layer!(Layer::Overlay);
 
+        // Grid overview backdrop tint (wallpaper dim), drawn below the windows.
+        macro_rules! push_backdrop_dim {
+            () => {{
+                if let Some(([r, g, b], alpha)) = mon.grid_backdrop_dim() {
+                    let color = Color32F::from([r * alpha, g * alpha, b * alpha, alpha]);
+                    let size = state.backdrop_buffer.size();
+                    state.backdrop_dim.borrow_mut().update(size, color);
+                    let elem = {
+                        let buf = state.backdrop_dim.borrow();
+                        SolidColorRenderElement::from_buffer(&buf, (0., 0.), 1., Kind::Unspecified)
+                    };
+                    push(elem.into());
+                }
+            }};
+        }
+
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
@@ -7510,6 +7530,8 @@ impl Niri {
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
+
+            push_backdrop_dim!();
 
             // Draw only the background layer, matching fill_xray_elements(). The idea is that with
             // transparent fullscreen backdrop, the fullscreen window having or not having xray
@@ -7549,6 +7571,8 @@ impl Niri {
             }
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
+
+            push_backdrop_dim!();
 
             for (ws, geo) in mon.workspaces_with_render_geo() {
                 // The render element namespace. This will be set to the workspace index for
