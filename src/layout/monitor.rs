@@ -7,9 +7,7 @@ use niri_config::{CornerRadius, LayoutPart};
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement,
 };
-use smithay::backend::renderer::element::{Id, Kind, RenderElement};
-use smithay::backend::renderer::utils::CommitCounter;
-use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::element::RenderElement;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -1757,6 +1755,19 @@ impl<W: LayoutElement> Monitor<W> {
         chips
     }
 
+    /// Returns the strip band, card rects and band background color when the strip is visible.
+    pub fn workspace_strip_backdrop(
+        &self,
+    ) -> Option<(Rectangle<f64, Logical>, Vec<Rectangle<f64, Logical>>, niri_config::Color)> {
+        let cfg = &self.options.grid_overview;
+        if !cfg.only_active_workspace || !self.grid_overview_open {
+            return None;
+        }
+        let (band, cards) = self.workspace_strip_layout()?;
+        let rects = cards.into_iter().map(|(_, rect, _, _)| rect).collect();
+        Some((band, rects, cfg.workspace_strip_background_color))
+    }
+
     /// Computes the workspace strip band and card rects in monitor logical coords.
     fn workspace_strip_layout(
         &self,
@@ -1767,7 +1778,7 @@ impl<W: LayoutElement> Monitor<W> {
         let wa = self.working_area;
         let thickness = cfg.workspace_strip_thickness.max(48.);
         let gap = cfg.workspace_strip_gap.max(0.);
-        let pad = 10.;
+        let pad = 12.;
         let count = self.workspaces.len();
         if count == 0 {
             return None;
@@ -1793,7 +1804,7 @@ impl<W: LayoutElement> Monitor<W> {
 
         let aspect = (self.view_size.w / self.view_size.h.max(1.)).clamp(0.5, 3.0);
         let mut cards = Vec::with_capacity(count);
-        let card_gap = (gap * 0.5).max(8.);
+        let card_gap = (gap * 0.5).clamp(8., 24.);
 
         if is_horizontal {
             let card_h = (band.size.h - pad * 2.).max(24.);
@@ -2561,7 +2572,7 @@ impl<W: LayoutElement> Monitor<W> {
         if !cfg.only_active_workspace || !self.grid_overview_open {
             return;
         }
-        let Some((band, cards)) = self.workspace_strip_layout() else {
+        let Some((_band, cards)) = self.workspace_strip_layout() else {
             return;
         };
 
@@ -2598,19 +2609,6 @@ impl<W: LayoutElement> Monitor<W> {
             ws.render_floating(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
         }
 
-        // Band background last so it draws underneath the thumbnails pushed above.
-        let [r, g, b, a] = cfg.workspace_strip_background_color.to_array_unpremul();
-        let elem = SolidColorRenderElement::new(
-            Id::new(),
-            band,
-            CommitCounter::default(),
-            Color32F::from([r as f32, g as f32, b as f32, a as f32]),
-            Kind::Unspecified,
-        );
-        let elem = MonitorInnerRenderElement::from(elem);
-        let elem = OverviewRescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
-        let elem = RelocateRenderElement::from_element(elem, Point::from((0, 0)), Relocate::Relative);
-        push(elem);
     }
 
     pub fn render_workspace_shadows<R: NiriRenderer>(

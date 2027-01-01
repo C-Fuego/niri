@@ -274,23 +274,11 @@ fn render_chips<R: NiriRenderer>(
                 let w = c.rect.size.w * scale;
                 let h = c.rect.size.h * scale;
 
-                // Square cards like hymission, tinted on top of the workspace thumbnail.
+                // Square cards like hymission: no border, just a state tint over the thumbnail.
                 let [br, bgc, bb, ba] = bg.to_array_unpremul();
                 cr.set_source_rgba(br as f64, bgc as f64, bb as f64, ba as f64);
                 cr.rectangle(x, y, w, h);
                 cr.fill()?;
-
-                if *active {
-                    cr.set_source_rgba(0.24, 0.78, 1.0, 0.95);
-                    cr.set_line_width((2.0 * scale).max(1.5));
-                    cr.rectangle(x + 1., y + 1., (w - 2.).max(0.), (h - 2.).max(0.));
-                    cr.stroke()?;
-                } else if *hovered && !*empty {
-                    cr.set_source_rgba(1., 1., 1., 0.35);
-                    cr.set_line_width((1.0 * scale).max(1.0));
-                    cr.rectangle(x + 0.5, y + 0.5, (w - 1.).max(0.), (h - 1.).max(0.));
-                    cr.stroke()?;
-                }
             }
         }
     }

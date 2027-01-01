@@ -41,7 +41,7 @@ use smithay::backend::renderer::element::{
     default_primary_scanout_output_compare, Element, Id, Kind, PrimaryScanoutOutput, RenderElement,
     RenderElementStates,
 };
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
 use smithay::backend::renderer::Color32F;
 use smithay::desktop::utils::{
     bbox_from_surface_tree, output_update, send_dmabuf_feedback_surface_tree,
@@ -5564,6 +5564,59 @@ impl Niri {
 
         let is_overview_open = self.layout.is_overview_open();
 
+        // Workspace strip wallpaper + band background, drawn below the strip thumbnails.
+        macro_rules! push_strip_backdrop {
+            () => {{
+                if let Some((band, cards, bg)) = mon.workspace_strip_backdrop() {
+                    let output_scale = output.current_scale().fractional_scale();
+                    let view = mon.view_size();
+                    for card in cards {
+                        let thumb_scale = (card.size.w / view.w.max(1.))
+                            .min(card.size.h / view.h.max(1.));
+                        let off_x = card.loc.x + (card.size.w - view.w * thumb_scale) / 2.;
+                        let off_y = card.loc.y + (card.size.h - view.h * thumb_scale) / 2.;
+                        let loc_phys =
+                            Point::from((off_x, off_y)).to_physical_precise_round(output_scale);
+                        let card_phys = card.to_physical_precise_round(output_scale);
+                        self.render_layer_normal(
+                            ctx.r(),
+                            None,
+                            &layer_map,
+                            Layer::Background,
+                            XrayPos::default(),
+                            false,
+                            &mut |elem| {
+                                let elem = RescaleRenderElement::from_element(
+                                    elem,
+                                    Point::from((0, 0)),
+                                    thumb_scale,
+                                );
+                                let elem = RelocateRenderElement::from_element(
+                                    elem,
+                                    loc_phys,
+                                    Relocate::Relative,
+                                );
+                                if let Some(elem) =
+                                    CropRenderElement::from_element(elem, output_scale, card_phys)
+                                {
+                                    push(OutputRenderElements::RelocatedLayerSurface(elem));
+                                }
+                            },
+                        );
+                    }
+                    let [r, g, b, a] = bg.to_array_unpremul();
+                    let elem = SolidColorRenderElement::new(
+                        Id::new(),
+                        band,
+                        CommitCounter::default(),
+                        Color32F::from([r as f32, g as f32, b as f32, a as f32]),
+                        Kind::Unspecified,
+                    );
+                    push(OutputRenderElements::SolidColor(elem));
+                }
+            }};
+        }
+
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
@@ -7541,6 +7594,59 @@ impl Niri {
             }};
         }
 
+        // Workspace strip wallpaper + band background, drawn below the strip thumbnails.
+        macro_rules! push_strip_backdrop {
+            () => {{
+                if let Some((band, cards, bg)) = mon.workspace_strip_backdrop() {
+                    let output_scale = output.current_scale().fractional_scale();
+                    let view = mon.view_size();
+                    for card in cards {
+                        let thumb_scale = (card.size.w / view.w.max(1.))
+                            .min(card.size.h / view.h.max(1.));
+                        let off_x = card.loc.x + (card.size.w - view.w * thumb_scale) / 2.;
+                        let off_y = card.loc.y + (card.size.h - view.h * thumb_scale) / 2.;
+                        let loc_phys =
+                            Point::from((off_x, off_y)).to_physical_precise_round(output_scale);
+                        let card_phys = card.to_physical_precise_round(output_scale);
+                        self.render_layer_normal(
+                            ctx.r(),
+                            None,
+                            &layer_map,
+                            Layer::Background,
+                            XrayPos::default(),
+                            false,
+                            &mut |elem| {
+                                let elem = RescaleRenderElement::from_element(
+                                    elem,
+                                    Point::from((0, 0)),
+                                    thumb_scale,
+                                );
+                                let elem = RelocateRenderElement::from_element(
+                                    elem,
+                                    loc_phys,
+                                    Relocate::Relative,
+                                );
+                                if let Some(elem) =
+                                    CropRenderElement::from_element(elem, output_scale, card_phys)
+                                {
+                                    push(OutputRenderElements::RelocatedLayerSurface(elem));
+                                }
+                            },
+                        );
+                    }
+                    let [r, g, b, a] = bg.to_array_unpremul();
+                    let elem = SolidColorRenderElement::new(
+                        Id::new(),
+                        band,
+                        CommitCounter::default(),
+                        Color32F::from([r as f32, g as f32, b as f32, a as f32]),
+                        Kind::Unspecified,
+                    );
+                    push(OutputRenderElements::SolidColor(elem));
+                }
+            }};
+        }
+
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
@@ -7552,6 +7658,8 @@ impl Niri {
             push_grid_overlay!();
 
             mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()));
+
+            push_strip_backdrop!();
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 
@@ -7597,6 +7705,8 @@ impl Niri {
             push_grid_overlay!();
 
             mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()));
+
+            push_strip_backdrop!();
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 
