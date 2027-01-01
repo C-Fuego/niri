@@ -1601,7 +1601,7 @@ impl<W: LayoutElement> GridLayout<W> {
                     scale = kept_scale;
                     if prev.scale <= kept_scale && kept_scale <= prev.scale * SCALE_GROW_HYSTERESIS
                     {
-                        scale = prev.scale;
+                        scale = prev.scale.min(max_scale);
                     }
                 }
             }
@@ -1685,6 +1685,7 @@ impl<W: LayoutElement> GridLayout<W> {
             let mut choice = best;
             let mut kept_scale = false;
             if let Some((wrap, arrangement, scale)) = prev_choice {
+                let scale = scale.min(max_scale);
                 if let Some(&k) = results.iter().find(|r| {
                     r.0 == wrap && r.1 == arrangement && r.2 >= best.2 * KEEP_ARRANGEMENT_SCALE
                 }) {
