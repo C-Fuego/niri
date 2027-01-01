@@ -205,6 +205,15 @@ niri_render_elements! {
 pub type MonitorRenderElement<R> =
     RelocateRenderElement<OverviewRescaleRenderElement<MonitorInnerRenderElement<R>>>;
 
+/// How much to hide exclusive-zone layer surfaces (bars) while the workspace strip is shown.
+#[derive(Debug, Clone, Copy)]
+pub struct StripBarHide {
+    pub hiddenness: f64,
+    pub alpha: f32,
+    pub scale: f64,
+    pub offset: Point<f64, Logical>,
+}
+
 impl WorkspaceSwitch {
     pub fn current_idx(&self) -> f64 {
         match self {
@@ -1723,14 +1732,16 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
-        if cfg.only_active_workspace && self.grid_overview_open {
+        if self.workspace_strip_enabled() {
             if let Some((_band, cards)) = self.workspace_strip_layout() {
-                for (idx, rect, _label, empty) in cards {
-                    let active = idx == self.active_workspace_idx;
+                for (idx, rect, empty, is_new) in cards {
+                    let active = !is_new && idx == self.active_workspace_idx;
                     let hovered = pointer.is_some_and(|p| rect.contains(p));
                     // hymission draws the workspace thumbnail first and a state tint on top:
                     // hover tint wins, then active tint, with inactive tint usually transparent.
-                    let bg = if hovered {
+                    let bg = if is_new {
+                        cfg.workspace_strip_new_color
+                    } else if hovered {
                         cfg.workspace_strip_hover_tint_color
                     } else if active {
                         cfg.workspace_strip_active_tint_color
@@ -1746,6 +1757,7 @@ impl<W: LayoutElement> Monitor<W> {
                             active,
                             hovered,
                             empty,
+                            plus: is_new,
                         },
                     });
                 }
@@ -1755,23 +1767,80 @@ impl<W: LayoutElement> Monitor<W> {
         chips
     }
 
-    /// Returns the strip band, card rects and band background color when the strip is visible.
+    /// Whether the workspace strip should be shown right now.
+    pub fn workspace_strip_enabled(&self) -> bool {
+        let cfg = &self.options.grid_overview;
+        self.grid_overview_open && (cfg.only_active_workspace || cfg.workspace_strip_force_show)
+    }
+
+    /// Parameters for hiding bars while the workspace strip is shown, if enabled.
+    pub fn strip_bar_hide(&self) -> Option<StripBarHide> {
+        let cfg = &self.options.grid_overview;
+        if !cfg.hide_bar_when_strip {
+            return None;
+        }
+        if !(cfg.only_active_workspace || cfg.workspace_strip_force_show) {
+            return None;
+        }
+        // Use the animated progress so the bar slides back in during the closing animation,
+        // even though `grid_overview_open` is already false.
+        let hiddenness = self.grid_overview_progress().clamp(0., 1.);
+        if hiddenness <= 0.001 && !self.grid_overview_open {
+            return None;
+        }
+        let (alpha, scale) = if cfg.hide_bar_animation {
+            let alpha_end = cfg.hide_bar_animation_alpha_end.clamp(0., 1.);
+            let alpha = (1. + (alpha_end - 1.) * hiddenness) as f32;
+            let divisor = cfg.hide_bar_animation_scale_divisor.max(1.);
+            let scale = 1. - (1. - 1. / divisor) * hiddenness;
+            (alpha, scale)
+        } else if hiddenness > 0.001 {
+            (0., 1.)
+        } else {
+            (1., 1.)
+        };
+        let move_multiplier = if cfg.hide_bar_animation {
+            cfg.hide_bar_animation_move_multiplier.clamp(0., 2.)
+        } else {
+            0.
+        };
+        let shift = cfg.workspace_strip_thickness.max(48.) * hiddenness * move_multiplier;
+        let offset = match cfg.workspace_strip_anchor {
+            niri_config::WorkspaceStripAnchor::Left => Point::from((shift, 0.)),
+            niri_config::WorkspaceStripAnchor::Right => Point::from((-shift, 0.)),
+            niri_config::WorkspaceStripAnchor::Top => Point::from((0., shift)),
+        };
+        Some(StripBarHide {
+            hiddenness,
+            alpha,
+            scale,
+            offset,
+        })
+    }
+
+    /// Returns the strip band, non-new card rects and band background color when the strip is visible.
     pub fn workspace_strip_backdrop(
         &self,
     ) -> Option<(Rectangle<f64, Logical>, Vec<Rectangle<f64, Logical>>, niri_config::Color)> {
         let cfg = &self.options.grid_overview;
-        if !cfg.only_active_workspace || !self.grid_overview_open {
+        if !self.workspace_strip_enabled() {
             return None;
         }
         let (band, cards) = self.workspace_strip_layout()?;
-        let rects = cards.into_iter().map(|(_, rect, _, _)| rect).collect();
+        let rects = cards
+            .into_iter()
+            .filter(|(_, _, _, is_new)| !is_new)
+            .map(|(_, rect, _, _)| rect)
+            .collect();
         Some((band, rects, cfg.workspace_strip_background_color))
     }
 
     /// Computes the workspace strip band and card rects in monitor logical coords.
+    ///
+    /// Cards are `(workspace_idx, rect, empty, is_new_workspace_slot)`.
     fn workspace_strip_layout(
         &self,
-    ) -> Option<(Rectangle<f64, Logical>, Vec<(usize, Rectangle<f64, Logical>, String, bool)>)> {
+    ) -> Option<(Rectangle<f64, Logical>, Vec<(usize, Rectangle<f64, Logical>, bool, bool)>)> {
         use niri_config::WorkspaceStripAnchor;
 
         let cfg = &self.options.grid_overview;
@@ -1779,10 +1848,12 @@ impl<W: LayoutElement> Monitor<W> {
         let thickness = cfg.workspace_strip_thickness.max(48.);
         let gap = cfg.workspace_strip_gap.max(0.);
         let pad = 12.;
-        let count = self.workspaces.len();
-        if count == 0 {
+        let ws_count = self.workspaces.len();
+        if ws_count == 0 {
             return None;
         }
+        // hymission always appends a "+" slot for creating the next workspace.
+        let count = ws_count + 1;
 
         let (band, is_horizontal) = match cfg.workspace_strip_anchor {
             WorkspaceStripAnchor::Left => (
@@ -1813,14 +1884,12 @@ impl<W: LayoutElement> Monitor<W> {
             let mut x = band.loc.x + ((band.size.w - total_w) / 2.).max(pad);
             let y = band.loc.y + (band.size.h - card_h) / 2.;
             for (idx, ws) in self.workspaces.iter().enumerate() {
-                let label = ws
-                    .name()
-                    .cloned()
-                    .unwrap_or_else(|| (idx + 1).to_string());
                 let rect = Rectangle::new(Point::from((x, y)), Size::from((card_w, card_h)));
-                cards.push((idx, rect, label, !ws.has_windows()));
+                cards.push((idx, rect, !ws.has_windows(), false));
                 x += card_w + card_gap;
             }
+            let rect = Rectangle::new(Point::from((x, y)), Size::from((card_w, card_h)));
+            cards.push((ws_count, rect, true, true));
         } else {
             let card_w = (band.size.w - pad * 2.).max(32.);
             let card_h = (card_w / aspect).min((band.size.h - pad * 2.) / count as f64 - card_gap).max(24.);
@@ -1828,20 +1897,20 @@ impl<W: LayoutElement> Monitor<W> {
             let x = band.loc.x + (band.size.w - card_w) / 2.;
             let mut y = band.loc.y + ((band.size.h - total_h) / 2.).max(pad);
             for (idx, ws) in self.workspaces.iter().enumerate() {
-                let label = ws
-                    .name()
-                    .cloned()
-                    .unwrap_or_else(|| (idx + 1).to_string());
                 let rect = Rectangle::new(Point::from((x, y)), Size::from((card_w, card_h)));
-                cards.push((idx, rect, label, !ws.has_windows()));
+                cards.push((idx, rect, !ws.has_windows(), false));
                 y += card_h + card_gap;
             }
+            let rect = Rectangle::new(Point::from((x, y)), Size::from((card_w, card_h)));
+            cards.push((ws_count, rect, true, true));
         }
 
         Some((band, cards))
     }
 
     /// Returns the workspace index whose strip card contains `pos`, if the strip is active.
+    ///
+    /// The returned index may equal `workspaces.len()` for the trailing "+" new-workspace slot.
     pub fn grid_workspace_strip_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
         if !self.options.grid_overview.only_active_workspace || !self.grid_overview_open {
             return None;
@@ -1849,11 +1918,23 @@ impl<W: LayoutElement> Monitor<W> {
         let (_band, cards) = self.workspace_strip_layout()?;
         cards
             .into_iter()
-            .find_map(|(idx, rect, _label, _empty)| rect.contains(pos).then_some(idx))
+            .find_map(|(idx, rect, _empty, _is_new)| rect.contains(pos).then_some(idx))
     }
 
     /// Switches the active workspace while keeping the grid overview open on the new workspace.
+    ///
+    /// An index equal to `workspaces.len()` activates the trailing "+" new-workspace slot.
     pub fn switch_workspace_in_grid_overview(&mut self, idx: usize) {
+        if idx == self.workspaces.len() {
+            self.add_workspace_at(idx);
+            self.activate_workspace(idx);
+            for ws in &mut self.workspaces {
+                ws.activate_grid_focused_window_before_close();
+                ws.close_grid_overview();
+            }
+            self.grid_overview_open = false;
+            return;
+        }
         if idx >= self.workspaces.len() || idx == self.active_workspace_idx {
             return;
         }
@@ -2568,8 +2649,7 @@ impl<W: LayoutElement> Monitor<W> {
         R::Error: Send + Sync + 'static,
         TileRenderElement<R>: RenderElement<R>,
     {
-        let cfg = &self.options.grid_overview;
-        if !cfg.only_active_workspace || !self.grid_overview_open {
+        if !self.workspace_strip_enabled() {
             return;
         }
         let Some((_band, cards)) = self.workspace_strip_layout() else {
@@ -2580,7 +2660,10 @@ impl<W: LayoutElement> Monitor<W> {
         let view = self.view_size;
         let crop_bounds = Rectangle::from_size(view).to_physical_precise_round(scale);
 
-        for (idx, card, _label, _empty) in cards {
+        for (idx, card, _empty, is_new) in cards {
+            if is_new {
+                continue;
+            }
             let Some(ws) = self.workspaces.get(idx) else {
                 continue;
             };

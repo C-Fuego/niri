@@ -2078,6 +2078,7 @@ pub enum GridOverlayChipKind {
         active: bool,
         hovered: bool,
         empty: bool,
+        plus: bool,
     },
 }
 

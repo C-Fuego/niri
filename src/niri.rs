@@ -5484,6 +5484,10 @@ impl Niri {
         }
 
         let layers = layer_map_for_output(output);
+        let strip_bar_hide = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|mon| mon.strip_bar_hide());
         let layer_surface_under = |layer, popup| {
             layers
                 .layers_on(layer)
@@ -5491,6 +5495,12 @@ impl Niri {
                 .find_map(|layer_surface| {
                     let mapped = self.mapped_layer_surfaces.get(layer_surface)?;
                     if mapped.place_within_backdrop() {
+                        return None;
+                    }
+                    // Hidden bars must not steal clicks from the workspace strip.
+                    if mapped.has_exclusive_zone()
+                        && strip_bar_hide.is_some_and(|h| h.alpha <= 0.001)
+                    {
                         return None;
                     }
 
@@ -5563,59 +5573,6 @@ impl Niri {
             layer_popup_under(Layer::Overlay).or_else(|| layer_toplevel_under(Layer::Overlay));
 
         let is_overview_open = self.layout.is_overview_open();
-
-        // Workspace strip wallpaper + band background, drawn below the strip thumbnails.
-        macro_rules! push_strip_backdrop {
-            () => {{
-                if let Some((band, cards, bg)) = mon.workspace_strip_backdrop() {
-                    let output_scale = output.current_scale().fractional_scale();
-                    let view = mon.view_size();
-                    for card in cards {
-                        let thumb_scale = (card.size.w / view.w.max(1.))
-                            .min(card.size.h / view.h.max(1.));
-                        let off_x = card.loc.x + (card.size.w - view.w * thumb_scale) / 2.;
-                        let off_y = card.loc.y + (card.size.h - view.h * thumb_scale) / 2.;
-                        let loc_phys =
-                            Point::from((off_x, off_y)).to_physical_precise_round(output_scale);
-                        let card_phys = card.to_physical_precise_round(output_scale);
-                        self.render_layer_normal(
-                            ctx.r(),
-                            None,
-                            &layer_map,
-                            Layer::Background,
-                            XrayPos::default(),
-                            false,
-                            &mut |elem| {
-                                let elem = RescaleRenderElement::from_element(
-                                    elem,
-                                    Point::from((0, 0)),
-                                    thumb_scale,
-                                );
-                                let elem = RelocateRenderElement::from_element(
-                                    elem,
-                                    loc_phys,
-                                    Relocate::Relative,
-                                );
-                                if let Some(elem) =
-                                    CropRenderElement::from_element(elem, output_scale, card_phys)
-                                {
-                                    push(OutputRenderElements::RelocatedLayerSurface(elem));
-                                }
-                            },
-                        );
-                    }
-                    let [r, g, b, a] = bg.to_array_unpremul();
-                    let elem = SolidColorRenderElement::new(
-                        Id::new(),
-                        band,
-                        CommitCounter::default(),
-                        Color32F::from([r as f32, g as f32, b as f32, a as f32]),
-                        Kind::Unspecified,
-                    );
-                    push(OutputRenderElements::SolidColor(elem));
-                }
-            }};
-        }
 
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
@@ -7341,7 +7298,7 @@ impl Niri {
                 ($layer:expr) => {{
                     for (mapped, geo) in self.lock_screen_layers(&layer_map, $layer) {
                         let loc = geo.loc.to_f64();
-                        mapped.render_normal(ctx.r(), None, loc, XrayPos::default(), &mut |elem| {
+                        mapped.render_normal(ctx.r(), None, loc, XrayPos::default(), 1., &mut |elem| {
                             push(elem.into())
                         });
                     }
@@ -7500,6 +7457,7 @@ impl Niri {
         // Get monitor elements.
         let mon = self.layout.monitor_for_output(output).unwrap();
         let zoom = mon.overview_zoom();
+        let strip_bar_hide = mon.strip_bar_hide();
 
         // Get layer-shell elements.
         let layer_map = layer_map_for_output(output);
@@ -7676,8 +7634,20 @@ impl Niri {
                 push(ws.render_background().into());
             }
         } else {
-            push_popups_from_layer!(Layer::Top);
-            push_normal_from_layer!(Layer::Top);
+            if strip_bar_hide.is_none_or(|h| h.alpha > 0.001) {
+                push_popups_from_layer!(Layer::Top);
+            }
+            self.render_layer_normal_strip_hide(
+                ctx.r(),
+                None,
+                &layer_map,
+                Layer::Top,
+                XrayPos::default(),
+                false,
+                strip_bar_hide,
+                output_scale,
+                push,
+            );
 
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
@@ -7879,7 +7849,74 @@ impl Niri {
         for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
             let loc = geo.loc.to_f64();
             let xray_pos = xray_pos.offset(loc);
-            mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
+            mapped.render_normal(ctx.r(), ns, loc, xray_pos, 1., push);
+        }
+    }
+
+    /// Renders a layer, hiding exclusive-zone surfaces (bars) with a scale/move/alpha animation.
+    #[allow(clippy::too_many_arguments)]
+    fn render_layer_normal_strip_hide<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        ns: Option<usize>,
+        layer_map: &LayerMap,
+        layer: Layer,
+        xray_pos: XrayPos,
+        for_backdrop: bool,
+        hide: Option<crate::layout::monitor::StripBarHide>,
+        output_scale: Scale<f64>,
+        push: &mut dyn FnMut(OutputRenderElements<R>),
+    ) {
+        let huge = Rectangle::new(
+            Point::from((-i32::MAX / 2, -i32::MAX / 2)),
+            Size::from((i32::MAX, i32::MAX)),
+        );
+
+        for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
+            let loc = geo.loc.to_f64();
+            let xray_pos = xray_pos.offset(loc);
+
+            if mapped.has_exclusive_zone() {
+                if let Some(hide) = hide {
+                    if hide.alpha <= 0.001 {
+                        continue;
+                    }
+                    let loc_f = geo.loc.to_f64();
+                    let size_f = geo.size.to_f64();
+                    let center = Point::from((
+                        loc_f.x + size_f.w / 2.,
+                        loc_f.y + size_f.h / 2.,
+                    ));
+                    let pivot = center.to_physical_precise_round(output_scale);
+                    let offset = hide.offset.to_physical_precise_round(output_scale);
+                    mapped.render_normal(
+                        ctx.r(),
+                        ns,
+                        loc,
+                        xray_pos,
+                        hide.alpha,
+                        &mut |elem| {
+                            let elem =
+                                RescaleRenderElement::from_element(elem, pivot, hide.scale);
+                            let elem = RelocateRenderElement::from_element(
+                                elem,
+                                offset,
+                                Relocate::Relative,
+                            );
+                            if let Some(elem) =
+                                CropRenderElement::from_element(elem, output_scale, huge)
+                            {
+                                push(OutputRenderElements::RelocatedLayerSurface(elem));
+                            }
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            mapped.render_normal(ctx.r(), ns, loc, xray_pos, 1., &mut |elem| {
+                push(elem.into())
+            });
         }
     }
 

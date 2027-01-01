@@ -440,7 +440,7 @@ impl<W: LayoutElement> Workspace<W> {
     fn grid_overview_area(&self) -> Rectangle<f64, Logical> {
         let mut area = self.working_area;
         let cfg = &self.options.grid_overview;
-        if !cfg.only_active_workspace {
+        if !cfg.only_active_workspace && !cfg.workspace_strip_force_show {
             return area;
         }
         let reserve = cfg.workspace_strip_thickness.max(48.) + cfg.workspace_strip_gap.max(0.);
