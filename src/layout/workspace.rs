@@ -2234,6 +2234,8 @@ impl<W: LayoutElement> Workspace<W> {
                 }
             }
         }
+
+        self.update_single_window_full_width();
     }
 
     /// Applies the `open-maximized-on-empty-workspace` rule: it is only in effect
