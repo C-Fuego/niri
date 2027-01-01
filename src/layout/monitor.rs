@@ -1601,13 +1601,11 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     /// Every visible grid overview entry, as (window id, preview rect in monitor logical coords).
-    /// Every visible grid preview as (window id, live rect, layout rect).
+    /// Every visible grid preview as (window id, live rect).
     ///
     /// Chips are only shown once the grid is fully open, and their live rects follow the
     /// opening animation and hover rearrangements, like hymission's Active phase.
-    fn grid_overlay_entries(
-        &self,
-    ) -> Vec<(W::Id, Rectangle<f64, Logical>, Rectangle<f64, Logical>)> {
+    pub fn grid_overlay_items(&self) -> Vec<(W::Id, Rectangle<f64, Logical>)> {
         let mut out = Vec::new();
         for (ws, geo) in self.workspaces_with_render_geo() {
             let Some(go) = &ws.grid_overview else {
@@ -1621,35 +1619,53 @@ impl<W: LayoutElement> Monitor<W> {
                     ws.grid_item_render_visual_transform(go, item, info);
                 let source = info.target_size.downscale(info.target_scale.max(0.0001));
                 let live = Rectangle::new(geo.loc + visual_pos, source.upscale(visual_scale));
-                let layout = Rectangle::new(geo.loc + info.target_pos, info.target_size);
-                out.push((item.window_id().clone(), live, layout));
+                out.push((item.window_id().clone(), live));
             }
         }
         out
     }
 
-    /// Every visible grid preview, as (window id, live rect).
-    pub fn grid_overlay_items(&self) -> Vec<(W::Id, Rectangle<f64, Logical>)> {
-        self.grid_overlay_entries()
-            .into_iter()
-            .map(|(id, live, _layout)| (id, live))
-            .collect()
-    }
-
     /// Grid previews in approximate visual reading order, with their pick labels.
+    /// Grid previews in hymission's reading order, with their pick labels.
+    ///
+    /// Like `computePickOrder()`: cluster the live rects into rows (one row until a preview's top
+    /// drifts more than half a row's height), then read each row left to right.
     pub fn grid_pick_labels(&self) -> Vec<(String, W::Id, Rectangle<f64, Logical>)> {
-        let mut entries = self.grid_overlay_entries();
-        // Order by the layout rect, so hover rearrangements don't renumber the labels.
-        entries.sort_by(|a, b| {
-            a.2.loc
-                .y
-                .total_cmp(&b.2.loc.y)
-                .then_with(|| a.2.loc.x.total_cmp(&b.2.loc.x))
-        });
-        entries
+        let entries = self.grid_overlay_items();
+
+        let mut by_y: Vec<usize> = (0..entries.len()).collect();
+        by_y.sort_by(|&a, &b| entries[a].1.loc.y.total_cmp(&entries[b].1.loc.y));
+
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        for idx in by_y {
+            if let Some(row) = rows.last_mut() {
+                let row_ref = row[0];
+                let dy = (entries[idx].1.loc.y - entries[row_ref].1.loc.y).abs();
+                if dy <= entries[row_ref].1.size.h * 0.5 {
+                    row.push(idx);
+                    continue;
+                }
+            }
+            rows.push(vec![idx]);
+        }
+
+        let mut order = Vec::with_capacity(entries.len());
+        for mut row in rows {
+            row.sort_by(|&a, &b| entries[a].1.loc.x.total_cmp(&entries[b].1.loc.x));
+            order.extend(row);
+        }
+
+        order
             .into_iter()
             .enumerate()
-            .map(|(i, (id, live, _layout))| (super::grid_overview::pick_label_text(i), id, live))
+            .filter_map(|(i, idx)| {
+                let text = super::grid_overview::pick_label_text(i);
+                if text.is_empty() {
+                    return None;
+                }
+                let (id, live) = &entries[idx];
+                Some((text, id.clone(), *live))
+            })
             .collect()
     }
 

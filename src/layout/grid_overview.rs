@@ -2082,13 +2082,18 @@ pub struct GridOverlayChip {
     pub kind: GridOverlayChipKind,
 }
 
-/// Pick label text for the 1-based index: 1-9, then A1-A9, B1-B9, ...
+/// Pick label text for the 0-based order index: 1-9, then A1-A9, B1-B9, ...
+///
+/// Past 26 letter groups there is no label, like hymission's `computePickLabel()`.
 pub fn pick_label_text(index: usize) -> String {
     if index < 9 {
-        (index + 1).to_string()
-    } else {
-        let j = index - 9;
-        let letter = (b'A' + (j / 9) as u8) as char;
-        format!("{}{}", letter, j % 9 + 1)
+        return (index + 1).to_string();
     }
+    let rem = index - 9;
+    let group = rem / 9;
+    if group >= 26 {
+        return String::new();
+    }
+    let letter = (b'A' + group as u8) as char;
+    format!("{}{}", letter, rem % 9 + 1)
 }
