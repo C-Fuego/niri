@@ -129,6 +129,13 @@ features = [
     "wayland_frontend",
 ]
 
+[patch.crates-io]
+# Shorin's Smithay fork (39198da) still requires libdisplay-info 0.3, whose sys crate
+# refuses system libdisplay-info 0.4. Patch it to the rev that supports 0.4.
+# FIXME: bump the Smithay rev to one whose smithay-drm-extras uses libdisplay-info 0.4,
+# then remove this patch.
+libdisplay-info = { git = "https://github.com/PolyMeilex/libdisplay-info-rs", rev = "a2890463af474e4ec3f0037d54d53caba2b9f38b" }
+
 [dev-dependencies]
 approx = "0.5.1"
 calloop-wayland-source = "0.4.1"
