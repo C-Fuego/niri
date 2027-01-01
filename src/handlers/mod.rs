@@ -37,6 +37,7 @@ use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportN
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseHandler, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
 };
+use smithay::wayland::drm_syncobj::{DrmSyncobjHandler, DrmSyncobjState};
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
@@ -72,6 +73,10 @@ use smithay::wayland::text_input::TextInputActivation;
 use smithay::wayland::virtual_pointer::{VirtualPointerBackend, VirtualPointerHandler};
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+};
+use smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
+use smithay::wayland::color::management::{
+    send_image_description_info, ColorManagementHandler, ColorManagementState, ImageDescription,
 };
 
 pub use crate::handlers::xdg_shell::KdeDecorationsModeState;
@@ -884,7 +889,7 @@ impl ScreencopyHandler for State {
         if screencopy.with_damage() {
             self.niri.screencopy_state.push(manager, screencopy);
         } else {
-            self.backend.with_primary_renderer(|renderer| {
+            crate::with_primary_renderer_any!(self.backend, |renderer| {
                 if let Err(err) = self
                     .niri
                     .render_for_screencopy_without_damage(renderer, manager, screencopy)
@@ -949,6 +954,11 @@ impl DrmLeaseHandler for State {
             .remove_lease(lease_id);
     }
 }
+impl DrmSyncobjHandler for State {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.niri.syncobj_state.as_mut()
+    }
+}
 
 impl GammaControlHandler for State {
     fn gamma_control_manager_state(&mut self) -> &mut GammaControlManagerState {
@@ -971,12 +981,49 @@ impl GammaControlHandler for State {
 
     fn set_gamma(&mut self, output: &Output, ramp: Option<Vec<u16>>) -> Option<()> {
         match self.backend.tty().set_gamma(output, ramp) {
-            Ok(()) => Some(()),
+            Ok(()) => {
+                // A deferred change needs a frame to disable the post-blend encode offload.
+                if self.backend.tty().has_pending_gamma_change(output) {
+                    self.niri.queue_redraw(output);
+                }
+                Some(())
+            }
             Err(err) => {
                 warn!("error setting gamma for output {}: {err:?}", output.name());
                 None
             }
         }
+    }
+}
+
+impl ColorManagementHandler for State {
+    fn color_management_state(&mut self) -> &mut ColorManagementState {
+        &mut self.niri.color_management_state
+    }
+
+    fn image_description_changed(&mut self, _surface: &WlSurface) {
+        // The stored description is picked up by the TTY render loop on the next frame, which
+        // reconciles HDR signalling. A redraw is already scheduled by the surface commit.
+    }
+
+    fn description_for_output(&mut self, output: &Output) -> ImageDescription {
+        self.niri.output_blend_description(output)
+    }
+
+    fn preferred_description_for_surface(&mut self, surface: &WlSurface) -> ImageDescription {
+        self.niri.preferred_surface_description(surface)
+    }
+
+    fn schedule_image_description_info(
+        &mut self,
+        info: WpImageDescriptionInfoV1,
+        desc: ImageDescription,
+    ) {
+        // Deferred to an idle so the destructor `done` event is sent after the creating request
+        // dispatch returns (see the trait method docs).
+        self.niri.event_loop.insert_idle(move |_state| {
+            send_image_description_info(&info, &desc);
+        });
     }
 }
 

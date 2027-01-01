@@ -2,11 +2,13 @@ use fixture::Fixture;
 
 mod client;
 mod fixture;
+mod gpu;
 mod server;
 mod test_input_backend;
 
 mod animations;
 mod binds;
+mod color_management;
 mod confine_mouse;
 mod floating;
 mod frame_callbacks;
@@ -22,6 +24,9 @@ mod output_edges;
 mod pick_color;
 mod pointer_warping;
 mod remove_output;
+mod shader_runtime;
+mod suspended;
 mod transactions;
 mod virtual_pointer;
 mod window_opening;
+mod xdg_decoration;

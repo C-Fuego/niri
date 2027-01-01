@@ -1,24 +1,23 @@
-<h1 align="center"><img alt="niri" src="https://github.com/user-attachments/assets/07d05cd0-d5dc-4a28-9a35-51bae8f119a0"></h1>
-<p align="center">A scrollable-tiling Wayland compositor.</p>
-<p align="center">
-    <a href="https://matrix.to/#/#niri:matrix.org"><img alt="Matrix" src="https://img.shields.io/badge/matrix-%23niri-blue?logo=matrix"></a>
-    <a href="https://github.com/niri-wm/niri/blob/main/LICENSE"><img alt="GitHub License" src="https://img.shields.io/github/license/niri-wm/niri"></a>
-    <a href="https://github.com/niri-wm/niri/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/niri-wm/niri?logo=github"></a>
-</p>
+# Niri Spicy
 
-<p align="center">
-    <a href="https://niri-wm.github.io/niri/Getting-Started.html">Getting Started</a> | <a href="https://niri-wm.github.io/niri/Configuration%3A-Introduction.html">Configuration</a> | <a href="https://github.com/niri-wm/niri/discussions/325">Setup&nbsp;Showcase</a>
-</p>
+## Differences from [Niri 26.12](https://github.com/niri-wm/niri/tree/v26.12)
 
-<img width="1280" height="720" alt="niri with a few windows open" src="https://github.com/user-attachments/assets/dea5909e-1859-4aaa-9d88-d37f9663e00b" />
+- **[Vulkan renderer](docs/wiki/Configuration:-Debug-Options.md#vulkan-renderer)** — Enable `vulkan-renderer` in the `debug` block to render the desktop with Vulkan instead of OpenGL ES. This includes blur, custom shaders, screenshots and screencasting.
+- **[HDR](docs/wiki/Configuration:-Outputs.md#hdr)** — Enable HDR per display, switch automatically for fullscreen HDR content, and adjust SDR white and peak brightness.
+- **Frame timing** — Explicit GPU synchronization, Wayland FIFO and commit timing, plus asynchronous frame fence waits on NVIDIA.
+- **[Tearing control](docs/wiki/Configuration:-Outputs.md#allow-tearing)** — Choose which tearing requests each display honors. By default, Niri honors requests only from the focused fullscreen window.
+- **[Window minimization](docs/wiki/Minimized-Windows.md)** — Minimize with `Mod+Alt+H`. Click a thumbnail to restore a window, or press `Mod+Alt+Shift+H` to restore the most recently minimized one.
 
-## About
+## Install on Arch Linux
 
-Windows are arranged in columns on an infinite strip going to the right.
-Opening a new window never causes existing windows to resize.
+```sh
+sudo pacman -S --needed base-devel git
+git clone https://github.com/ColdLemonTea/niri-spicy.git
+cd niri-spicy/packaging/arch
+makepkg -si
+```
 
-Every monitor has its own separate window strip.
-Windows can never "overflow" onto an adjacent monitor.
+The [PKGBUILD](packaging/arch/PKGBUILD) fetches matching revisions of Niri and [Smithay Spicy](https://github.com/ColdLemonTea/smithay-spicy). When prompted, confirm replacing `niri` with `niri-spicy-git`.
 
 Workspaces are dynamic and arranged vertically.
 Every monitor has an independent set of workspaces, and there's always one empty workspace present all the way down.

@@ -62,6 +62,7 @@ use crate::layout::scrolling::ScrollDirection;
 use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, KeyboardFocus, Niri, PointContents, PointerVisibility, State};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
+use crate::ui::minimized_strip;
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
 use crate::utils::{center, get_monotonic_time, with_toplevel_role, CastSessionId, ResizeEdge};
@@ -1138,14 +1139,14 @@ impl State {
                 self.spawner.spawn_sh(command, Some(token.clone()));
             }
             Action::DoScreenTransition(delay_ms) => {
-                self.backend.with_primary_renderer(|renderer| {
+                crate::with_primary_renderer_any!(self.backend, |renderer| {
                     self.niri.do_screen_transition(renderer, delay_ms);
                 });
             }
             Action::ScreenshotScreen(write_to_disk, show_pointer, send_notification, path) => {
                 let active = self.niri.layout.active_output().cloned();
                 if let Some(active) = active {
-                    self.backend.with_primary_renderer(|renderer| {
+                    crate::with_primary_renderer_any!(self.backend, |renderer| {
                         if let Err(err) = self.niri.screenshot(
                             renderer,
                             &active,
@@ -1184,7 +1185,7 @@ impl State {
             Action::ScreenshotWindow(write_to_disk, show_pointer, send_notification, path) => {
                 let focus = self.niri.layout.focus_with_output();
                 if let Some((mapped, output)) = focus {
-                    self.backend.with_primary_renderer(|renderer| {
+                    crate::with_primary_renderer_any!(self.backend, |renderer| {
                         if let Err(err) = self.niri.screenshot_window(
                             renderer,
                             output,
@@ -1208,7 +1209,7 @@ impl State {
             } => {
                 let id = MappedId::specific(id);
                 if let Some((mapped, Some(output))) = self.niri.find_mapped_output_by_id(id) {
-                    self.backend.with_primary_renderer(|renderer| {
+                    crate::with_primary_renderer_any!(self.backend, |renderer| {
                         if let Err(err) = self.niri.screenshot_window(
                             renderer,
                             output,
@@ -2822,6 +2823,65 @@ impl State {
                             self.niri.queue_redraw_all();
                         }
                     }
+                }
+            }
+            Action::MinimizeWindow => {
+                let focus = self.niri.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.niri.layout.minimize_window(&window);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::MinimizeWindowById(id) => {
+                let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.niri.layout.minimize_window(&window);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::UnminimizeWindow => {
+                // Without an id, restore the most recently minimized window.
+                let window = self
+                    .niri
+                    .layout
+                    .minimized_windows()
+                    .last()
+                    .map(|m| m.window.clone());
+                if let Some(window) = window {
+                    self.niri.layout.unminimize_window(&window);
+                    self.niri.layout.activate_window(&window);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::UnminimizeWindowById(id) => {
+                let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.niri.layout.unminimize_window(&window);
+                    self.niri.layout.activate_window(&window);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::ToggleWindowMinimized => {
+                let focus = self.niri.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.niri.layout.toggle_window_minimized(&window);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::ToggleWindowMinimizedById(id) => {
+                let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.niri.layout.toggle_window_minimized(&window);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::ToggleWindowFloating => {

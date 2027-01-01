@@ -148,6 +148,7 @@ pub fn refresh(state: &mut State) {
     // Save the focused window for last, this way when the focus changes, we will first deactivate
     // the previous window and only then activate the newly focused window.
     let mut focused = None;
+    let mut focused_is_minimized = false;
     state.niri.layout.with_windows(|mapped, output, _, _| {
         let toplevel = mapped.toplevel();
         let wl_surface = toplevel.wl_surface();
@@ -728,6 +729,12 @@ fn to_state_vec(
     if states.contains(xdg_toplevel::State::Fullscreen) {
         rv.push(zwlr_foreign_toplevel_handle_v1::State::Fullscreen as u32);
     }
+    if is_minimized {
+        rv.push(zwlr_foreign_toplevel_handle_v1::State::Minimized as u32);
+    }
+
+    // xdg-shell has no minimized state, so this is tracked by the layout rather than by the
+    // toplevel state set.
     if is_minimized {
         rv.push(zwlr_foreign_toplevel_handle_v1::State::Minimized as u32);
     }

@@ -85,7 +85,7 @@ glam = "0.34"
 input = { version = "0.10.0", features = ["libinput_1_21"] }
 keyframe = { version = "1.1.1", default-features = false }
 libc = "0.2.189"
-libdisplay-info = "0.4.0"
+libdisplay-info = { version = "0.4.0", features = ["v0_2"] }
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
 niri-config = { version = "26.12.0", path = "niri-config" }
 niri-ipc = { version = "26.12.0", path = "niri-ipc", features = ["clap"] }
@@ -125,9 +125,14 @@ features = [
     "renderer_gl",
     "renderer_pixman",
     "renderer_multi",
+    "renderer_vulkan",
     "use_system_lib",
     "wayland_frontend",
 ]
+
+[patch.crates-io]
+# libdisplay-info 0.4.0 needs the CTA SVR field conversion for native 0.4.
+libdisplay-info = { path = "../libdisplay-info-0.4.0" }
 
 [dev-dependencies]
 approx = "0.5.1"
@@ -209,8 +214,9 @@ assets = [
     ["resources/niri.svg", "usr/share/icons/hicolor/scalable/apps/niri.svg", "644"],
 ]
 
-# Fork-only: Smithay with SeatState::new_wl_seat_with_filter() for the agent seat. When upstream
-# bumps the Smithay rev above, run resources/agent/rebase-smithay.sh to rebase the patches onto it.
+# Fork-only: merged Smithay — Spicy's HDR/Vulkan/frame-timing work (f4a41005 on 907cdaa)
+# merged with Shorin's patches (tearing_control Dispatch2, input_method, magnified damage,
+# seat filtering). Rebuild via resources/agent/rebase-smithay.sh when upstream moves.
 [patch."https://github.com/Smithay/smithay.git"]
-smithay = { git = "https://github.com/SHORiN-KiWATA/smithay.git", rev = "9a830ae2287f6c609388a8f304f9879a7922750f" }
-smithay-drm-extras = { git = "https://github.com/SHORiN-KiWATA/smithay.git", rev = "9a830ae2287f6c609388a8f304f9879a7922750f" }
+smithay = { git = "https://github.com/C-Fuego/smithay.git", rev = "df63abb07e4c9d4f0e305a69ab0259bda15e8747" }
+smithay-drm-extras = { git = "https://github.com/C-Fuego/smithay.git", rev = "df63abb07e4c9d4f0e305a69ab0259bda15e8747" }

@@ -4,9 +4,7 @@ use std::time::Duration;
 use calloop::timer::Timer;
 use calloop::{LoopHandle, RegistrationToken};
 use niri_config::{Color, Config, CornerRadius, GradientInterpolation, WindowRule};
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement as _;
 use smithay::desktop::utils::surface_primary_scanout_output;
 use smithay::desktop::{PopupKind, PopupManager, Window};
@@ -35,6 +33,7 @@ use crate::layout::{
 use crate::niri::State;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
+use crate::render_helpers::blend::BlendSurfaceRenderElement;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::offscreen::OffscreenData;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -139,6 +138,9 @@ pub struct Mapped {
 
     /// Whether this window is floating.
     is_floating: bool,
+
+    /// Whether this window is minimized, i.e. held outside the layout.
+    is_minimized: bool,
 
     /// Whether this window is a target of a window cast.
     is_window_cast_target: bool,
@@ -334,6 +336,8 @@ enum Suspend {
         timer: RegistrationToken,
     },
     Suspended,
+    // Lock, DPMS and minimization suspend immediately, independently of scanout.
+    Forced,
 }
 
 impl Mapped {
@@ -358,6 +362,7 @@ impl Mapped {
             is_focused: false,
             is_active_in_column: true,
             is_floating: false,
+            is_minimized: false,
             is_window_cast_target: false,
             #[cfg(feature = "agent")]
             agent_cursor: None,
@@ -382,6 +387,11 @@ impl Mapped {
             suspend: Suspend::default(),
         };
 
+        if rv.toplevel().with_committed_state(|state| {
+            state.is_some_and(|s| s.states.contains(xdg_toplevel::State::Suspended))
+        }) {
+            rv.suspend = Suspend::Forced;
+        }
         rv.is_maximized = rv.sizing_mode().is_maximized();
         rv.is_pending_maximized = rv.pending_sizing_mode().is_maximized();
 
@@ -451,6 +461,26 @@ impl Mapped {
         self.is_floating
     }
 
+    pub fn is_minimized(&self) -> bool {
+        self.is_minimized
+    }
+
+    /// Whether the window is fullscreen, i.e. filling its whole output.
+    ///
+    /// Windowed fullscreen reports `false`, since such a window is laid out as an ordinary tile.
+    ///
+    /// Unlike the other `is_*` accessors here, this reads the committed toplevel state, so it
+    /// takes the surface state lock. Do not call it from inside `with_states()` or
+    /// `with_toplevel_role()` for the same surface: that deadlocks.
+    pub fn is_fullscreen(&self) -> bool {
+        LayoutElement::sizing_mode(self).is_fullscreen()
+    }
+
+    /// Whether a `block-minimize` window rule prevents the client from minimizing itself.
+    pub fn is_blocking_minimize(&self) -> bool {
+        self.rules.block_minimize.unwrap_or(false)
+    }
+
     pub fn is_window_cast_target(&self) -> bool {
         self.is_window_cast_target
     }
@@ -479,7 +509,7 @@ impl Mapped {
     }
 
     /// Renders a snapshot of the window without popups.
-    fn render_snapshot(&self, renderer: &mut GlesRenderer) -> LayoutElementRenderSnapshot {
+    fn render_snapshot<R: NiriRenderer>(&self, renderer: &mut R) -> LayoutElementRenderSnapshot {
         let _span = tracy_client::span!("Mapped::render_snapshot");
 
         let size = self.size().to_f64();
@@ -525,7 +555,7 @@ impl Mapped {
         should_animate
     }
 
-    pub fn store_animation_snapshot(&mut self, renderer: &mut GlesRenderer) {
+    pub fn store_animation_snapshot<R: NiriRenderer>(&mut self, renderer: &mut R) {
         self.animation_snapshot = Some(self.render_snapshot(renderer));
     }
 
@@ -690,6 +720,31 @@ impl Mapped {
         update_tiled_state(self.toplevel(), prefer_no_csd, self.rules.tiled_state);
     }
 
+    pub fn set_forced_suspension(&mut self, event_loop: &LoopHandle<'static, State>, forced: bool) {
+        if !forced {
+            if matches!(self.suspend, Suspend::Forced) {
+                self.mark_visible(event_loop);
+            }
+            return;
+        }
+
+        match std::mem::replace(&mut self.suspend, Suspend::Forced) {
+            Suspend::Forced | Suspend::Suspended => return,
+            Suspend::AwaitingSuspension { timer } => event_loop.remove(timer),
+            Suspend::Visible => (),
+        }
+        self.suspend_toplevel();
+    }
+
+    fn suspend_toplevel(&self) {
+        let toplevel = self.toplevel();
+        if toplevel.xdg_toplevel().version() >= SUSPENDED_STATE_SINCE {
+            toplevel.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Suspended);
+            });
+        }
+    }
+
     pub fn is_windowed_fullscreen(&self) -> bool {
         self.is_windowed_fullscreen
     }
@@ -731,7 +786,7 @@ impl Mapped {
                 event_loop.remove(timer);
                 return false;
             }
-            Suspend::Suspended => (),
+            Suspend::Suspended | Suspend::Forced => (),
         };
 
         // A minimized window that set_suspended() suspended stays suspended.
@@ -754,7 +809,7 @@ impl Mapped {
     pub fn mark_invisible(&mut self, event_loop: &LoopHandle<'static, State>) {
         match self.suspend {
             Suspend::Visible => (),
-            Suspend::AwaitingSuspension { .. } | Suspend::Suspended => return,
+            Suspend::AwaitingSuspension { .. } | Suspend::Suspended | Suspend::Forced => return,
         };
 
         // A 3 second timer matches Mutter.
@@ -776,14 +831,7 @@ impl Mapped {
                                 s => error!("{id:?}: expected AwaitingSuspension, got {s:?}"),
                             }
 
-                            let toplevel = mapped.toplevel();
-                            if toplevel.xdg_toplevel().version() >= SUSPENDED_STATE_SINCE {
-                                toplevel.with_pending_state(|state| {
-                                    state.states.set(xdg_toplevel::State::Suspended);
-                                });
-                                // Configure will be sent from refresh_layout() in the loop
-                                // callback.
-                            }
+                            mapped.suspend_toplevel();
                         }
                     }
                 }
@@ -860,7 +908,7 @@ impl LayoutElement for Mapped {
         } else {
             let buf_pos = location - self.window.geometry().loc.to_f64();
             let surface = self.toplevel().wl_surface();
-            let mut push = |elem: WaylandSurfaceRenderElement<R>| push(elem.into());
+            let mut push = |elem: BlendSurfaceRenderElement<R>| push(elem.into());
             push_elements_from_surface_tree(
                 ctx.renderer,
                 surface,
@@ -931,7 +979,7 @@ impl LayoutElement for Mapped {
             }
             let xray_pos = xray_pos.offset(offset.to_f64());
             background_effect::render_for_tile(
-                ctx.as_gles(),
+                ctx.r(),
                 None,
                 geometry,
                 scale.x,
@@ -949,9 +997,9 @@ impl LayoutElement for Mapped {
         }
     }
 
-    fn render_background_effect(
+    fn render_background_effect<R: NiriRenderer>(
         &self,
-        ctx: RenderCtx<GlesRenderer>,
+        ctx: RenderCtx<R>,
         geometry: Rectangle<f64, Logical>,
         scale: f64,
         clip_to_geometry: bool,
@@ -1241,6 +1289,23 @@ impl LayoutElement for Mapped {
         let changed = self.is_floating != floating;
         self.is_floating = floating;
         self.need_to_recompute_rules |= changed;
+    }
+
+    fn set_minimized(&mut self, minimized: bool) {
+        if self.is_minimized == minimized {
+            return;
+        }
+
+        self.is_minimized = minimized;
+        self.need_to_recompute_rules = true;
+    }
+
+    fn is_minimized(&self) -> bool {
+        self.is_minimized
+    }
+
+    fn is_blocking_minimize(&self) -> bool {
+        self.rules.block_minimize.unwrap_or(false)
     }
 
     fn set_bounds(&self, bounds: Size<i32, Logical>) {

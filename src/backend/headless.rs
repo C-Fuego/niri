@@ -54,6 +54,7 @@ impl Headless {
 
         resources::init(&mut renderer);
         shaders::init(&mut renderer);
+        crate::render_helpers::blend::FrameBlendState::init(&mut renderer);
 
         self.renderer = Some(renderer);
         Ok(())
@@ -132,6 +133,10 @@ impl Headless {
         None
     }
 
+    pub fn renderer(&mut self) -> Option<&mut GlesRenderer> {
+        self.renderer.as_mut()
+    }
+
     pub fn render(&mut self, niri: &mut Niri, output: &Output) -> RenderResult {
         let states = RenderElementStates::default();
         let mut presentation_feedbacks = niri.take_presentation_feedbacks(output, &states);
@@ -147,6 +152,7 @@ impl Headless {
             RedrawState::Idle => unreachable!(),
             RedrawState::Queued => (),
             RedrawState::WaitingForVBlank { .. } => unreachable!(),
+            RedrawState::WaitingForFrameCompletion { .. } => unreachable!(),
             RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
                 niri.event_loop.remove(token);

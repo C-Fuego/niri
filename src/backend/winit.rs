@@ -201,6 +201,7 @@ impl Winit {
 
         resources::init(renderer);
         shaders::init(renderer);
+        crate::render_helpers::blend::FrameBlendState::init(renderer);
 
         let config = self.config.borrow();
         if let Some(src) = config.animations.window_resize.custom_shader.as_deref() {
@@ -328,6 +329,10 @@ impl Winit {
         self.render_node
     }
 
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.backend.renderer()
+    }
+
     pub fn render(&mut self, niri: &mut Niri, output: &Output) -> RenderResult {
         let _span = tracy_client::span!("Winit::render");
 
@@ -387,7 +392,8 @@ impl Winit {
             match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
                 RedrawState::Idle => unreachable!(),
                 RedrawState::Queued => (),
-                RedrawState::WaitingForVBlank { .. } => unreachable!(),
+                RedrawState::WaitingForVBlank { .. }
+                | RedrawState::WaitingForFrameCompletion { .. } => unreachable!(),
                 RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
                 RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
                     niri.event_loop.remove(token);
