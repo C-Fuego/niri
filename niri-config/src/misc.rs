@@ -529,6 +529,8 @@ pub struct GridOverview {
     pub padding: GridOverviewPadding,
     /// The smallest scale the grid shows windows at; below it, they overlap instead.
     pub min_scale: f64,
+    /// The largest scale the grid shows windows at, from 0.001 to 1.
+    pub max_scale: f64,
     /// On-screen width of the focus ring around the focused cell, in logical pixels.
     ///
     /// `None` keeps the width of the window's own focus ring. Either way, the width doesn't shrink
@@ -678,6 +680,7 @@ impl Default for GridOverview {
             gap: 16.,
             padding: GridOverviewPadding::default(),
             min_scale: 0.08,
+            max_scale: 1.,
             // The focus ring marks the focused cell; scaling it up would misrepresent the window's
             // size next to the others.
             focus_ring_width: None,
@@ -819,6 +822,8 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub min_scale: Option<FloatOrInt<0, 1>>,
     #[knuffel(child, unwrap(argument))]
+    pub max_scale: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
     pub focus_ring_width: Option<FloatOrInt<0, 65535>>,
     #[knuffel(child, unwrap(argument))]
     pub focus_ring_transition: Option<GridFocusRingTransition>,
@@ -844,6 +849,9 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(min_scale) = &part.min_scale {
             self.min_scale = min_scale.0;
+        }
+        if let Some(max_scale) = &part.max_scale {
+            self.max_scale = max_scale.0;
         }
         if let Some(focus_ring_width) = &part.focus_ring_width {
             self.focus_ring_width = Some(focus_ring_width.0);

@@ -1548,13 +1548,14 @@ impl<W: LayoutElement> GridLayout<W> {
 
         let (groups, floating) = columns_and_floating(items);
         let min_scale = config.min_scale.clamp(0.001, MAX_SCALE);
+        let max_scale = config.max_scale.clamp(min_scale, MAX_SCALE);
         if !groups.is_empty() {
             let bands = Bands::new(items, area, content, gap, &groups, &floating);
-            return Self::compute_bands(items, &bands, gap, min_scale, prev);
+            return Self::compute_bands(items, &bands, gap, min_scale, max_scale, prev);
         }
 
         let rows = Rows::new(items, area, content, gap);
-        Self::compute_rows(items, &rows, gap, min_scale, prev)
+        Self::compute_rows(items, &rows, gap, min_scale, max_scale, prev)
     }
 
     /// Lays out a grid with floating windows only, in rows.
@@ -1568,12 +1569,13 @@ impl<W: LayoutElement> GridLayout<W> {
         rows: &Rows<W>,
         gap: f64,
         min_scale: f64,
+        max_scale: f64,
         prev: Option<&GridLayout<W>>,
     ) -> Self {
         let mut best: Option<(Vec<Vec<usize>>, f64)> = None;
         for count in 1..=items.len().min(MAX_FLOATING_ROWS) {
             let fresh = rows.fresh(count);
-            let scale = rows.max_scale(&fresh, min_scale);
+            let scale = rows.max_scale(&fresh, min_scale, max_scale);
             if best.as_ref().is_none_or(|(_, b)| scale > b + EPSILON) {
                 best = Some((fresh, scale));
             }
@@ -1582,12 +1584,12 @@ impl<W: LayoutElement> GridLayout<W> {
 
         // The rows the windows were in, or a small change to them, rather than new rows.
         if let Some(prev) = prev {
-            if let Some(kept) = rows.kept(&prev.float_rows, min_scale) {
+            if let Some(kept) = rows.kept(&prev.float_rows, min_scale, max_scale) {
                 let mut changes = rows.changes(kept).into_iter();
                 let kept = changes.next().unwrap();
-                let mut near = (rows.max_scale(&kept, min_scale), kept);
+                let mut near = (rows.max_scale(&kept, min_scale, max_scale), kept);
                 for change in changes {
-                    let change_scale = rows.max_scale(&change, min_scale);
+                    let change_scale = rows.max_scale(&change, min_scale, max_scale);
                     // Only a change that shows the windows clearly larger.
                     if change_scale * KEEP_ARRANGEMENT_SCALE > near.0 {
                         near = (change_scale, change);
@@ -1645,6 +1647,7 @@ impl<W: LayoutElement> GridLayout<W> {
         bands: &Bands<W>,
         gap: f64,
         min_scale: f64,
+        max_scale: f64,
         prev: Option<&GridLayout<W>>,
     ) -> Self {
         let prev_choice = prev.and_then(|p| p.arrangement.map(|a| (p.wrap, a, p.scale)));
@@ -1662,12 +1665,12 @@ impl<W: LayoutElement> GridLayout<W> {
             let mut results = Vec::new();
             for wrap in WRAP_WIDTHS {
                 for arrangement in ARRANGEMENTS {
-                    let (yes, no) = if fits(wrap, arrangement, MAX_SCALE) {
-                        (MAX_SCALE, MAX_SCALE)
+                    let (yes, no) = if fits(wrap, arrangement, max_scale) {
+                        (max_scale, max_scale)
                     } else if !fits(wrap, arrangement, min_scale) {
                         (min_scale, min_scale)
                     } else {
-                        bisect(min_scale, MAX_SCALE, 16, |s| fits(wrap, arrangement, s))
+                        bisect(min_scale, max_scale, 16, |s| fits(wrap, arrangement, s))
                     };
                     results.push((wrap, arrangement, yes, no));
                 }

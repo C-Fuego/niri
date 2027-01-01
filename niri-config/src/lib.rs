@@ -2663,6 +2663,7 @@ mod tests {
                     bottom: 80.0,
                 },
                 min_scale: 0.08,
+                max_scale: 1.0,
                 focus_ring_width: None,
                 focus_ring_transition: Grow,
                 focus_follows_mouse: None,

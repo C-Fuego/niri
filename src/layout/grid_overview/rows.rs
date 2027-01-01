@@ -8,7 +8,7 @@
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::bands::{squeeze_exponent, squeezed_scale};
-use super::{bisect, rect_center, GridItem, GridSource, EPSILON, MAX_SCALE};
+use super::{bisect, rect_center, GridItem, GridSource, EPSILON};
 
 /// A window that opens goes into another row than the closest one if that lets the windows show
 /// larger by more than this.
@@ -89,13 +89,13 @@ impl<'a, W: LayoutElement> Rows<'a, W> {
     }
 
     /// The largest scale at which `rows` fit.
-    pub fn max_scale(&self, rows: &[Vec<usize>], min_scale: f64) -> f64 {
-        if self.fits(rows, MAX_SCALE) {
-            MAX_SCALE
+    pub fn max_scale(&self, rows: &[Vec<usize>], min_scale: f64, max_scale: f64) -> f64 {
+        if self.fits(rows, max_scale) {
+            max_scale
         } else if !self.fits(rows, min_scale) {
             min_scale
         } else {
-            bisect(min_scale, MAX_SCALE, 20, |s| self.fits(rows, s)).0
+            bisect(min_scale, max_scale, 20, |s| self.fits(rows, s)).0
         }
     }
 
@@ -161,7 +161,12 @@ impl<'a, W: LayoutElement> Rows<'a, W> {
     /// The windows in the rows `kept` says they were in, and windows that weren't in any in the
     /// row closest to where they are, unless another row lets the windows show clearly larger.
     /// `None` if no window was in a row.
-    pub fn kept(&self, kept: &[(W::Id, usize)], min_scale: f64) -> Option<Vec<Vec<usize>>> {
+    pub fn kept(
+        &self,
+        kept: &[(W::Id, usize)],
+        min_scale: f64,
+        max_scale: f64,
+    ) -> Option<Vec<Vec<usize>>> {
         let count = kept.iter().map(|(_, row)| row + 1).max()?;
         let mut rows = vec![Vec::new(); count];
         let mut new = Vec::new();
@@ -185,7 +190,7 @@ impl<'a, W: LayoutElement> Rows<'a, W> {
             let scale_in = |row: usize| {
                 let mut with = rows.clone();
                 with[row].push(idx);
-                self.max_scale(&with, min_scale)
+                self.max_scale(&with, min_scale, max_scale)
             };
             let mut best = (by_distance[0], scale_in(by_distance[0]));
             for &row in &by_distance[1..] {
