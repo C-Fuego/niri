@@ -1601,36 +1601,55 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     /// Every visible grid overview entry, as (window id, preview rect in monitor logical coords).
-    pub fn grid_overlay_items(&self) -> Vec<(W::Id, Rectangle<f64, Logical>)> {
-        let mut items = Vec::new();
+    /// Every visible grid preview as (window id, live rect, layout rect).
+    ///
+    /// Chips are only shown once the grid is fully open, and their live rects follow the
+    /// opening animation and hover rearrangements, like hymission's Active phase.
+    fn grid_overlay_entries(
+        &self,
+    ) -> Vec<(W::Id, Rectangle<f64, Logical>, Rectangle<f64, Logical>)> {
+        let mut out = Vec::new();
         for (ws, geo) in self.workspaces_with_render_geo() {
             let Some(go) = &ws.grid_overview else {
                 continue;
             };
-            if !go.open && !go.is_animation() {
+            if !go.is_fully_open() {
                 continue;
             }
             for (item, info) in &go.layout.entries {
-                let loc = geo.loc + info.target_pos;
-                items.push((item.window_id().clone(), Rectangle::new(loc, info.target_size)));
+                let (visual_pos, visual_scale) =
+                    ws.grid_item_render_visual_transform(go, item, info);
+                let source = info.target_size.downscale(info.target_scale.max(0.0001));
+                let live = Rectangle::new(geo.loc + visual_pos, source.upscale(visual_scale));
+                let layout = Rectangle::new(geo.loc + info.target_pos, info.target_size);
+                out.push((item.window_id().clone(), live, layout));
             }
         }
-        items
+        out
+    }
+
+    /// Every visible grid preview, as (window id, live rect).
+    pub fn grid_overlay_items(&self) -> Vec<(W::Id, Rectangle<f64, Logical>)> {
+        self.grid_overlay_entries()
+            .into_iter()
+            .map(|(id, live, _layout)| (id, live))
+            .collect()
     }
 
     /// Grid previews in approximate visual reading order, with their pick labels.
     pub fn grid_pick_labels(&self) -> Vec<(String, W::Id, Rectangle<f64, Logical>)> {
-        let mut items = self.grid_overlay_items();
-        items.sort_by(|a, b| {
-            a.1.loc
+        let mut entries = self.grid_overlay_entries();
+        // Order by the layout rect, so hover rearrangements don't renumber the labels.
+        entries.sort_by(|a, b| {
+            a.2.loc
                 .y
-                .total_cmp(&b.1.loc.y)
-                .then_with(|| a.1.loc.x.total_cmp(&b.1.loc.x))
+                .total_cmp(&b.2.loc.y)
+                .then_with(|| a.2.loc.x.total_cmp(&b.2.loc.x))
         });
-        items
+        entries
             .into_iter()
             .enumerate()
-            .map(|(i, (id, rect))| (super::grid_overview::pick_label_text(i), id, rect))
+            .map(|(i, (id, live, _layout))| (super::grid_overview::pick_label_text(i), id, live))
             .collect()
     }
 
