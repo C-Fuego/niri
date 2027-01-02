@@ -407,6 +407,9 @@ pub struct Layout<W: LayoutElement> {
     last_active_workspace_id: HashMap<String, WorkspaceId>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
+    /// Where an ongoing interactive move was grabbed: origin workspace and workspace-local
+    /// position, used to put the window back when the drag is cancelled with Escape.
+    interactive_move_origin: Option<(WorkspaceId, Point<f64, Logical>)>,
     /// Windows that are minimized, and therefore not part of any workspace.
     ///
     /// Minimized windows keep their tile so that restoring them preserves the size and the
@@ -831,6 +834,7 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            interactive_move_origin: None,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -859,6 +863,7 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            interactive_move_origin: None,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -5449,6 +5454,10 @@ impl<W: LayoutElement> Layout<W> {
             f64::clamp(pointer_offset_within_window.y / window_size.h, 0., 1.),
         );
 
+        self.interactive_move_origin = Some((
+            ws.id(),
+            grid_visual_transform.map_or(tile_offset, |(grid_tile_pos, _)| grid_tile_pos),
+        ));
         self.interactive_move = Some(InteractiveMoveState::Starting {
             window_id,
             pointer_delta: Point::from((0., 0.)),
@@ -5760,6 +5769,93 @@ impl<W: LayoutElement> Layout<W> {
         matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
     }
 
+    /// Cancels an ongoing interactive move (Escape while dragging), putting the window back
+    /// into its origin workspace near where it was grabbed.
+    pub fn interactive_move_cancel(&mut self) -> bool {
+        let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
+            return false;
+        };
+        let Some((origin_ws, local_pos)) = self.interactive_move_origin.take() else {
+            self.interactive_move = Some(InteractiveMoveState::Moving(move_));
+            return false;
+        };
+
+        for ws in self.workspaces_mut() {
+            ws.set_grid_grabbed_window(None);
+        }
+        for mon in self.monitors_mut() {
+            mon.dnd_scroll_gesture_end();
+        }
+        if !move_.is_floating {
+            for ws in self.workspaces_mut() {
+                ws.dnd_scroll_gesture_end();
+            }
+            move_.tile.animate_alpha(
+                INTERACTIVE_MOVE_ALPHA,
+                1.,
+                self.options.animations.window_movement.0,
+            );
+        }
+
+        let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
+            return false;
+        };
+        let Some(mon) = monitors.iter_mut().find(|mon| mon.output == move_.output) else {
+            return false;
+        };
+        let Some(ws_idx) = mon.idx_of_ws(origin_ws) else {
+            return false;
+        };
+
+        let mut tile = move_.tile;
+        let position = if move_.is_floating {
+            tile.floating_pos = None;
+            InsertPosition::Floating
+        } else {
+            let ws = &mut mon.workspaces[ws_idx];
+            ws.grid_insert_position(local_pos)
+                .unwrap_or_else(|| ws.scrolling_insert_position(local_pos))
+        };
+        let ws_id = mon.workspaces[ws_idx].id();
+
+        match position {
+            InsertPosition::NewColumn(column_idx) => {
+                mon.add_tile(
+                    tile,
+                    MonitorAddWindowTarget::Workspace {
+                        id: ws_id,
+                        column_idx: Some(column_idx),
+                    },
+                    ActivateWindow::Yes,
+                    false,
+                    move_.width,
+                    move_.is_full_width,
+                    false,
+                    None,
+                );
+            }
+            InsertPosition::InColumn(column_idx, tile_idx) => {
+                mon.add_tile_to_column(ws_idx, column_idx, Some(tile_idx), tile, true, false);
+            }
+            InsertPosition::Floating => {
+                mon.add_tile(
+                    tile,
+                    MonitorAddWindowTarget::Workspace {
+                        id: ws_id,
+                        column_idx: None,
+                    },
+                    ActivateWindow::Yes,
+                    false,
+                    move_.width,
+                    move_.is_full_width,
+                    true,
+                    None,
+                );
+            }
+        }
+        true
+    }
+
     pub fn interactive_move_end(&mut self, window: &W::Id) {
         let Some(move_) = &self.interactive_move else {
             return;
@@ -5813,6 +5909,7 @@ impl<W: LayoutElement> Layout<W> {
         let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
             unreachable!()
         };
+        self.interactive_move_origin = None;
 
         // The grab is over; let the grid focus settle on the drop target normally.
         for ws in self.workspaces_mut() {

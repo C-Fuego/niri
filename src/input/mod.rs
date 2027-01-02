@@ -839,6 +839,14 @@ impl State {
                 }
 
                 if pressed && modified == Some(Keysym::Escape) {
+                    // Cancel an ongoing window drag (hymission: Escape cancels the drag, and
+                    // does not close the overview).
+                    if this.niri.layout.interactive_move_cancel() {
+                        this.niri.suppressed_keys.insert(key_code);
+                        this.niri.queue_redraw_all();
+                        return ShouldInterceptResult::InterceptOnly;
+                    }
+
                     // Close grid overview on Escape.
                     if grid_should_close_on_escape(is_grid_overview_open, &this.niri.keyboard_focus)
                     {
