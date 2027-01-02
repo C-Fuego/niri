@@ -3657,10 +3657,12 @@ impl<W: LayoutElement> Workspace<W> {
             .get(focus)
             .is_some_and(|(item, _)| matches!(item, GridItem::Floating { .. }));
         let focused_tiling_on_top = self.active_tile_above_floating();
-        // While closing, a tiled focus ring must go under the floating windows: in the normal
-        // layout floating windows are above tiling ones, so otherwise the ring cuts across them
-        // during the return animation.
-        let rings_below_floating = is_closing && !focused_is_floating && !focused_tiling_on_top;
+        // While opening or closing, a tiled focus ring must go under the floating windows: in the
+        // normal layout floating windows are above tiling ones, so otherwise the ring cuts across
+        // them during the transition. Once the grid is fully open the ring goes above every cell
+        // again, as a sliding ring must pass over the other cells.
+        let rings_below_floating =
+            (is_closing || is_opening) && !focused_is_floating && !focused_tiling_on_top;
 
         // The focus rings go above every cell: a sliding ring passes over other cells and over
         // the one it slides to. They are hollow, so they never cover their own window.
