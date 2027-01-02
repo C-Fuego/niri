@@ -2783,6 +2783,11 @@ mod tests {
                     b: 1.0,
                     a: 1.0,
                 },
+                toggle_switch_mode: false,
+                switch_toggle_auto_next: true,
+                switch_release_key: "Super_L",
+                gesture_invert_vertical: false,
+                gesture_close_restores_focus: true,
             },
             magnifier: Magnifier {
                 off: false,

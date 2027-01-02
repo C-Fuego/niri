@@ -5525,10 +5525,17 @@ impl State {
             handled = true;
         }
 
+        // hymission gesture_invert_vertical: flip the vertical gesture delta.
+        let invert = self.niri.config.borrow().grid_overview.gesture_invert_vertical;
+        let grid_delta_y = if invert {
+            uninverted_delta_y
+        } else {
+            -uninverted_delta_y
+        };
         let res = self
             .niri
             .layout
-            .grid_gesture_update(-uninverted_delta_y, timestamp);
+            .grid_gesture_update(grid_delta_y, timestamp);
         if let Some(redraw) = res {
             if redraw {
                 self.niri.queue_redraw_all();

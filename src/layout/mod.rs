@@ -414,6 +414,8 @@ pub struct Layout<W: LayoutElement> {
     grid_drag: Option<GridDrag<W>>,
     /// hymission toggle switch mode session (the grid acts as an Alt-Tab switcher).
     grid_switch_session: bool,
+    /// Window focused before the grid overview opened (for gesture close focus restore).
+    grid_focus_before_open: Option<W::Id>,
     /// Windows that are minimized, and therefore not part of any workspace.
     ///
     /// Minimized windows keep their tile so that restoring them preserves the size and the
@@ -889,6 +891,7 @@ impl<W: LayoutElement> Layout<W> {
             interactive_move_origin: None,
             grid_drag: None,
             grid_switch_session: false,
+            grid_focus_before_open: None,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -920,6 +923,7 @@ impl<W: LayoutElement> Layout<W> {
             interactive_move_origin: None,
             grid_drag: None,
             grid_switch_session: false,
+            grid_focus_before_open: None,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -5445,7 +5449,18 @@ impl<W: LayoutElement> Layout<W> {
                 self.set_grid_overview_open_in_scope(true);
                 from = 0.;
             } else {
-                self.close_grid_overview();
+                // hymission resolveGestureExitFocus: restore the pre-open focus when enabled and
+                // that window still exists; otherwise activate the grid-focused window.
+                let restore = self.options.grid_overview.gesture_close_restores_focus
+                    && self
+                        .grid_focus_before_open
+                        .as_ref()
+                        .is_some_and(|id| self.has_window(id));
+                if restore {
+                    self.set_grid_overview_open_in_scope(false);
+                } else {
+                    self.close_grid_overview();
+                }
             }
         }
         let to = if open { 1. } else { 0. };
@@ -7420,6 +7435,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     fn set_grid_overview_open_in_scope(&mut self, open: bool) -> bool {
+        if open && !self.grid_overview_open_in_scope() {
+            self.grid_focus_before_open = self.focus().map(|w| w.id().clone());
+        }
         if !open {
             self.grid_drag = None;
             self.grid_switch_session = false;

@@ -622,6 +622,11 @@ pub struct GridOverview {
     pub switch_toggle_auto_next: bool,
     /// Key whose release commits the switch session (keysym name, e.g. "Super_L").
     pub switch_release_key: String,
+    /// Invert the vertical gesture direction (hymission `gesture_invert_vertical`).
+    pub gesture_invert_vertical: bool,
+    /// Closing the overview by gesture restores the focus from before opening
+    /// (hymission `gesture_close_restores_focus`, default true).
+    pub gesture_close_restores_focus: bool,
 }
 
 
@@ -863,6 +868,8 @@ impl Default for GridOverview {
             toggle_switch_mode: false,
             switch_toggle_auto_next: true,
             switch_release_key: "Super_L".to_owned(),
+            gesture_invert_vertical: false,
+            gesture_close_restores_focus: true,
         }
     }
 }
@@ -1091,6 +1098,10 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub switch_release_key: Option<String>,
     #[knuffel(child, unwrap(argument))]
+    pub gesture_invert_vertical: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub gesture_close_restores_focus: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
     pub hide_bar_animation_move_multiplier: Option<FloatOrInt<0, 2>>,
     #[knuffel(child, unwrap(argument))]
     pub hide_bar_animation_scale_divisor: Option<FloatOrInt<1, 100>>,
@@ -1240,6 +1251,12 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(v) = part.switch_toggle_auto_next {
             self.switch_toggle_auto_next = v;
+        }
+        if let Some(v) = part.gesture_invert_vertical {
+            self.gesture_invert_vertical = v;
+        }
+        if let Some(v) = part.gesture_close_restores_focus {
+            self.gesture_close_restores_focus = v;
         }
         if let Some(v) = &part.focus_hover_thickness {
             self.focus_hover_thickness = v.0;
