@@ -2328,6 +2328,11 @@ pub enum GridOverlayChipKind {
         hovered: bool,
         empty: bool,
     },
+    SearchBar {
+        text: String,
+        count: String,
+        placeholder: bool,
+    },
 }
 
 /// One overlay chip (close button or pick label) in monitor logical coordinates.

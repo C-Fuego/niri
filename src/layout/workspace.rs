@@ -137,6 +137,11 @@ pub struct Workspace<W: LayoutElement> {
     /// What the grid overview showed when it last closed, for the next one to pick up from.
     last_grid_layout: Option<GridLayout<W>>,
 
+    /// Whether the grid overview search bar is active (reserves the header band).
+    grid_search_active: bool,
+    /// Lowercase search query used to filter grid overview items.
+    grid_search_query: String,
+
     /// Unique ID of this workspace.
     id: WorkspaceId,
 }
@@ -313,6 +318,8 @@ impl<W: LayoutElement> Workspace<W> {
             layout_config,
             grid_overview: None,
             last_grid_layout: None,
+            grid_search_active: false,
+            grid_search_query: String::new(),
             id: WorkspaceId::next(),
         }
     }
@@ -377,6 +384,8 @@ impl<W: LayoutElement> Workspace<W> {
             layout_config,
             grid_overview: None,
             last_grid_layout: None,
+            grid_search_active: false,
+            grid_search_query: String::new(),
             id: WorkspaceId::next(),
         }
     }
@@ -440,27 +449,46 @@ impl<W: LayoutElement> Workspace<W> {
     fn grid_overview_area(&self) -> Rectangle<f64, Logical> {
         let mut area = self.working_area;
         let cfg = &self.options.grid_overview;
-        if !cfg.only_active_workspace && !cfg.workspace_strip_force_show {
-            return area;
+        if cfg.only_active_workspace || cfg.workspace_strip_force_show {
+            let reserve =
+                cfg.workspace_strip_thickness.max(48.) + cfg.workspace_strip_gap.max(0.);
+            match cfg.workspace_strip_anchor {
+                niri_config::WorkspaceStripAnchor::Left => {
+                    let cut = reserve.min((area.size.w - 64.).max(0.));
+                    area.loc.x += cut;
+                    area.size.w -= cut;
+                }
+                niri_config::WorkspaceStripAnchor::Right => {
+                    let cut = reserve.min((area.size.w - 64.).max(0.));
+                    area.size.w -= cut;
+                }
+                niri_config::WorkspaceStripAnchor::Top => {
+                    let cut = reserve.min((area.size.h - 64.).max(0.));
+                    area.loc.y += cut;
+                    area.size.h -= cut;
+                }
+            }
         }
-        let reserve = cfg.workspace_strip_thickness.max(48.) + cfg.workspace_strip_gap.max(0.);
-        match cfg.workspace_strip_anchor {
-            niri_config::WorkspaceStripAnchor::Left => {
-                let cut = reserve.min((area.size.w - 64.).max(0.));
-                area.loc.x += cut;
-                area.size.w -= cut;
-            }
-            niri_config::WorkspaceStripAnchor::Right => {
-                let cut = reserve.min((area.size.w - 64.).max(0.));
-                area.size.w -= cut;
-            }
-            niri_config::WorkspaceStripAnchor::Top => {
-                let cut = reserve.min((area.size.h - 64.).max(0.));
-                area.loc.y += cut;
-                area.size.h -= cut;
-            }
+        // Search header band at the top (hymission reserves 64px there).
+        if self.grid_search_active {
+            let cut = 64f64.min((area.size.h - 64.).max(0.));
+            area.loc.y += cut;
+            area.size.h -= cut;
         }
         area
+    }
+
+    /// Sets the grid overview search filter. Recomputes the open grid when it changes.
+    pub fn set_grid_search(&mut self, active: bool, query: &str) {
+        let query = query.to_lowercase();
+        if self.grid_search_active == active && self.grid_search_query == query {
+            return;
+        }
+        self.grid_search_active = active;
+        self.grid_search_query = query;
+        if self.is_grid_overview_open() {
+            self.recompute_grid_overview_layout(true);
+        }
     }
 
     pub fn toggle_grid_overview(&mut self) {
@@ -1355,7 +1383,42 @@ impl<W: LayoutElement> Workspace<W> {
                     (item, source)
                 }),
         );
+        if !self.grid_search_query.is_empty() {
+            items.retain(|(item, _)| self.grid_item_matches_search(item));
+        }
         items
+    }
+
+    fn grid_item_matches_search(&self, item: &GridItem<W>) -> bool {
+        let query = &self.grid_search_query;
+        if query.is_empty() {
+            return true;
+        }
+        match item {
+            GridItem::Floating { window_id } => self
+                .floating
+                .tiles()
+                .find(|t| t.window().id() == window_id)
+                .is_some_and(|t| crate::layout::window_matches_search(t.window(), query)),
+            GridItem::Column { col_idx, .. } => self
+                .scrolling
+                .columns()
+                .nth(*col_idx)
+                .is_some_and(|col| {
+                    col.tiles()
+                        .any(|(tile, _)| crate::layout::window_matches_search(tile.window(), query))
+                }),
+            GridItem::Tab {
+                col_idx, tile_idx, ..
+            } => self
+                .scrolling
+                .columns()
+                .nth(*col_idx)
+                .and_then(|col| col.tiles().nth(*tile_idx))
+                .is_some_and(|(tile, _)| {
+                    crate::layout::window_matches_search(tile.window(), query)
+                }),
+        }
     }
 
     fn grid_item_for_window(&self, id: &W::Id) -> Option<GridItem<W>> {

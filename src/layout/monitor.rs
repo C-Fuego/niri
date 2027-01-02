@@ -93,6 +93,12 @@ pub struct Monitor<W: LayoutElement> {
     /// Independent of individual workspace grids so that opening the first window on an empty
     /// workspace does not drop the progress back to 0 (which would flash the bar back in).
     grid_overview_visual: Option<Animation>,
+    /// Whether the grid overview search bar is active.
+    grid_search_active: bool,
+    /// Current grid search query (as typed).
+    grid_search_query: String,
+    /// Cursor position in `grid_search_query`, in bytes.
+    grid_search_cursor: usize,
     /// Clock for driving animations.
     pub(super) clock: Clock,
     /// Configurable properties of the layout as received from the parent layout.
@@ -368,6 +374,9 @@ impl<W: LayoutElement> Monitor<W> {
             overview_progress: None,
             grid_overview_open: false,
             grid_overview_visual: None,
+            grid_search_active: false,
+            grid_search_query: String::new(),
+            grid_search_cursor: 0,
             workspace_switch: None,
             clock,
             base_options,
@@ -1806,7 +1815,208 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
+        if self.grid_search_active && self.grid_overview_open {
+            let header = self.grid_search_header_rect();
+            let bar_h = 44f64.min(header.size.h.max(0.));
+            let bar_w = (header.size.w - 32.).clamp(200., 520.);
+            let rect = Rectangle::new(
+                Point::from((
+                    header.loc.x + (header.size.w - bar_w) / 2.,
+                    header.loc.y + ((header.size.h - bar_h) / 2.).max(0.),
+                )),
+                Size::from((bar_w, bar_h)),
+            );
+            chips.push(GridOverlayChip {
+                rect,
+                kind: GridOverlayChipKind::SearchBar {
+                    text: self.grid_search_query.clone(),
+                    count: format!("{} results", self.grid_search_result_count()),
+                    placeholder: self.grid_search_query.is_empty(),
+                },
+            });
+        }
+
         chips
+    }
+
+    /// Area available to the grid overview after the strip band (before the search header).
+    fn grid_strip_reserved_area(&self) -> Rectangle<f64, Logical> {
+        use niri_config::WorkspaceStripAnchor;
+        let mut area = self.working_area;
+        let cfg = &self.options.grid_overview;
+        if cfg.only_active_workspace || cfg.workspace_strip_force_show {
+            let reserve =
+                cfg.workspace_strip_thickness.max(48.) + cfg.workspace_strip_gap.max(0.);
+            match cfg.workspace_strip_anchor {
+                WorkspaceStripAnchor::Left => {
+                    let cut = reserve.min((area.size.w - 64.).max(0.));
+                    area.loc.x += cut;
+                    area.size.w -= cut;
+                }
+                WorkspaceStripAnchor::Right => {
+                    let cut = reserve.min((area.size.w - 64.).max(0.));
+                    area.size.w -= cut;
+                }
+                WorkspaceStripAnchor::Top => {
+                    let cut = reserve.min((area.size.h - 64.).max(0.));
+                    area.loc.y += cut;
+                    area.size.h -= cut;
+                }
+            }
+        }
+        area
+    }
+
+    /// The 64px search header band at the top of the strip-reserved grid area.
+    fn grid_search_header_rect(&self) -> Rectangle<f64, Logical> {
+        let area = self.grid_strip_reserved_area();
+        let h = 64f64.min(area.size.h.max(0.));
+        Rectangle::new(area.loc, Size::from((area.size.w, h)))
+    }
+
+    /// Whether the grid overview search bar is active.
+    pub fn grid_search_active(&self) -> bool {
+        self.grid_search_active
+    }
+
+    /// Current search query as typed.
+    pub fn grid_search_query(&self) -> &str {
+        &self.grid_search_query
+    }
+
+    /// Cursor position in the search query, in bytes.
+    pub fn grid_search_cursor(&self) -> usize {
+        self.grid_search_cursor
+    }
+
+    /// Opens the search bar and clears any previous query.
+    pub fn start_grid_search(&mut self) {
+        if self.grid_search_active {
+            return;
+        }
+        self.grid_search_active = true;
+        self.grid_search_query.clear();
+        self.grid_search_cursor = 0;
+        self.apply_grid_search();
+    }
+
+    /// Closes the search bar and restores all grid previews.
+    pub fn stop_grid_search(&mut self) {
+        if !self.grid_search_active && self.grid_search_query.is_empty() {
+            return;
+        }
+        self.grid_search_active = false;
+        self.grid_search_query.clear();
+        self.grid_search_cursor = 0;
+        self.apply_grid_search();
+    }
+
+    fn apply_grid_search(&mut self) {
+        let active = self.grid_search_active;
+        let query = self.grid_search_query.clone();
+        for ws in &mut self.workspaces {
+            ws.set_grid_search(active, &query);
+        }
+    }
+
+    pub fn grid_search_insert_char(&mut self, ch: char) {
+        if !self.grid_search_active {
+            return;
+        }
+        let mut idx = self.grid_search_cursor.min(self.grid_search_query.len());
+        while idx > 0 && !self.grid_search_query.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        self.grid_search_query.insert(idx, ch);
+        self.grid_search_cursor = idx + ch.len_utf8();
+        self.apply_grid_search();
+    }
+
+    pub fn grid_search_backspace(&mut self) {
+        if !self.grid_search_active {
+            return;
+        }
+        let mut idx = self.grid_search_cursor.min(self.grid_search_query.len());
+        while idx > 0 && !self.grid_search_query.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return;
+        }
+        let prev = self.grid_search_query[..idx]
+            .chars()
+            .next_back()
+            .map(|c| idx - c.len_utf8())
+            .unwrap_or(0);
+        self.grid_search_query.replace_range(prev..idx, "");
+        self.grid_search_cursor = prev;
+        self.apply_grid_search();
+    }
+
+    pub fn grid_search_delete(&mut self) {
+        if !self.grid_search_active {
+            return;
+        }
+        let mut idx = self.grid_search_cursor.min(self.grid_search_query.len());
+        while idx > 0 && !self.grid_search_query.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        if idx >= self.grid_search_query.len() {
+            return;
+        }
+        let next = self.grid_search_query[idx..]
+            .chars()
+            .next()
+            .map(|c| idx + c.len_utf8())
+            .unwrap_or(self.grid_search_query.len());
+        self.grid_search_query.replace_range(idx..next, "");
+        self.grid_search_cursor = idx;
+        self.apply_grid_search();
+    }
+
+    pub fn grid_search_cursor_left(&mut self) {
+        let mut idx = self.grid_search_cursor.min(self.grid_search_query.len());
+        while idx > 0 && !self.grid_search_query.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return;
+        }
+        self.grid_search_cursor = self.grid_search_query[..idx]
+            .chars()
+            .next_back()
+            .map(|c| idx - c.len_utf8())
+            .unwrap_or(0);
+    }
+
+    pub fn grid_search_cursor_right(&mut self) {
+        let mut idx = self.grid_search_cursor.min(self.grid_search_query.len());
+        while idx > 0 && !self.grid_search_query.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        if idx >= self.grid_search_query.len() {
+            return;
+        }
+        self.grid_search_cursor = self.grid_search_query[idx..]
+            .chars()
+            .next()
+            .map(|c| idx + c.len_utf8())
+            .unwrap_or(self.grid_search_query.len());
+    }
+
+    /// Number of windows matching the current search query across the searched workspaces.
+    ///
+    /// Like hymission's scope, only-active-workspace searches just the active workspace.
+    pub fn grid_search_result_count(&self) -> usize {
+        let query = self.grid_search_query.to_lowercase();
+        let only_active = self.options.grid_overview.only_active_workspace;
+        self.workspaces
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !only_active || *idx == self.active_workspace_idx)
+            .flat_map(|(_, ws)| ws.windows())
+            .filter(|w| crate::layout::window_matches_search(*w, &query))
+            .count()
     }
 
     /// Whether the workspace strip should be shown right now.
@@ -2006,6 +2216,16 @@ impl<W: LayoutElement> Monitor<W> {
         let changed = self.grid_overview_open != open;
         self.grid_overview_open = open;
 
+        // Opening or closing the overview always resets the search state.
+        if changed && (self.grid_search_active || !self.grid_search_query.is_empty()) {
+            self.grid_search_active = false;
+            self.grid_search_query.clear();
+            self.grid_search_cursor = 0;
+            for ws in &mut self.workspaces {
+                ws.set_grid_search(false, "");
+            }
+        }
+
         if changed {
             let from = self.grid_overview_visual_progress();
             let to = if open { 1. } else { 0. };
@@ -2038,9 +2258,12 @@ impl<W: LayoutElement> Monitor<W> {
     /// Opens or closes the grid of a workspace that came from elsewhere to match this monitor.
     fn sync_workspace_grid_overview(&mut self, workspace_idx: usize) {
         let open = self.grid_overview_open;
+        let search_active = self.grid_search_active;
+        let search_query = self.grid_search_query.clone();
         let Some(ws) = self.workspaces.get_mut(workspace_idx) else {
             return;
         };
+        ws.set_grid_search(search_active, &search_query);
         if open {
             if ws.has_windows() {
                 ws.open_grid_overview();
@@ -2054,7 +2277,10 @@ impl<W: LayoutElement> Monitor<W> {
         if !self.grid_overview_open {
             return;
         }
+        let search_active = self.grid_search_active;
+        let search_query = self.grid_search_query.clone();
         if let Some(ws) = self.workspaces.get_mut(workspace_idx) {
+            ws.set_grid_search(search_active, &search_query);
             if ws.has_windows() {
                 ws.open_grid_overview();
             }

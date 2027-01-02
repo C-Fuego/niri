@@ -156,6 +156,16 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 hovered.hash(&mut h);
                 empty.hash(&mut h);
             }
+            GridOverlayChipKind::SearchBar {
+                text,
+                count,
+                placeholder,
+            } => {
+                4u8.hash(&mut h);
+                text.hash(&mut h);
+                count.hash(&mut h);
+                placeholder.hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -279,7 +289,56 @@ fn render_chips<R: NiriRenderer>(
                 cr.set_source_rgba(br as f64, bgc as f64, bb as f64, ba as f64);
                 cr.rectangle(x, y, w, h);
                 cr.fill()?;
+            }
+            GridOverlayChipKind::SearchBar {
+                text,
+                count,
+                placeholder,
+            } => {
+                let x = c.rect.loc.x * scale - f64::from(px0);
+                let y = c.rect.loc.y * scale - f64::from(py0);
+                let w = c.rect.size.w * scale;
+                let h = c.rect.size.h * scale;
+                let radius = (h * 0.24).min(14. * scale);
 
+                rounded_rect(&cr, x, y, w, h, radius);
+                cr.set_source_rgba(0.07, 0.08, 0.10, 0.92);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(1., 1., 1., 0.14);
+                cr.set_line_width((1.0 * scale).max(1.0));
+                cr.stroke()?;
+
+                let font_size = (h * 0.36).clamp(11. * scale, 20. * scale);
+                let mut font = FontDescription::from_string(&format!("sans {font_size:.1}px"));
+                font.set_absolute_size(font_size * 1024.);
+
+                let pad = 14. * scale;
+                let layout = pangocairo::functions::create_layout(&cr);
+                layout.context().set_round_glyph_positions(false);
+                layout.set_font_description(Some(&font));
+                let shown = if *placeholder {
+                    "Search windows"
+                } else {
+                    text.as_str()
+                };
+                layout.set_text(shown);
+                let (_tw, th) = layout.pixel_size();
+                if *placeholder {
+                    cr.set_source_rgba(0.75, 0.78, 0.82, 0.55);
+                } else {
+                    cr.set_source_rgba(0.95, 0.96, 0.98, 0.95);
+                }
+                cr.move_to(x + pad, y + (h - f64::from(th)) / 2.);
+                pangocairo::functions::show_layout(&cr, &layout);
+
+                let count_layout = pangocairo::functions::create_layout(&cr);
+                count_layout.context().set_round_glyph_positions(false);
+                count_layout.set_font_description(Some(&font));
+                count_layout.set_text(count);
+                let (cw, ch) = count_layout.pixel_size();
+                cr.set_source_rgba(0.75, 0.78, 0.82, 0.55);
+                cr.move_to(x + w - pad - f64::from(cw), y + (h - f64::from(ch)) / 2.);
+                pangocairo::functions::show_layout(&cr, &count_layout);
             }
         }
     }

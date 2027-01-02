@@ -138,12 +138,38 @@ pub enum SizingMode {
     Fullscreen,
 }
 
+/// Case-insensitive window title/app-id match for the grid overview search.
+pub(crate) fn window_matches_search<W: LayoutElement>(window: &W, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if window
+        .title()
+        .is_some_and(|t| t.to_lowercase().contains(query_lower))
+    {
+        return true;
+    }
+    window
+        .app_id()
+        .is_some_and(|a| a.to_lowercase().contains(query_lower))
+}
+
 pub trait LayoutElement {
     /// Type that can be used as a unique ID of this element.
     type Id: PartialEq + std::fmt::Debug + Clone;
 
     /// Unique ID of this element.
     fn id(&self) -> &Self::Id;
+
+    /// Window title, if this element is a window.
+    fn title(&self) -> Option<String> {
+        None
+    }
+
+    /// Window app ID, if this element is a window.
+    fn app_id(&self) -> Option<String> {
+        None
+    }
 
     /// Updates the config for the element.
     fn update_config(&mut self, blur_config: niri_config::Blur) {
@@ -6900,6 +6926,60 @@ impl<W: LayoutElement> Layout<W> {
             mon.switch_workspace_in_grid_overview(ws_idx);
             *active_monitor_idx = mon_idx;
         }
+    }
+
+    /// Whether the grid overview search bar is active on the active monitor.
+    pub fn grid_search_active(&self) -> bool {
+        self.active_monitor_ref()
+            .is_some_and(|m| m.grid_search_active())
+    }
+
+    pub fn start_grid_search(&mut self) {
+        if let Some(mon) = self.active_monitor() {
+            mon.start_grid_search();
+        }
+    }
+
+    pub fn stop_grid_search(&mut self) {
+        if let Some(mon) = self.active_monitor() {
+            mon.stop_grid_search();
+        }
+    }
+
+    pub fn grid_search_insert_char(&mut self, ch: char) {
+        if let Some(mon) = self.active_monitor() {
+            mon.grid_search_insert_char(ch);
+        }
+    }
+
+    pub fn grid_search_backspace(&mut self) {
+        if let Some(mon) = self.active_monitor() {
+            mon.grid_search_backspace();
+        }
+    }
+
+    pub fn grid_search_delete(&mut self) {
+        if let Some(mon) = self.active_monitor() {
+            mon.grid_search_delete();
+        }
+    }
+
+    pub fn grid_search_cursor_left(&mut self) {
+        if let Some(mon) = self.active_monitor() {
+            mon.grid_search_cursor_left();
+        }
+    }
+
+    pub fn grid_search_cursor_right(&mut self) {
+        if let Some(mon) = self.active_monitor() {
+            mon.grid_search_cursor_right();
+        }
+    }
+
+    /// Navigates the grid focus in `dir` while the grid overview is open.
+    pub fn grid_navigate(&mut self, dir: GridDirection) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(|ws| ws.grid_navigate(dir))
     }
 
     /// Sets the window under the pointer for grid hover expansion.

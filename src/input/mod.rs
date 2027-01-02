@@ -58,6 +58,7 @@ use crate::dbus::freedesktop_a11y::KbMonBlock;
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell::GlobalShortcutsPortalBinds;
 use crate::input::click_grab::ClickGrab;
+use crate::layout::grid_overview::GridDirection;
 use crate::layout::scrolling::ScrollDirection;
 use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, KeyboardFocus, Niri, PointContents, PointerVisibility, State};
@@ -774,6 +775,69 @@ impl State {
 
                 let is_grid_overview_open = grid_overview_takes_keys(&this.niri);
 
+                // Grid overview search: `/` opens it, and while it's active the keyboard types
+                // into the query (hymission search semantics).
+                if is_grid_overview_open {
+                    if pressed
+                        && modifiers.is_empty()
+                        && modified == Some(Keysym::slash)
+                        && !this.niri.layout.grid_search_active()
+                    {
+                        this.niri.layout.start_grid_search();
+                        this.niri.suppressed_keys.insert(key_code);
+                        this.niri.queue_redraw_all();
+                        return ShouldInterceptResult::InterceptOnly;
+                    }
+
+                    if this.niri.layout.grid_search_active() && pressed && modifiers.is_empty() {
+                        let handled = match modified {
+                            Some(Keysym::Escape) => {
+                                this.niri.layout.stop_grid_search();
+                                true
+                            }
+                            Some(Keysym::BackSpace) => {
+                                this.niri.layout.grid_search_backspace();
+                                true
+                            }
+                            Some(Keysym::Delete) => {
+                                this.niri.layout.grid_search_delete();
+                                true
+                            }
+                            Some(Keysym::Left) => {
+                                this.niri.layout.grid_search_cursor_left();
+                                true
+                            }
+                            Some(Keysym::Right) => {
+                                this.niri.layout.grid_search_cursor_right();
+                                true
+                            }
+                            Some(Keysym::Up) => {
+                                this.niri.layout.grid_navigate(GridDirection::Up)
+                            }
+                            Some(Keysym::Down) => {
+                                this.niri.layout.grid_navigate(GridDirection::Down)
+                            }
+                            Some(Keysym::Return) | Some(Keysym::KP_Enter) => {
+                                this.niri.layout.confirm_grid_selection();
+                                true
+                            }
+                            _ => modified
+                                .and_then(|k| k.key_char())
+                                .filter(|c| !c.is_control())
+                                .map(|c| {
+                                    this.niri.layout.grid_search_insert_char(c);
+                                    true
+                                })
+                                .unwrap_or(false),
+                        };
+                        if handled {
+                            this.niri.suppressed_keys.insert(key_code);
+                            this.niri.queue_redraw_all();
+                            return ShouldInterceptResult::InterceptOnly;
+                        }
+                    }
+                }
+
                 if pressed && modified == Some(Keysym::Escape) {
                     // Close grid overview on Escape.
                     if grid_should_close_on_escape(is_grid_overview_open, &this.niri.keyboard_focus)
@@ -816,6 +880,7 @@ impl State {
                 if pressed
                     && modifiers.is_empty()
                     && grid_overview_takes_keys(&this.niri)
+                    && !this.niri.layout.grid_search_active()
                     && this.handle_grid_pick_label(modified)
                 {
                     this.niri.suppressed_keys.insert(key_code);
