@@ -7662,7 +7662,15 @@ impl Niri {
 
             push_grid_overlay!();
 
-            mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()));
+            let drag = self
+                .layout
+                .grid_drag()
+                .and_then(|d| d.hovered_card.map(|c| (&d.window, c)));
+            mon.render_workspace_strip_previews(
+                ctx.r(),
+                &mut |elem| push(elem.into()),
+                drag,
+            );
 
             push_strip_backdrop!();
 
@@ -7724,7 +7732,11 @@ impl Niri {
 
             push_grid_overlay!();
 
-            mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()));
+            let drag = self
+                .layout
+                .grid_drag()
+                .and_then(|d| d.hovered_card.map(|c| (&d.window, c)));
+            mon.render_workspace_strip_previews(ctx.r(), &mut |elem| push(elem.into()), drag);
 
             push_strip_backdrop!();
 

@@ -3008,6 +3008,8 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         mut ctx: RenderCtx<R>,
         push: &mut dyn FnMut(MonitorRenderElement<R>),
+        // Dragged preview window and the strip card index under the pointer, if any.
+        drag: Option<(&W::Id, usize)>,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
@@ -3052,6 +3054,26 @@ impl<W: LayoutElement> Monitor<W> {
             };
             ws.render_scrolling(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
             ws.render_floating(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
+
+            // Drop preview: draw the dragged window's real content inside the hovered card.
+            if drag.is_some_and(|(_, hovered)| hovered == idx) {
+                if let Some((drag_window, _)) = drag {
+                    let tile = self.workspaces.iter().find_map(|ws| {
+                        ws.tiles_with_render_positions()
+                            .find(|(tile, _, _)| tile.window().id() == drag_window)
+                            .map(|(tile, pos, _)| (tile, pos))
+                    });
+                    if let Some((tile, tile_pos)) = tile {
+                        let xray_pos = XrayPos::default();
+                        tile.render(ctx.r(), tile_pos, xray_pos, false, &mut |elem| {
+                            let elem: super::scrolling::ScrollingSpaceRenderElement<R> =
+                                elem.into();
+                            let elem: WorkspaceRenderElement<R> = elem.into();
+                            push_ws(elem);
+                        });
+                    }
+                }
+            }
         }
 
     }
