@@ -81,6 +81,19 @@ impl MoveGrab {
     }
 
     fn on_ungrab(&mut self, data: &mut State) {
+        // Dropping a grid preview on a workspace strip card moves the window to that workspace.
+        let strip_target = if self.gesture == GestureState::Move {
+            data.niri.output_under(self.new_location).and_then(|(output, pos)| {
+                let output = output.clone();
+                data.niri
+                    .layout
+                    .grid_workspace_strip_at_pos(&output, pos)
+                    .map(|ws_idx| (output, ws_idx))
+            })
+        } else {
+            None
+        };
+
         let layout = &mut data.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
@@ -105,7 +118,12 @@ impl MoveGrab {
                     layout.activate_window(&self.window);
                 }
             }
-            GestureState::Move => layout.interactive_move_end(&self.window),
+            GestureState::Move => {
+                if let Some((output, ws_idx)) = &strip_target {
+                    layout.interactive_move_end_on_strip(&self.window, output, *ws_idx);
+                }
+                layout.interactive_move_end(&self.window);
+            }
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }

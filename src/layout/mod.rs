@@ -5719,6 +5719,35 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
+    /// Redirect an ongoing grid drag to the workspace card under the pointer.
+    ///
+    /// Rewrites the drop position to the center of that workspace's render area, so the regular
+    /// drop logic (`interactive_move_end`) targets it. Returns false if there is nothing to
+    /// redirect (e.g. the window isn't being dragged on this output).
+    pub fn interactive_move_end_on_strip(
+        &mut self,
+        window: &W::Id,
+        output: &Output,
+        ws_idx: usize,
+    ) -> bool {
+        let Some(geo) = self
+            .monitor_for_output(output)
+            .and_then(|mon| mon.workspaces_render_geo().nth(ws_idx))
+        else {
+            return false;
+        };
+
+        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
+            return false;
+        };
+        if move_.tile.window().id() != window || move_.output != *output {
+            return false;
+        }
+
+        move_.pointer_pos_within_output = geo.loc + geo.size.to_point().downscale(2.);
+        true
+    }
+
     pub fn interactive_move_end(&mut self, window: &W::Id) {
         let Some(move_) = &self.interactive_move else {
             return;
