@@ -80,12 +80,13 @@ fn layout_length(v: f64, c: &NaturalConfig) -> f64 {
 }
 
 fn boost_for(w: &NaturalInput, inner: Rect, c: &NaturalConfig) -> f64 {
-    // hymission measures the window's height against the content height. For landscape windows
-    // that is the short edge; niri's tiled columns are tall and narrow, so generalize to the
-    // short edge ratio: it matches hymission for landscape windows and boosts narrow columns too.
-    let win_short = layout_length(w.natural.size.w, c).min(layout_length(w.natural.size.h, c));
-    let inner_short = inner.size.w.min(inner.size.h).max(1.0);
-    let ratio = (win_short / inner_short).clamp(0., 1.);
+    // hymission measures the window's height against the content height. niri's tiled columns
+    // are full-height with varying widths, so use the area share instead: it captures both
+    // narrow columns and short floating windows while staying 1.0 for full-content windows.
+    let w_len = layout_length(w.natural.size.w, c);
+    let h_len = layout_length(w.natural.size.h, c);
+    let inner_area = (inner.size.w * inner.size.h).max(1.0);
+    let ratio = (w_len * h_len / inner_area).clamp(0., 1.);
     let boost = c.small_window_boost + (1. - c.small_window_boost) * ratio;
     boost.max(1e-3)
 }
