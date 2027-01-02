@@ -7034,6 +7034,7 @@ fn grid_layout_items(tiled: &[GridTiledSpec], floating: &[GridFloatingSpec]) -> 
         let source = GridSource {
             size: Size::from((w, h)),
             pos: None,
+            natural_pos: None,
         };
         items.push((item, source));
     }
@@ -7042,6 +7043,7 @@ fn grid_layout_items(tiled: &[GridTiledSpec], floating: &[GridFloatingSpec]) -> 
         let source = GridSource {
             size: Size::from((w, h)),
             pos: Some(Point::from((x, y))),
+            natural_pos: None,
         };
         items.push((GridItem::Floating { window_id: id }, source));
     }
@@ -7320,7 +7322,8 @@ fn grid_up_from_a_centered_last_row_goes_to_the_cell_above_it() {
             let source = GridSource {
                 size: Size::from((400., 400.)),
                 pos: None,
-            };
+            natural_pos: None,
+        };
             (item, source)
         })
         .collect();
@@ -7369,7 +7372,8 @@ fn grid_retarget_during_spring_overshoot_doesnt_jump() {
                 let source = GridSource {
                     size: Size::from((*w, 300.)),
                     pos: None,
-                };
+            natural_pos: None,
+        };
                 (GridItem::Floating { window_id: id + 1 }, source)
             })
             .collect::<Vec<_>>()
@@ -7424,7 +7428,8 @@ fn grid_column_inserted_in_the_middle_doesnt_take_over_its_neighbours_cell() {
                 let source = GridSource {
                     size: Size::from((400., 300.)),
                     pos: None,
-                };
+            natural_pos: None,
+        };
                 (item, source)
             })
             .collect::<Vec<_>>()
@@ -13190,7 +13195,8 @@ fn grid_floating_only_windows_stay_in_their_rows() {
             GridSource {
                 size: Size::from((500., 300.)),
                 pos: Some(Point::from((x, y))),
-            },
+            natural_pos: None,
+        },
         )
     };
     // Three windows at the top, three in the middle, three at the bottom.

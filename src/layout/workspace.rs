@@ -1366,7 +1366,29 @@ impl<W: LayoutElement> Workspace<W> {
             .scrolling
             .grid_overview_items()
             .into_iter()
-            .map(|(item, size)| (item, GridSource { size, pos: None }))
+            .map(|(item, size)| {
+                let natural_pos = match &item {
+                    GridItem::Column { col_idx, .. } => Some(Point::from((
+                        self.scrolling.column_natural_x(*col_idx),
+                        0.,
+                    ))),
+                    GridItem::Tab {
+                        col_idx, tile_idx, ..
+                    } => Some(Point::from((
+                        self.scrolling.column_natural_x(*col_idx),
+                        self.scrolling.tile_natural_offset(*col_idx, *tile_idx).y,
+                    ))),
+                    GridItem::Floating { .. } => None,
+                };
+                (
+                    item,
+                    GridSource {
+                        size,
+                        pos: None,
+                        natural_pos,
+                    },
+                )
+            })
             .collect();
         items.extend(
             self.floating
@@ -1379,6 +1401,7 @@ impl<W: LayoutElement> Workspace<W> {
                     let source = GridSource {
                         size: tile.tile_size(),
                         pos: Some(pos),
+                        natural_pos: Some(pos),
                     };
                     (item, source)
                 }),

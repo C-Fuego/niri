@@ -3264,6 +3264,19 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.animate_view_offset_to_column(None, self.active_column_idx, None);
     }
 
+    /// Natural x of a column relative to the current view, in workspace logical coords.
+    pub fn column_natural_x(&self, column_idx: usize) -> f64 {
+        self.column_x(column_idx) - self.view_pos()
+    }
+
+    /// Natural offset of a tile inside its column.
+    pub fn tile_natural_offset(&self, column_idx: usize, tile_idx: usize) -> Point<f64, Logical> {
+        self.columns
+            .get(column_idx)
+            .and_then(|col| col.tiles().nth(tile_idx).map(|(_, off)| off))
+            .unwrap_or_else(|| Point::from((0., 0.)))
+    }
+
     pub fn view_pos(&self) -> f64 {
         self.column_x(self.active_column_idx) + self.view_offset.current()
     }

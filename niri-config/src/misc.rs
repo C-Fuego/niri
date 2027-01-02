@@ -577,6 +577,16 @@ pub struct GridOverview {
     /// Duration of the hover/selected relayout animation in milliseconds.
     pub hover_relayout_duration: f64,
     pub hover_relayout_curve: HoverRelayoutCurve,
+    /// Which layout engine to use for the grid overview.
+    pub layout_engine: GridLayoutEngine,
+    /// Natural layout: how much to enlarge windows shorter than the content area.
+    pub small_window_boost: f64,
+    /// Natural layout: minimum window length used for layout, in logical pixels.
+    pub min_window_length: f64,
+    /// Natural layout: minimum preview short edge, in logical pixels.
+    pub min_preview_short_edge: f64,
+    /// Natural layout: minimum preview scale before degrading.
+    pub min_slot_scale: f64,
     /// When true, the grid overview shows only the active workspace and displays a workspace strip.
     pub only_active_workspace: bool,
     pub workspace_strip_anchor: WorkspaceStripAnchor,
@@ -633,6 +643,16 @@ pub enum WorkspaceStripEmptyMode {
     Existing,
     /// Also show empty slots for missing workspace indices.
     Continuous,
+}
+
+/// Which layout engine the grid overview uses.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GridLayoutEngine {
+    /// Uniform-scale rows/bands grid (niri's original layout).
+    #[default]
+    Grid,
+    /// hymission-style natural layout: preserve relative positions and boost small windows.
+    Natural,
 }
 
 /// Easing curve for the hover/selected preview relayout animation.
@@ -799,6 +819,11 @@ impl Default for GridOverview {
             hover_expand_scale: 1.18,
             hover_relayout_duration: 140.,
             hover_relayout_curve: HoverRelayoutCurve::EaseOutCubic,
+            layout_engine: GridLayoutEngine::Grid,
+            small_window_boost: 1.35,
+            min_window_length: 120.,
+            min_preview_short_edge: 32.,
+            min_slot_scale: 0.10,
             only_active_workspace: false,
             workspace_strip_anchor: WorkspaceStripAnchor::Left,
             workspace_strip_thickness: 160.,
@@ -993,6 +1018,16 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub hover_relayout_curve: Option<HoverRelayoutCurve>,
     #[knuffel(child, unwrap(argument))]
+    pub layout_engine: Option<GridLayoutEngine>,
+    #[knuffel(child, unwrap(argument))]
+    pub small_window_boost: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub min_window_length: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub min_preview_short_edge: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub min_slot_scale: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
     pub only_active_workspace: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub workspace_strip_anchor: Option<WorkspaceStripAnchor>,
@@ -1104,6 +1139,21 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(v) = part.hover_relayout_curve {
             self.hover_relayout_curve = v;
+        }
+        if let Some(v) = part.layout_engine {
+            self.layout_engine = v;
+        }
+        if let Some(v) = &part.small_window_boost {
+            self.small_window_boost = v.0;
+        }
+        if let Some(v) = &part.min_window_length {
+            self.min_window_length = v.0;
+        }
+        if let Some(v) = &part.min_preview_short_edge {
+            self.min_preview_short_edge = v.0;
+        }
+        if let Some(v) = &part.min_slot_scale {
+            self.min_slot_scale = v.0;
         }
         if let Some(only_active_workspace) = part.only_active_workspace {
             self.only_active_workspace = only_active_workspace;

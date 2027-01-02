@@ -15,6 +15,7 @@ use crate::render_helpers::renderer::NiriRenderer;
 
 mod bands;
 mod expansion;
+mod natural;
 mod rows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,8 @@ pub struct GridSource {
     pub size: Size<f64, Logical>,
     /// For a floating window, its position on the workspace, which the grid keeps it close to.
     pub pos: Option<Point<f64, Logical>>,
+    /// Natural position on the workspace for any item, used by the natural layout engine.
+    pub natural_pos: Option<Point<f64, Logical>>,
 }
 
 impl<W: LayoutElement> PartialEq for GridItem<W> {
@@ -1745,6 +1748,12 @@ impl<W: LayoutElement> GridLayout<W> {
             return Self::empty();
         }
 
+        if config.layout_engine == niri_config::GridLayoutEngine::Natural {
+            if let Some(layout) = Self::compute_natural(items, area, config) {
+                return layout;
+            }
+        }
+
         let padding = config.padding;
         let content = Rectangle::new(
             Point::from((area.loc.x + padding.left, area.loc.y + padding.top)),
@@ -1856,6 +1865,85 @@ impl<W: LayoutElement> GridLayout<W> {
     /// arrangement unless another one is clearly better, keeps its scale unless the windows
     /// could grow by more than a little, and keeps the floating windows in the lines of the
     /// bands they were in unless starting over is clearly better.
+    /// hymission-style natural layout: preserve relative positions and boost small windows.
+    fn compute_natural(
+        items: &[(GridItem<W>, GridSource)],
+        area: Rectangle<f64, Logical>,
+        config: &niri_config::GridOverview,
+    ) -> Option<Self> {
+        let padding = config.padding;
+        let cfg = natural::NaturalConfig {
+            outer_padding_left: padding.left,
+            outer_padding_right: padding.right,
+            outer_padding_top: padding.top,
+            outer_padding_bottom: padding.bottom,
+            column_spacing: config.gap.max(0.),
+            row_spacing: config.gap.max(0.),
+            min_window_length: config.min_window_length,
+            min_preview_short_edge: config.min_preview_short_edge,
+            small_window_boost: config.small_window_boost.clamp(0.1, 4.),
+            max_preview_scale: config.max_scale.clamp(0., 1.),
+            min_slot_scale: config.min_slot_scale.clamp(0., 1.),
+        };
+
+        let mut inputs = Vec::with_capacity(items.len());
+        for (idx, (item, source)) in items.iter().enumerate() {
+            let pos = source
+                .natural_pos
+                .or(source.pos)
+                .unwrap_or_else(|| Point::from((0., 0.)));
+            let floating = matches!(item, GridItem::Floating { .. });
+            let (column_id, column_index, column_member_index, horizontal_stack) = match item {
+                GridItem::Column { col_idx, .. } => (Some(*col_idx as u64), *col_idx, 0, false),
+                GridItem::Tab {
+                    col_idx, tile_idx, ..
+                } => (
+                    Some(((*col_idx as u64) << 32) | *tile_idx as u64),
+                    *col_idx,
+                    *tile_idx,
+                    false,
+                ),
+                GridItem::Floating { .. } => (None, idx, 0, false),
+            };
+            inputs.push(natural::NaturalInput {
+                natural: Rectangle::new(pos, source.size),
+                floating,
+                column_id,
+                column_index,
+                column_member_index,
+                horizontal_stack,
+                row_group: 0,
+                index: idx,
+            });
+        }
+
+        let slots = natural::compute(&inputs, area, &cfg)?;
+        let mut entries = Vec::with_capacity(items.len());
+        let mut scale_sum = 0.;
+        for ((item, _), slot) in items.iter().zip(&slots) {
+            scale_sum += slot.scale;
+            entries.push((
+                item.clone(),
+                GridEntryInfo {
+                    row: None,
+                    target_pos: slot.target.loc,
+                    target_size: slot.target.size,
+                    target_scale: slot.scale,
+                },
+            ));
+        }
+        let scale = scale_sum / items.len().max(1) as f64;
+        Some(Self {
+            scale,
+            wrap: 1.,
+            gap: config.gap,
+            entries,
+            arrangement: None,
+            lines: Vec::new(),
+            float_rows: Vec::new(),
+        })
+    }
+
     fn compute_bands(
         items: &[(GridItem<W>, GridSource)],
         bands: &Bands<W>,
