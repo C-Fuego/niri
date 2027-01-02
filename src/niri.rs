@@ -7165,7 +7165,7 @@ impl Niri {
         }
     }
 
-    pub fn render<R: NiriRenderer>(
+    pub fn render<R: NiriCaptureRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         output: &Output,
@@ -7237,7 +7237,7 @@ impl Niri {
         self.clear_xray_elements(output);
     }
 
-    fn render_inner<R: NiriRenderer>(
+    fn render_inner<R: NiriCaptureRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         output: &Output,
