@@ -504,8 +504,8 @@ pub struct GridDropAnim<W: LayoutElement> {
     pub to_scale: f64,
     pub start: std::time::Duration,
     pub duration: f64,
-    /// Strip card workspace index to drop into.
-    pub target_ws: Option<usize>,
+    /// Workspace id to drop into (ids survive workspace list changes during the animation).
+    pub target_ws: Option<WorkspaceId>,
     /// Preview window to insert next to.
     pub next_to: Option<W::Id>,
 }
@@ -3937,7 +3937,7 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn are_animations_ongoing(&self, output: Option<&Output>) -> bool {
         if let Some(drag) = &self.grid_drag {
-            if drag.drop_anim.is_some() {
+            if drag.drop_anim.is_some() && output.map_or(true, |o| o == &drag.output) {
                 return true;
             }
             let t = self
@@ -5854,6 +5854,21 @@ impl<W: LayoutElement> Layout<W> {
         }) else {
             return false;
         };
+
+        // Base (non-expanded) grid cell rect, so the fly-back target doesn't keep the hover
+        // expansion that is cleared when the drag starts.
+        let base_rect = self.monitor_for_output(output).and_then(|mon| {
+            mon.workspaces_with_render_geo().find_map(|(ws, geo)| {
+                let go = ws.grid_overview.as_ref()?;
+                let (_, info) = go
+                    .layout
+                    .entries
+                    .iter()
+                    .find(|(item, _)| item.window_id() == window)?;
+                Some(Rectangle::new(geo.loc + info.target_pos, info.target_size))
+            })
+        });
+        let rect = base_rect.unwrap_or(rect);
         // Clear the hover expansion so nothing stays enlarged while dragging.
         for mon in self.monitors_mut() {
             let idx = mon.active_workspace_idx;
@@ -5883,9 +5898,17 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn grid_preview_drag_update(&mut self, pointer: Point<f64, Logical>) {
-        let Some(output) = self.grid_drag.as_ref().map(|d| d.output.clone()) else {
+        let Some((output, window)) = self
+            .grid_drag
+            .as_ref()
+            .map(|d| (d.output.clone(), d.window.clone()))
+        else {
             return;
         };
+        if !self.workspaces().any(|(_, _, ws)| ws.has_window(&window)) {
+            self.grid_drag = None;
+            return;
+        }
         let card = self.monitor_for_output(&output).and_then(|mon| {
             let idx = mon.grid_workspace_strip_at(pointer)?;
             let (_, cards) = mon.workspace_strip_layout()?;
@@ -5928,6 +5951,16 @@ impl<W: LayoutElement> Layout<W> {
     /// Progress (0..1) of the 110ms strip-card dim fade-in, if a card is hovered.
     pub fn grid_drag_dim(&self) -> Option<f64> {
         let drag = self.grid_drag.as_ref()?;
+        if let Some(anim) = &drag.drop_anim {
+            let t = (self
+                .clock
+                .now_unadjusted()
+                .saturating_sub(anim.start)
+                .as_secs_f64()
+                / anim.duration.max(0.001))
+                .clamp(0., 1.);
+            return Some((1. - t).max(0.));
+        }
         drag.hovered_card?;
         let t = (self
             .clock
@@ -5955,16 +5988,28 @@ impl<W: LayoutElement> Layout<W> {
         let from_pointer = drag.pointer;
         let from_scale = drag.scale_factor;
 
+        let drag_ws = self
+            .workspaces()
+            .find_map(|(_, _, ws)| ws.has_window(&window).then(|| ws.id()));
         let strip = self.monitor_for_output(output).and_then(|mon| {
             let idx = mon.grid_workspace_strip_at(pointer)?;
             let (_, cards) = mon.workspace_strip_layout()?;
-            cards.get(idx).map(|(_, rect, _)| (idx, *rect))
+            let rect = cards.get(idx).map(|(_, rect, _)| *rect)?;
+            let ws_id = mon.workspaces.get(idx)?.id();
+            // Dropping onto the window's own workspace is a cancel (fly back), not a move.
+            (Some(ws_id) != drag_ws).then_some((ws_id, rect))
         });
         let preview_target = if strip.is_none() {
             self.monitor_for_output(output).and_then(|mon| {
                 mon.grid_overlay_items()
                     .into_iter()
-                    .find(|(id, rect)| id != &window && rect.contains(pointer))
+                    .find(|(id, rect)| {
+                        id != &window
+                            && rect.contains(pointer)
+                            && self
+                                .workspaces()
+                                .any(|(_, _, ws)| ws.has_window(id) && !ws.is_floating(id))
+                    })
                     .map(|(id, rect)| (id, rect))
             })
         } else {
@@ -5972,9 +6017,9 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         let (target_rect, target_ws, next_to, duration, to_scale) =
-            if let Some((idx, rect)) = strip {
+            if let Some((ws_id, rect)) = strip {
                 let scale = (rect.size.w * 0.8 / preview_size.w.max(1.)).clamp(0.05, 1.0);
-                (rect, Some(idx), None, 0.220, scale)
+                (rect, Some(ws_id), None, 0.220, scale)
             } else if let Some((id, rect)) = preview_target {
                 let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
                 (rect, None, Some(id), 0.220, scale)
@@ -6004,7 +6049,7 @@ impl<W: LayoutElement> Layout<W> {
     fn grid_preview_drag_commit(
         &mut self,
         drag: &GridDrag<W>,
-        target_ws: Option<usize>,
+        target_ws: Option<WorkspaceId>,
         next_to: Option<W::Id>,
     ) -> bool {
         let mut removed = None;
@@ -6025,12 +6070,12 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         };
 
-        let target = if let Some(ws_idx) = target_ws {
-            let Some(ws) = mon.workspaces.get(ws_idx) else {
+        let target = if let Some(ws_id) = target_ws {
+            if mon.idx_of_ws(ws_id).is_none() {
                 return false;
-            };
+            }
             MonitorAddWindowTarget::Workspace {
-                id: ws.id(),
+                id: ws_id,
                 column_idx: None,
             }
         } else if let Some(id) = next_to.as_ref() {
@@ -7288,6 +7333,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     fn set_grid_overview_open_in_scope(&mut self, open: bool) -> bool {
+        if !open {
+            self.grid_drag = None;
+        }
         let all_monitors = self.grid_all_monitors();
         let MonitorSet::Normal {
             monitors,
