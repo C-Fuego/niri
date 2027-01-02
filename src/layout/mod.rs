@@ -5837,8 +5837,10 @@ impl<W: LayoutElement> Layout<W> {
             );
         }
 
-        // Dragging in the overview shouldn't switch the workspace and so on.
-        let allow_to_activate_workspace = !self.overview_open;
+        // Dragging in the overview shouldn't switch the workspace and so on. Like hymission, a
+        // strip-card drop moves the window but keeps the overview on the source workspace.
+        let allow_to_activate_workspace =
+            !self.overview_open && move_.strip_target_workspace.is_none();
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
