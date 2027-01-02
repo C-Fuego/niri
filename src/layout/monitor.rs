@@ -1591,13 +1591,31 @@ impl<W: LayoutElement> Monitor<W> {
             .fold(0.0_f64, f64::max)
     }
 
+    /// Visual progress of the grid overview, treating a strip-only (all workspaces empty)
+    /// overview as fully open even though no workspace has a grid animation to report progress.
+    pub fn grid_overview_visual_progress(&self) -> f64 {
+        let progress = self.grid_overview_progress().clamp(0., 1.);
+        if progress > 0.001 {
+            return progress;
+        }
+        let any_grid = self
+            .workspaces
+            .iter()
+            .any(|ws| ws.is_grid_overview_open() || ws.is_grid_overview_animation());
+        if self.grid_overview_open && !any_grid {
+            1.
+        } else {
+            progress
+        }
+    }
+
     /// Backdrop tint (rgb, alpha) for the grid overview, if enabled and opening.
     pub fn grid_backdrop_dim(&self) -> Option<([f32; 3], f32)> {
         let bd = self.options.grid_overview.backdrop?;
         if bd.off {
             return None;
         }
-        let progress = self.grid_overview_progress();
+        let progress = self.grid_overview_visual_progress();
         if progress <= 0.0 {
             return None;
         }
@@ -1780,8 +1798,9 @@ impl<W: LayoutElement> Monitor<W> {
             return None;
         }
         // Use the animated progress so the bar slides back in during the closing animation,
-        // even though `grid_overview_open` is already false.
-        let hiddenness = self.grid_overview_progress().clamp(0., 1.);
+        // even though `grid_overview_open` is already false. An empty strip-only overview has no
+        // workspace grid progress, so treat it as fully open.
+        let hiddenness = self.grid_overview_visual_progress();
         if hiddenness <= 0.001 && !self.grid_overview_open {
             return None;
         }

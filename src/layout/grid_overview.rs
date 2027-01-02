@@ -163,8 +163,6 @@ pub struct GridOverview<W: LayoutElement> {
     hovered_window: Option<W::Id>,
     /// Active hover/selected preview expansion, if any.
     expansion: Option<GridExpansion<W>>,
-    /// The (selected, hovered) windows the current expansion was computed for.
-    expand_key: Option<(Option<W::Id>, Option<W::Id>)>,
     /// Area the current layout was computed for, for expansion bounds.
     layout_area: Option<Rectangle<f64, Logical>>,
     /// While a window is interactively grabbed, the focus belongs to the grabbed window itself.
@@ -231,7 +229,6 @@ impl<W: LayoutElement> GridOverview<W> {
             rearrange_anim: None,
             hovered_window: None,
             expansion: None,
-            expand_key: None,
             layout_area: None,
             grabbed_window: None,
             flying_in_windows: Vec::new(),
@@ -256,7 +253,6 @@ impl<W: LayoutElement> GridOverview<W> {
     /// scales, animations and the minimized highlight would all freeze at that point.
     pub(super) fn update_config(&mut self, options: Rc<Options>) {
         self.options = options;
-        self.expand_key = None;
         self.refresh_expansion();
     }
 
@@ -321,7 +317,6 @@ impl<W: LayoutElement> GridOverview<W> {
             || (selected_scale <= 1.001 && !hover_active)
         {
             self.expansion = None;
-            self.expand_key = None;
             return;
         }
 
@@ -331,7 +326,6 @@ impl<W: LayoutElement> GridOverview<W> {
         } else {
             None
         };
-        let selected_id = selected_index.map(|i| self.layout.entries[i].0.window_id().clone());
         let hovered_index = if hover_active {
             self.hovered_window.as_ref().and_then(|id| {
                 self.layout
@@ -342,25 +336,14 @@ impl<W: LayoutElement> GridOverview<W> {
         } else {
             None
         };
-        let hovered_id = hovered_index.map(|i| self.layout.entries[i].0.window_id().clone());
-
-        let key = (selected_id, hovered_id);
-        if self.expand_key.as_ref() == Some(&key) && self.expansion.is_some() {
-            return;
-        }
-        self.expand_key = Some(key);
 
         let Some(area) = self.layout_area else {
             return;
         };
-        let padding = cfg.padding;
-        let bounds = Rectangle::new(
-            Point::from((area.loc.x + padding.left, area.loc.y + padding.top)),
-            Size::from((
-                (area.size.w - padding.left - padding.right).max(1.),
-                (area.size.h - padding.top - padding.bottom).max(1.),
-            )),
-        );
+        // hymission's layout leaves outer padding inside its content rect, so previews can grow
+        // into that margin. niri's grid fills its padded content, so use the full grid area as
+        // the expansion bounds; otherwise edge cells are capped at scale 1.
+        let bounds = area;
 
         let base: Vec<Rectangle<f64, Logical>> = self
             .layout
@@ -404,6 +387,31 @@ impl<W: LayoutElement> GridOverview<W> {
             );
         }
 
+        let new_targets: Vec<_> = self
+            .layout
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (item, _))| (item.clone(), targets[i].loc, targets[i].size, scales[i]))
+            .collect();
+
+        // Window commits call compute_layout() often. If the expansion targets did not actually
+        // change, keep the running animation instead of restarting it from the current frame.
+        if let Some(exp) = &self.expansion {
+            let same = exp.targets.len() == new_targets.len()
+                && exp.targets.iter().zip(&new_targets).all(|(a, b)| {
+                    a.0.window_id() == b.0.window_id()
+                        && (a.1.x - b.1.x).abs() <= 0.01
+                        && (a.1.y - b.1.y).abs() <= 0.01
+                        && (a.2.w - b.2.w).abs() <= 0.01
+                        && (a.2.h - b.2.h).abs() <= 0.01
+                        && (a.3 - b.3).abs() <= 0.001
+                });
+            if same {
+                return;
+            }
+        }
+
         let from: Vec<(W::Id, Point<f64, Logical>, f64)> = self
             .layout
             .entries
@@ -412,14 +420,6 @@ impl<W: LayoutElement> GridOverview<W> {
                 let (pos, scale) = self.current_expansion_visual(item, info);
                 (item.window_id().clone(), pos, scale)
             })
-            .collect();
-
-        let new_targets: Vec<_> = self
-            .layout
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, (item, _))| (item.clone(), targets[i].loc, targets[i].size, scales[i]))
             .collect();
 
         let curve = match cfg.hover_relayout_curve {
@@ -478,7 +478,6 @@ impl<W: LayoutElement> GridOverview<W> {
         self.open = !self.open;
         self.rearrange_anim = None;
         self.expansion = None;
-        self.expand_key = None;
         if !self.open {
             self.hovered_window = None;
         }
@@ -511,7 +510,6 @@ impl<W: LayoutElement> GridOverview<W> {
         self.open = true;
         self.rearrange_anim = None;
         self.expansion = None;
-        self.expand_key = None;
         self.window_transition_starts.clear();
         self.flying_in_windows.clear();
         self.close_start_progress = 1.;
@@ -684,8 +682,9 @@ impl<W: LayoutElement> GridOverview<W> {
         self.entry_scales = new_scales;
         self.focus = self.focus.min(self.layout.entries.len().saturating_sub(1));
         self.layout_area = Some(area);
-        // The base geometry may have changed; rebuild the expansion targets from it.
-        self.expand_key = None;
+        // The base geometry may have changed; rebuild the expansion targets from it. When the
+        // resulting targets are unchanged this keeps the running animation instead of restarting
+        // it (window commits call this often, which would otherwise freeze the animation).
         self.refresh_expansion();
 
         restart_rearrange
