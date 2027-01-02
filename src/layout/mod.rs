@@ -5863,11 +5863,6 @@ impl<W: LayoutElement> Layout<W> {
         }) else {
             return false;
         };
-        tracing::info!(
-            "grid drag begin: pointer={pointer:?} rect={rect:?} grab_offset={:?} preview_size={:?}",
-            pointer - rect.loc,
-            rect.size
-        );
         self.grid_drag = Some(GridDrag {
             window: window.clone(),
             output: output.clone(),
@@ -5993,14 +5988,9 @@ impl<W: LayoutElement> Layout<W> {
             };
 
         let target_center = target_rect.loc + target_rect.size.to_point().downscale(2.);
-        let to_pointer = target_center - preview_size.to_point().downscale(to_scale / 2.)
+        let to_pointer = target_center - preview_size.to_point().upscale(to_scale / 2.)
             + grab_offset.upscale(to_scale);
 
-        tracing::info!(
-            "grid drag drop anim start: duration={duration:.3} from_pointer={from_pointer:?} \
-             to_pointer={to_pointer:?} from_scale={from_scale:.3} to_scale={to_scale:.3} \
-             origin_rect={origin_rect:?} preview_size={preview_size:?} grab_offset={grab_offset:?}"
-        );
         if let Some(drag) = self.grid_drag.as_mut() {
             drag.drop_anim = Some(GridDropAnim {
                 from_pointer,
@@ -6083,15 +6073,11 @@ impl<W: LayoutElement> Layout<W> {
             let t = (now.saturating_sub(anim.start).as_secs_f64() / anim.duration.max(0.001))
                 .clamp(0., 1.);
             let eased = 1. - (1. - t).powi(3);
-            drag.pointer = anim.from_pointer + (anim.to_pointer - anim.from_pointer).downscale(eased);
+            drag.pointer = anim.from_pointer + (anim.to_pointer - anim.from_pointer).upscale(eased);
             drag.scale_factor = anim.from_scale + (anim.to_scale - anim.from_scale) * eased;
             if t < 1.0 {
                 return;
             }
-            tracing::info!(
-                "grid drag drop anim done: elapsed={:.3}",
-                now.saturating_sub(anim.start).as_secs_f64()
-            );
             (anim.target_ws, anim.next_to.clone())
         };
 
