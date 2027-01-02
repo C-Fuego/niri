@@ -1251,7 +1251,7 @@ impl<W: LayoutElement> Workspace<W> {
             .is_some_and(|go| go.open && go.window_was_added_while_open(id))
     }
 
-    fn recompute_grid_overview_layout(&mut self, restart_rearrange: bool) -> bool {
+    pub(super) fn recompute_grid_overview_layout(&mut self, restart_rearrange: bool) -> bool {
         let items = self.grid_overview_items();
         let working_area = self.grid_overview_area();
 

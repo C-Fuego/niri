@@ -5925,6 +5925,12 @@ impl<W: LayoutElement> Layout<W> {
             removed.is_floating,
             None,
         );
+
+        // Refresh every open grid layout so no stale preview (and its close button/pick label)
+        // is left behind in the source workspace.
+        for ws in self.workspaces_mut() {
+            ws.recompute_grid_overview_layout(false);
+        }
         true
     }
 
