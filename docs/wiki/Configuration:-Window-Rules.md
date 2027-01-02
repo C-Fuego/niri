@@ -690,7 +690,7 @@ Values:
 The default behavior, when this rule is unset, picks between focusing and marking the window urgent based on the serial that the application provides when creating the activation token.
 Requests with a valid serial focus the target window, and requests without a serial mark it urgent.
 
-Requests with a set, but invalid, serial, are always ignored, which you can change with the [`honor-xdg-activation-with-invalid-serial`](https://niri-wm.github.io/niri/Configuration%3A-Debug-Options.html#honor-xdg-activation-with-invalid-serial) debug flag.
+Requests with a set, but invalid, serial, are always ignored, which you can change with the [`honor-xdg-activation-with-invalid-serial`](./Configuration:-Debug-Options.md#honor-xdg-activation-with-invalid-serial) debug flag.
 
 This is useful for apps that steal focus on incoming messages or when opening popup windows like Picture-in-Picture.
 
@@ -752,7 +752,7 @@ Opacity is applied to every surface of the window individually, so subsurfaces a
 
 ![Screenshot showing Adwaita Demo with a semitransparent pop-up menu.](./img/opacity-popup.png)
 
-Also, focus ring and border with background will show through semitransparent windows (see `prefer-no-csd` and the `draw-border-with-background` window rule below).
+Also, focus ring and border with background will show through semitransparent windows (see [`prefer-no-csd`](./Configuration:-Miscellaneous.md#prefer-no-csd) and the [`draw-border-with-background`](#draw-border-with-background) window rule below).
 
 Opacity can be toggled on or off for a window using the [`toggle-window-rule-opacity`](./Configuration:-Key-Bindings.md#toggle-window-rule-opacity) action.
 
@@ -783,6 +783,12 @@ Whether the request is actually honored depends on the output's
 [`allow-tearing`](./Configuration:-Outputs.md#allow-tearing) setting, which by default only lets the
 focused fullscreen window tear. If you want a windowed application to tear, set `allow-tearing true`
 on the output as well.
+
+If you want to make the focused window semitransparent, for example for background blur in a terminal, use the terminal's own opacity setting rather than niri's.
+The terminal's own setting can keep text and colored cells fully opaque for better legibility.
+Similarly, for GTK apps, prefer to set background transparency via GTK theme CSS.
+
+![Alacritty with nvim comparison: Alacritty's own opacity at the top, and niri's on the bottom.](./img/opacity-comparison.jpg)
 
 #### `variable-refresh-rate`
 
