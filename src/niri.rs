@@ -7759,12 +7759,15 @@ impl Niri {
                         if elems.is_empty() {
                             continue;
                         }
+                        state.bar_hide_offscreen.borrow().clear();
                         let t1_res = state
                             .bar_hide_offscreen
                             .borrow()
                             .render(ctx.renderer, Scale::from(scale), &elems);
-                        if let Ok((_, _, data)) = &t1_res {
-                            tracing::info!("bar blur: t1 states = {:?}", data.states);
+                        if let Ok((t1, _, _)) = &t1_res {
+                            use smithay::backend::renderer::element::Element as _;
+                            let dmg = t1.damage_snapshot().map(|d| d.current_commit());
+                            tracing::info!("bar blur: t1 damage_snapshot = {:?}", dmg);
                         }
                         let Ok((t1, _sync, _data)) = t1_res else {
                             tracing::info!("bar blur: offscreen1 render failed");
