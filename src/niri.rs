@@ -7581,10 +7581,13 @@ impl Niri {
                     self.output_under(pos)
                         .and_then(|(o, p)| (o == output).then_some(p))
                 });
+                let grid_dragging = self.layout.grid_drag().is_some();
                 let chips = mon.grid_overlay_chips(
                     pointer_in_output,
-                    self.layout.is_interactive_move(),
-                    self.layout.interactive_moved_window_aspect(),
+                    self.layout.is_interactive_move() || grid_dragging,
+                    self.layout
+                        .interactive_moved_window_aspect()
+                        .or_else(|| self.layout.grid_drag_aspect()),
                 );
                 if let Some(elem) = self.grid_overlay_ui.render(ctx.renderer, output, &chips) {
                     push(OutputRenderElements::UniversalTexture(elem));

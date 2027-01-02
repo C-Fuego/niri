@@ -507,6 +507,8 @@ pub struct GridDrag<W: LayoutElement> {
     pub preview_size: Size<f64, Logical>,
     /// Original grid preview rect (monitor-local coordinates).
     pub origin_rect: Rectangle<f64, Logical>,
+    /// Scale factor for the floating copy (shrinks over a workspace strip card).
+    pub scale_factor: f64,
 }
 
 #[derive(Debug)]
@@ -5820,18 +5822,58 @@ impl<W: LayoutElement> Layout<W> {
             grab_offset: pointer - rect.loc,
             preview_size: rect.size,
             origin_rect: rect,
+            scale_factor: 1.0,
         });
+
+        // Dim the original cell so it reads as "being dragged away".
+        let anim = self.options.animations.window_movement.0;
+        for ws in self.workspaces_mut() {
+            if let Some(tile) = ws.tiles_mut().find(|t| t.window().id() == window) {
+                tile.animate_alpha(1., 0.4, anim);
+            }
+        }
         true
     }
 
     pub fn grid_preview_drag_update(&mut self, pointer: Point<f64, Logical>) {
+        let Some(output) = self.grid_drag.as_ref().map(|d| d.output.clone()) else {
+            return;
+        };
+        let card_w = self.monitor_for_output(&output).and_then(|mon| {
+            let idx = mon.grid_workspace_strip_at(pointer)?;
+            let (_, cards) = mon.workspace_strip_layout()?;
+            cards.get(idx).map(|(_, rect, _)| rect.size.w)
+        });
         if let Some(drag) = &mut self.grid_drag {
             drag.pointer = pointer;
+            drag.scale_factor = if let Some(card_w) = card_w {
+                (card_w * 0.8 / drag.preview_size.w.max(1.)).clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
         }
     }
 
     pub fn grid_preview_drag_cancel(&mut self) {
-        self.grid_drag = None;
+        let Some(drag) = self.grid_drag.take() else {
+            return;
+        };
+        self.restore_grid_drag_tile_alpha(&drag.window);
+    }
+
+    fn restore_grid_drag_tile_alpha(&mut self, window: &W::Id) {
+        let anim = self.options.animations.window_movement.0;
+        for ws in self.workspaces_mut() {
+            if let Some(tile) = ws.tiles_mut().find(|t| t.window().id() == window) {
+                tile.animate_alpha(0.4, 1., anim);
+            }
+        }
+    }
+
+    pub fn grid_drag_aspect(&self) -> Option<f64> {
+        self.grid_drag
+            .as_ref()
+            .map(|d| d.preview_size.w / d.preview_size.h.max(1.))
     }
 
     /// Finishes a preview-only grid drag. Dropping on a workspace strip card moves the window
@@ -5841,6 +5883,7 @@ impl<W: LayoutElement> Layout<W> {
         let Some(drag) = self.grid_drag.take() else {
             return false;
         };
+        self.restore_grid_drag_tile_alpha(&drag.window);
         if &drag.output != output {
             return false;
         }
@@ -6861,7 +6904,8 @@ impl<W: LayoutElement> Layout<W> {
         let scale = Scale::from(drag.output.current_scale().fractional_scale());
         let zoom = self.overview_zoom();
         let origin = drag.pointer - drag.grab_offset;
-        let preview_scale = (drag.preview_size.w / tile.window_size().w.max(1.)) * zoom;
+        let preview_scale =
+            (drag.preview_size.w / tile.window_size().w.max(1.)) * zoom * drag.scale_factor;
         let xray_pos = XrayPos::new(origin, preview_scale);
 
         tile.render(ctx, origin, xray_pos, false, &mut |elem| {
