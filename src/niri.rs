@@ -7714,7 +7714,7 @@ impl Niri {
             let mut bar_blur_alpha = None;
             if let Some(h) = strip_bar_hide.as_mut() {
                 if h.blur > 0.001 {
-                    bar_blur_alpha = Some(h.alpha * (0.2 + 0.8 * h.blur));
+                    bar_blur_alpha = Some(h.alpha * h.blur);
                     h.alpha *= (1.0 - h.blur) * (1.0 - h.blur);
                 }
             }
