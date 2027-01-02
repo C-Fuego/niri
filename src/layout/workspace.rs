@@ -3652,16 +3652,33 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
 
+        let focused_is_floating = layout
+            .entries
+            .get(focus)
+            .is_some_and(|(item, _)| matches!(item, GridItem::Floating { .. }));
+        let focused_tiling_on_top = self.active_tile_above_floating();
+        // While closing, a tiled focus ring must go under the floating windows: in the normal
+        // layout floating windows are above tiling ones, so otherwise the ring cuts across them
+        // during the return animation.
+        let rings_below_floating = is_closing && !focused_is_floating && !focused_tiling_on_top;
+
         // The focus rings go above every cell: a sliding ring passes over other cells and over
         // the one it slides to. They are hollow, so they never cover their own window.
-        if matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused) {
-            // The tab indicators sit in the band of the focus rings, so they go above them.
-            go.render_tab_indicators(ctx.renderer, &mut |elem| {
-                let elem: ScrollingSpaceRenderElement<R> = elem.into();
-                push(elem.into())
-            });
-            go.render_tab_indicator_slots(ctx.renderer, &mut |elem| push(elem.into()));
-            go.render_focus_rings(ctx.renderer, &mut |elem| push(elem.into()));
+        macro_rules! push_grid_overlays {
+            () => {{
+                // The tab indicators sit in the band of the focus rings, so they go above them.
+                go.render_tab_indicators(ctx.renderer, &mut |elem| {
+                    let elem: ScrollingSpaceRenderElement<R> = elem.into();
+                    push(elem.into())
+                });
+                go.render_tab_indicator_slots(ctx.renderer, &mut |elem| push(elem.into()));
+                go.render_focus_rings(ctx.renderer, &mut |elem| push(elem.into()));
+            }};
+        }
+
+        if matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused) && !rings_below_floating
+        {
+            push_grid_overlays!();
         }
 
         {
@@ -3794,7 +3811,8 @@ impl<W: LayoutElement> Workspace<W> {
             let mut render_grid_item = |ctx: &mut RenderCtx<R>,
                                         item: &GridItem<W>,
                                         info: &GridEntryInfo,
-                                        is_focused: bool| {
+                                        is_focused: bool,
+                                        push: &mut dyn FnMut(WorkspaceRenderElement<R>)| {
                 if !pass_allows(item, is_focused) {
                     return;
                 }
@@ -3974,7 +3992,7 @@ impl<W: LayoutElement> Workspace<W> {
                         && !is_flying_item(item)
                         && !item_is_minimized(item)
                     {
-                        render_grid_item(&mut ctx, item, info, is_focused);
+                        render_grid_item(&mut ctx, item, info, is_focused, push);
                     }
                 }
             }
@@ -3983,7 +4001,6 @@ impl<W: LayoutElement> Workspace<W> {
             // items while preserving the existing within-layer focus and tab ordering. A focused
             // tiling item that is above the floating windows outside the grid stays above them
             // here too, so it doesn't change layers as the grid opens or closes.
-            let focused_tiling_on_top = self.active_tile_above_floating();
             // The first pass renders only that focused tiling item.
             for (render_floating_layer, only_focused) in
                 [(false, true), (true, false), (false, false)]
@@ -4009,7 +4026,7 @@ impl<W: LayoutElement> Workspace<W> {
                         && !is_flying_item(item)
                         && !(is_closing && item_is_minimized(item))
                     {
-                        render_grid_item(&mut ctx, item, info, true);
+                        render_grid_item(&mut ctx, item, info, true, push);
                     }
                 }
 
@@ -4030,7 +4047,7 @@ impl<W: LayoutElement> Workspace<W> {
                             && !is_flying_item(item)
                             && !(is_closing && item_is_minimized(item))
                         {
-                            render_grid_item(&mut ctx, item, info, false);
+                            render_grid_item(&mut ctx, item, info, false, push);
                         }
                     }
                 }
@@ -4046,7 +4063,7 @@ impl<W: LayoutElement> Workspace<W> {
                             && !is_flying_item(item)
                             && !(is_closing && item_is_minimized(item))
                         {
-                            render_grid_item(&mut ctx, item, info, false);
+                            render_grid_item(&mut ctx, item, info, false, push);
                         }
                     }
                 }
@@ -4069,7 +4086,16 @@ impl<W: LayoutElement> Workspace<W> {
                         continue;
                     }
 
-                    render_grid_item(&mut ctx, item, info, false);
+                    render_grid_item(&mut ctx, item, info, false, push);
+                }
+
+                // Draw the closing tiled focus ring under the floating layer.
+                if rings_below_floating
+                    && render_floating_layer
+                    && !only_focused
+                    && matches!(render_pass, GridRenderPass::All | GridRenderPass::Focused)
+                {
+                    push_grid_overlays!();
                 }
             }
 
@@ -4091,7 +4117,7 @@ impl<W: LayoutElement> Workspace<W> {
                             continue;
                         }
 
-                        render_grid_item(&mut ctx, item, info, is_focused);
+                        render_grid_item(&mut ctx, item, info, is_focused, push);
                     }
                 }
             }
@@ -4103,7 +4129,7 @@ impl<W: LayoutElement> Workspace<W> {
                 for (idx, (item, info)) in layout.entries.iter().enumerate() {
                     let is_focused = idx == focus;
                     if item_is_minimized(item) && should_render_grid_item(item) {
-                        render_grid_item(&mut ctx, item, info, is_focused);
+                        render_grid_item(&mut ctx, item, info, is_focused, push);
                     }
                 }
             }
