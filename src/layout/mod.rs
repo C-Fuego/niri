@@ -5824,14 +5824,6 @@ impl<W: LayoutElement> Layout<W> {
             origin_rect: rect,
             scale_factor: 1.0,
         });
-
-        // Dim the original cell so it reads as "being dragged away".
-        let anim = self.options.animations.window_movement.0;
-        for ws in self.workspaces_mut() {
-            if let Some(tile) = ws.tiles_mut().find(|t| t.window().id() == window) {
-                tile.animate_alpha(1., 0.4, anim);
-            }
-        }
         true
     }
 
@@ -5855,19 +5847,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn grid_preview_drag_cancel(&mut self) {
-        let Some(drag) = self.grid_drag.take() else {
-            return;
-        };
-        self.restore_grid_drag_tile_alpha(&drag.window);
-    }
-
-    fn restore_grid_drag_tile_alpha(&mut self, window: &W::Id) {
-        let anim = self.options.animations.window_movement.0;
-        for ws in self.workspaces_mut() {
-            if let Some(tile) = ws.tiles_mut().find(|t| t.window().id() == window) {
-                tile.animate_alpha(0.4, 1., anim);
-            }
-        }
+        self.grid_drag = None;
     }
 
     pub fn grid_drag_aspect(&self) -> Option<f64> {
@@ -5883,7 +5863,6 @@ impl<W: LayoutElement> Layout<W> {
         let Some(drag) = self.grid_drag.take() else {
             return false;
         };
-        self.restore_grid_drag_tile_alpha(&drag.window);
         if &drag.output != output {
             return false;
         }
