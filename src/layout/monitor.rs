@@ -3029,9 +3029,6 @@ impl<W: LayoutElement> Monitor<W> {
             let Some(ws) = self.workspaces.get(idx) else {
                 continue;
             };
-            if !ws.has_windows() {
-                continue;
-            }
 
             let thumb_scale = (card.size.w / view.w.max(1.)).min(card.size.h / view.h.max(1.));
             let off_x = card.loc.x + (card.size.w - view.w * thumb_scale) / 2.;
@@ -3050,8 +3047,10 @@ impl<W: LayoutElement> Monitor<W> {
                     RelocateRenderElement::from_element(elem, loc_phys, Relocate::Relative);
                 push(elem);
             };
-            ws.render_scrolling(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
-            ws.render_floating(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
+            if ws.has_windows() {
+                ws.render_scrolling(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
+                ws.render_floating(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
+            }
 
             // Drop preview: draw the dragged window's real content inside the hovered card.
             if drag.is_some_and(|(_, hovered)| hovered == idx) {
