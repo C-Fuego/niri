@@ -1856,7 +1856,7 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
-        if cfg.close_button_enabled {
+        if cfg.close_button_enabled && !dragging {
             for (_id, preview) in self.grid_overlay_items() {
                 let Some(rect) = super::grid_overview::close_button_rect(preview, cfg) else {
                     continue;
