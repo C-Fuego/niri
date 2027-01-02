@@ -880,7 +880,11 @@ impl State {
                 // Return is the hardcoded grid-activation key only when pressed without
                 // modifiers. With modifiers held (e.g. Mod+Return bound to a user action), the
                 // configured binding below must take precedence.
-                if pressed && modifiers.is_empty() && modified == Some(Keysym::Return) {
+                if pressed
+                    && modifiers.is_empty()
+                    && modified == Some(Keysym::Return)
+                    && this.niri.layout.grid_drag().is_none()
+                {
                     if grid_should_confirm_on_return(
                         is_grid_overview_open,
                         &this.niri.keyboard_focus,
@@ -898,6 +902,7 @@ impl State {
                     && modifiers.is_empty()
                     && grid_overview_takes_keys(&this.niri)
                     && !this.niri.layout.grid_search_active()
+                    && this.niri.layout.grid_drag().is_none()
                     && this.handle_grid_pick_label(modified)
                 {
                     this.niri.suppressed_keys.insert(key_code);
