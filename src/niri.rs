@@ -7270,6 +7270,18 @@ impl Niri {
         let state = self.output_state.get(output).unwrap();
         let output_scale = Scale::from(output.current_scale().fractional_scale());
 
+        // TEMP layer probe: first pushed element should be the top-most.
+        {
+            let red = SolidColorRenderElement::new(
+                smithay::backend::renderer::element::Id::new(),
+                Rectangle::new(Point::from((100., 100.)), Size::from((300., 100.))),
+                smithay::backend::renderer::utils::CommitCounter::default(),
+                smithay::backend::renderer::Color32F::new(1.0, 0.0, 0.0, 0.8),
+                smithay::backend::renderer::element::Kind::Unspecified,
+            );
+            push(red.into());
+        }
+
         let push = if self.debug_draw_opaque_regions {
             &mut move |elem| {
                 push_opaque_regions(&elem, output_scale, push);
