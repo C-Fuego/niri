@@ -7794,6 +7794,12 @@ impl Niri {
                             blur_cfg.saturation as f32,
                             1.0,
                         );
+                        {
+                            tracing::info!("bar blur: TEST pushing sharp copy (no blur pass)");
+                            push(OutputRenderElements::Offscreen(t1.with_alpha(blurred_alpha)));
+                            continue;
+                        }
+                        #[allow(unreachable_code)]
                         let elems2 = [
                             OutputRenderElements::Offscreen(t1),
                             OutputRenderElements::BackgroundEffect(eff.into()),
