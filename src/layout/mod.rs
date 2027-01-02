@@ -508,6 +508,9 @@ pub struct GridDropAnim<W: LayoutElement> {
     pub target_ws: Option<WorkspaceId>,
     /// Preview window to insert next to.
     pub next_to: Option<W::Id>,
+    /// Whether the move was already committed at release (hymission moves immediately and flies
+    /// a ghost afterwards).
+    pub committed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -6072,6 +6075,11 @@ impl<W: LayoutElement> Layout<W> {
             + grab_offset.upscale(to_scale);
 
         let dim_from = self.grid_drag_dim().unwrap_or(0.);
+        // hymission moves the window at release and only animates a ghost copy afterwards.
+        let committed = target_ws.is_some() || next_to.is_some();
+        if committed {
+            self.grid_preview_drag_commit(&window, output, target_ws, next_to.clone());
+        }
         if let Some(drag) = self.grid_drag.as_mut() {
             drag.drop_dim_from = dim_from;
             drag.drop_anim = Some(GridDropAnim {
@@ -6083,6 +6091,7 @@ impl<W: LayoutElement> Layout<W> {
                 duration,
                 target_ws,
                 next_to,
+                committed,
             });
         }
         true
@@ -6090,14 +6099,15 @@ impl<W: LayoutElement> Layout<W> {
 
     fn grid_preview_drag_commit(
         &mut self,
-        drag: &GridDrag<W>,
+        window: &W::Id,
+        output: &Output,
         target_ws: Option<WorkspaceId>,
         next_to: Option<W::Id>,
     ) -> bool {
         let mut removed = None;
         for ws in self.workspaces_mut() {
-            if ws.has_window(&drag.window) {
-                removed = Some(ws.remove_tile(&drag.window, Transaction::new()));
+            if ws.has_window(window) {
+                removed = Some(ws.remove_tile(window, Transaction::new()));
                 break;
             }
         }
@@ -6108,7 +6118,7 @@ impl<W: LayoutElement> Layout<W> {
         let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
             return false;
         };
-        let Some(mon) = monitors.iter_mut().find(|mon| mon.output() == &drag.output) else {
+        let Some(mon) = monitors.iter_mut().find(|mon| mon.output() == output) else {
             return false;
         };
 
@@ -6145,7 +6155,7 @@ impl<W: LayoutElement> Layout<W> {
 
     fn advance_grid_drag_drop_anim(&mut self) {
         let now = self.clock.now_unadjusted();
-        let (target_ws, next_to) = {
+        let (target_ws, next_to, committed) = {
             let Some(drag) = self.grid_drag.as_mut() else {
                 return;
             };
@@ -6160,14 +6170,14 @@ impl<W: LayoutElement> Layout<W> {
             if t < 1.0 {
                 return;
             }
-            (anim.target_ws, anim.next_to.clone())
+            (anim.target_ws, anim.next_to.clone(), anim.committed)
         };
 
         let Some(drag) = self.grid_drag.take() else {
             return;
         };
-        if target_ws.is_some() || next_to.is_some() {
-            self.grid_preview_drag_commit(&drag, target_ws, next_to);
+        if !committed && (target_ws.is_some() || next_to.is_some()) {
+            self.grid_preview_drag_commit(&drag.window, &drag.output, target_ws, next_to);
         }
     }
 
