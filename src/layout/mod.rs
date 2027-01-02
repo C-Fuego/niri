@@ -5863,6 +5863,11 @@ impl<W: LayoutElement> Layout<W> {
         }) else {
             return false;
         };
+        tracing::info!(
+            "grid drag begin: pointer={pointer:?} rect={rect:?} grab_offset={:?} preview_size={:?}",
+            pointer - rect.loc,
+            rect.size
+        );
         self.grid_drag = Some(GridDrag {
             window: window.clone(),
             output: output.clone(),
@@ -5993,7 +5998,8 @@ impl<W: LayoutElement> Layout<W> {
 
         tracing::info!(
             "grid drag drop anim start: duration={duration:.3} from_pointer={from_pointer:?} \
-             to_pointer={to_pointer:?} from_scale={from_scale:.3} to_scale={to_scale:.3}"
+             to_pointer={to_pointer:?} from_scale={from_scale:.3} to_scale={to_scale:.3} \
+             origin_rect={origin_rect:?} preview_size={preview_size:?} grab_offset={grab_offset:?}"
         );
         if let Some(drag) = self.grid_drag.as_mut() {
             drag.drop_anim = Some(GridDropAnim {
