@@ -2776,20 +2776,7 @@ mod tests {
                 hide_bar_animation_scale_divisor: 1.1,
                 hide_bar_animation_alpha_end: 0.0,
                 show_focus_indicator: false,
-                focus_hover_color: Color {
-                    r: 0.54901963,
-                    g: 0.9490196,
-                    b: 0.96862745,
-                    a: 1.0,
-                },
                 focus_hover_thickness: 2.0,
-                focus_selected_color: Color {
-                    r: 0.9490196,
-                    g: 0.23921569,
-                    b: 0.78039217,
-                    a: 1.0,
-                },
-                focus_selected_thickness: 3.0,
                 focus_title_color: Color {
                     r: 1.0,
                     g: 1.0,

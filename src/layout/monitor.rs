@@ -1777,6 +1777,25 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     /// All overlay chips (close buttons and pick labels) for this monitor.
+    /// Hover-outline color: the window's own focus-ring color at reduced alpha.
+    fn grid_hover_outline_color(&self, id: &W::Id) -> Option<niri_config::Color> {
+        let tile = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.tiles())
+            .find(|tile| tile.window().id() == id)?;
+        let ring = tile.focus_ring().config();
+        if ring.off {
+            return None;
+        }
+        let base = ring
+            .active_gradient
+            .map(|gradient| gradient.from)
+            .unwrap_or(ring.active_color);
+        let [r, g, b, a] = base.to_array_unpremul();
+        Some(niri_config::Color::new_unpremul(r, g, b, a * 0.55))
+    }
+
     pub fn grid_overlay_chips(
         &self,
         pointer: Option<Point<f64, Logical>>,
@@ -1786,8 +1805,9 @@ impl<W: LayoutElement> Monitor<W> {
         let cfg = &self.options.grid_overview;
         let mut chips = Vec::new();
 
-        // hymission `show_focus_indicator`: outline the hovered and the selected preview, and
-        // draw the selected window's title above it.
+        // hymission `show_focus_indicator`: a hover outline plus the selected window's title.
+        // The selected outline itself is niri's own focus ring (see render_workspaces), so it
+        // always follows focus-ring config, per-window rules, gradients and transitions.
         if cfg.show_focus_indicator {
             let selected = self
                 .workspaces
@@ -1797,32 +1817,21 @@ impl<W: LayoutElement> Monitor<W> {
                 if pointer.is_some_and(|p| preview.contains(p)) {
                     let t = cfg.focus_hover_thickness.max(0.);
                     if t > 0. {
-                        chips.push(GridOverlayChip {
-                        rect: Rectangle::new(
-                            Point::from((preview.loc.x - t, preview.loc.y - t)),
-                            Size::from((preview.size.w + 2. * t, preview.size.h + 2. * t)),
-                        ),
-                            kind: GridOverlayChipKind::FocusOutline {
-                                color: cfg.focus_hover_color,
-                                thickness: t,
-                            },
-                        });
+                        if let Some(color) = self.grid_hover_outline_color(&id) {
+                            chips.push(GridOverlayChip {
+                                rect: Rectangle::new(
+                                    Point::from((preview.loc.x - t, preview.loc.y - t)),
+                                    Size::from((preview.size.w + 2. * t, preview.size.h + 2. * t)),
+                                ),
+                                kind: GridOverlayChipKind::FocusOutline {
+                                    color,
+                                    thickness: t,
+                                },
+                            });
+                        }
                     }
                 }
                 if selected.as_ref() == Some(&id) {
-                    let t = cfg.focus_selected_thickness.max(0.);
-                    if t > 0. {
-                        chips.push(GridOverlayChip {
-                        rect: Rectangle::new(
-                            Point::from((preview.loc.x - t, preview.loc.y - t)),
-                            Size::from((preview.size.w + 2. * t, preview.size.h + 2. * t)),
-                        ),
-                            kind: GridOverlayChipKind::FocusOutline {
-                                color: cfg.focus_selected_color,
-                                thickness: t,
-                            },
-                        });
-                    }
                     if let Some(title) =
                         self.windows().find(|w| w.id() == &id).and_then(|w| w.title())
                     {
@@ -2767,9 +2776,8 @@ impl<W: LayoutElement> Monitor<W> {
 
                         let geo = geo_list[idx];
                         let xray_pos = XrayPos::new(geo.loc, zoom);
-                        let grid_focus_ring = focus_ring
-                            && !self.options.grid_overview.show_focus_indicator
-                            && (!has_flying || idx == self.active_workspace_idx);
+                        let grid_focus_ring =
+                            focus_ring && (!has_flying || idx == self.active_workspace_idx);
                         let is_active_workspace = idx == self.active_workspace_idx;
 
                         let grid_scale_relocate = move |elem| {

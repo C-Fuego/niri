@@ -607,14 +607,13 @@ pub struct GridOverview {
     pub hide_bar_animation_move_multiplier: f64,
     pub hide_bar_animation_scale_divisor: f64,
     pub hide_bar_animation_alpha_end: f64,
-    /// Draw hymission-style focus outlines (hovered/selected preview) and the selected title.
+    /// Draw the hover outline and the selected window title (hymission `show_focus_indicator`).
+    ///
+    /// The selected outline is niri's own focus ring, so it always follows `focus-ring` config,
+    /// per-window rules, gradients and transitions.
     pub show_focus_indicator: bool,
-    /// Outline color/thickness of the hovered preview.
-    pub focus_hover_color: Color,
+    /// Thickness of the hover outline. Its color follows the hovered window's focus-ring color.
     pub focus_hover_thickness: f64,
-    /// Outline color/thickness of the selected preview.
-    pub focus_selected_color: Color,
-    pub focus_selected_thickness: f64,
     /// Color of the title drawn above the selected preview.
     pub focus_title_color: Color,
 }
@@ -853,10 +852,7 @@ impl Default for GridOverview {
             hide_bar_animation_scale_divisor: 1.1,
             hide_bar_animation_alpha_end: 0.0,
             show_focus_indicator: false,
-            focus_hover_color: Color::from_rgba8_unpremul(0x8c, 0xf2, 0xf7, 0xff),
             focus_hover_thickness: 2.0,
-            focus_selected_color: Color::from_rgba8_unpremul(0xf2, 0x3d, 0xc7, 0xff),
-            focus_selected_thickness: 3.0,
             focus_title_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0xff),
         }
     }
@@ -1075,14 +1071,8 @@ pub struct GridOverviewPart {
     pub hide_bar_animation: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub show_focus_indicator: Option<bool>,
-    #[knuffel(child)]
-    pub focus_hover_color: Option<Color>,
     #[knuffel(child, unwrap(argument))]
     pub focus_hover_thickness: Option<FloatOrInt<0, 65535>>,
-    #[knuffel(child)]
-    pub focus_selected_color: Option<Color>,
-    #[knuffel(child, unwrap(argument))]
-    pub focus_selected_thickness: Option<FloatOrInt<0, 65535>>,
     #[knuffel(child)]
     pub focus_title_color: Option<Color>,
     #[knuffel(child, unwrap(argument))]
@@ -1229,15 +1219,9 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         if let Some(v) = part.show_focus_indicator {
             self.show_focus_indicator = v;
         }
-        merge_clone!((
-            self,
-            part
-        ), focus_hover_color, focus_selected_color, focus_title_color);
+        merge_clone!((self, part), focus_title_color);
         if let Some(v) = &part.focus_hover_thickness {
             self.focus_hover_thickness = v.0;
-        }
-        if let Some(v) = &part.focus_selected_thickness {
-            self.focus_selected_thickness = v.0;
         }
     }
 }
