@@ -7651,6 +7651,9 @@ impl Niri {
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
 
+            self.layout
+                .render_grid_drag_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
+
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 
             push_grid_overlay!();
@@ -7691,6 +7694,9 @@ impl Niri {
 
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
+
+            self.layout
+                .render_grid_drag_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 

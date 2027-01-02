@@ -6770,6 +6770,53 @@ impl<W: LayoutElement> Layout<W> {
             });
     }
 
+    /// Renders the floating copy of a preview-only grid drag at the pointer position.
+    pub fn render_grid_drag_for_output<R: NiriRenderer>(
+        &self,
+        ctx: RenderCtx<R>,
+        output: &Output,
+        push: &mut dyn FnMut(RescaleRenderElement<TileRenderElement<R>>),
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        R::Error: Send + Sync + 'static,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        let Some(drag) = &self.grid_drag else {
+            return;
+        };
+        if &drag.output != output {
+            return;
+        }
+
+        let Some(ws) = self
+            .workspaces()
+            .find_map(|(_, _, ws)| ws.has_window(&drag.window).then_some(ws))
+        else {
+            return;
+        };
+        let Some((tile, _, _)) = ws
+            .tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().id() == &drag.window)
+        else {
+            return;
+        };
+
+        let scale = Scale::from(drag.output.current_scale().fractional_scale());
+        let zoom = self.overview_zoom();
+        let origin = drag.pointer - drag.grab_offset;
+        let preview_scale = (drag.preview_size.w / tile.window_size().w.max(1.)) * zoom;
+        let xray_pos = XrayPos::new(origin, preview_scale);
+
+        tile.render(ctx, origin, xray_pos, false, &mut |elem| {
+            push(RescaleRenderElement::from_element(
+                elem,
+                origin.to_physical_precise_round(scale),
+                preview_scale,
+            ));
+        });
+    }
+
     pub fn refresh(&mut self, is_active: bool) {
         let _span = tracy_client::span!("Layout::refresh");
 
