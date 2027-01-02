@@ -7796,8 +7796,20 @@ impl Niri {
                             1.0,
                         );
                         {
+                            use smithay::backend::renderer::element::Element as _;
+                            let geo_phys = t1.geometry(Scale::from(scale));
+                            let geo_logical = geo_phys.to_f64().to_logical(scale);
+                            tracing::info!("bar blur: TEST geo_phys={:?}", geo_phys);
+                            let red = SolidColorRenderElement::new(
+                                smithay::backend::renderer::element::Id::new(),
+                                geo_logical,
+                                smithay::backend::renderer::utils::CommitCounter::default(),
+                                smithay::backend::renderer::Color32F::new(1.0, 0.0, 0.0, 0.5),
+                                smithay::backend::renderer::element::Kind::Unspecified,
+                            );
+                            push(red.into());
                             tracing::info!("bar blur: TEST pushing sharp copy (no blur pass)");
-                            push(OutputRenderElements::Offscreen(t1.with_alpha(blurred_alpha)));
+                            push(OutputRenderElements::Offscreen(t1.with_alpha(1.0)));
                             continue;
                         }
                         #[allow(unreachable_code)]
