@@ -549,8 +549,6 @@ impl Niri {
         target_presentation_time: Duration,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         CastRenderElement<R>: RenderElement<R>,

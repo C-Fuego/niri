@@ -7022,9 +7022,6 @@ impl Niri {
     ) -> Vec<OutputRenderElements<R>>
     where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
@@ -7180,8 +7177,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render");
 
@@ -7255,8 +7250,6 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
     {
         let state = self.output_state.get(output).unwrap();
         let output_scale = Scale::from(output.current_scale().fractional_scale());
@@ -9176,8 +9169,6 @@ impl Niri {
         output: &Output,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -9264,8 +9255,6 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -9380,8 +9369,6 @@ impl Niri {
         target_presentation_time: Duration,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
-        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -9965,7 +9952,6 @@ impl Niri {
         WindowMruUiRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
     {
@@ -10063,7 +10049,6 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -10117,7 +10102,6 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -10574,7 +10558,6 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -11264,7 +11247,6 @@ impl Niri {
         WindowMruUiRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
-        LayerSurfaceRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
     {
