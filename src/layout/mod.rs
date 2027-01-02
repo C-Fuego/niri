@@ -5844,13 +5844,31 @@ impl<W: LayoutElement> Layout<W> {
             let (_, cards) = mon.workspace_strip_layout()?;
             cards.get(idx).map(|(_, rect, _)| rect.size.w)
         });
+        let window_w = self.grid_drag.as_ref().and_then(|drag| {
+            self.workspaces().find_map(|(_, _, ws)| {
+                ws.tiles()
+                    .find(|t| t.window().id() == &drag.window)
+                    .map(|t| t.window_size().w)
+            })
+        });
         if let Some(drag) = &mut self.grid_drag {
+            let old = drag.scale_factor;
             drag.pointer = pointer;
             drag.scale_factor = if let Some(card_w) = card_w {
                 (card_w * 0.8 / drag.preview_size.w.max(1.)).clamp(0.05, 1.0)
             } else {
                 1.0
             };
+            if (drag.scale_factor - old).abs() > 1e-3 {
+                tracing::info!(
+                    "grid drag shrink: card_w={card_w:?} preview_w={:.1} window_w={window_w:?} \
+                     scale_factor={:.4} pointer={:?} grab_offset={:?}",
+                    drag.preview_size.w,
+                    drag.scale_factor,
+                    drag.pointer,
+                    drag.grab_offset,
+                );
+            }
         }
     }
 
