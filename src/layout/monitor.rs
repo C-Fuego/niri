@@ -88,6 +88,11 @@ pub struct Monitor<W: LayoutElement> {
     overview_progress: Option<OverviewProgress>,
     /// Whether grid overview is enabled for this monitor.
     grid_overview_open: bool,
+    /// Monitor-level visual progress of the grid overview (0 closed, 1 open).
+    ///
+    /// Independent of individual workspace grids so that opening the first window on an empty
+    /// workspace does not drop the progress back to 0 (which would flash the bar back in).
+    grid_overview_visual: Option<Animation>,
     /// Clock for driving animations.
     pub(super) clock: Clock,
     /// Configurable properties of the layout as received from the parent layout.
@@ -362,6 +367,7 @@ impl<W: LayoutElement> Monitor<W> {
             overview_open: false,
             overview_progress: None,
             grid_overview_open: false,
+            grid_overview_visual: None,
             workspace_switch: None,
             clock,
             base_options,
@@ -1257,6 +1263,12 @@ impl<W: LayoutElement> Monitor<W> {
             None => (),
         }
 
+        if let Some(anim) = &self.grid_overview_visual {
+            if anim.is_done() && !self.grid_overview_open {
+                self.grid_overview_visual = None;
+            }
+        }
+
         for ws in &mut self.workspaces {
             ws.advance_animations();
         }
@@ -1266,6 +1278,10 @@ impl<W: LayoutElement> Monitor<W> {
         self.workspace_switch
             .as_ref()
             .is_some_and(|s| s.is_animation_ongoing())
+            || self
+                .grid_overview_visual
+                .as_ref()
+                .is_some_and(|a| !a.is_done())
             || self.workspaces.iter().any(|ws| ws.are_animations_ongoing())
     }
 
@@ -1591,21 +1607,19 @@ impl<W: LayoutElement> Monitor<W> {
             .fold(0.0_f64, f64::max)
     }
 
-    /// Visual progress of the grid overview, treating a strip-only (all workspaces empty)
-    /// overview as fully open even though no workspace has a grid animation to report progress.
+    /// Visual progress of the grid overview (0 closed, 1 open).
+    ///
+    /// Uses the monitor-level open/close animation so it stays at 1 while the overview is open,
+    /// even when no workspace has a grid (empty strip-only state) or a new workspace grid starts
+    /// its own opening animation.
     pub fn grid_overview_visual_progress(&self) -> f64 {
-        let progress = self.grid_overview_progress().clamp(0., 1.);
-        if progress > 0.001 {
-            return progress;
+        if let Some(anim) = &self.grid_overview_visual {
+            return anim.value().clamp(0., 1.);
         }
-        let any_grid = self
-            .workspaces
-            .iter()
-            .any(|ws| ws.is_grid_overview_open() || ws.is_grid_overview_animation());
-        if self.grid_overview_open && !any_grid {
+        if self.grid_overview_open {
             1.
         } else {
-            progress
+            0.
         }
     }
 
@@ -1976,7 +1990,20 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub(super) fn set_grid_overview_open(&mut self, open: bool) {
+        let changed = self.grid_overview_open != open;
         self.grid_overview_open = open;
+
+        if changed {
+            let from = self.grid_overview_visual_progress();
+            let to = if open { 1. } else { 0. };
+            self.grid_overview_visual = Some(Animation::new(
+                self.clock.clone(),
+                from,
+                to,
+                0.,
+                self.options.animations.grid_overview_open_close.0,
+            ));
+        }
 
         if open {
             // Open every workspace that has windows, even in only-active-workspace scope. Other
