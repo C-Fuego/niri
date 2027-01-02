@@ -317,15 +317,6 @@ fn render_chips<R: NiriRenderer>(
                     cr.set_source_rgba(0., 0., 0., 0.28 * drop_dim.clamp(0., 1.));
                     cr.rectangle(x, y, w, h);
                     cr.fill()?;
-                    cr.set_source_rgba(1., 1., 1., 0.85);
-                    cr.set_line_width((2. * scale).max(1.));
-                    cr.rectangle(
-                        x + scale,
-                        y + scale,
-                        (w - 2. * scale).max(0.),
-                        (h - 2. * scale).max(0.),
-                    );
-                    cr.stroke()?;
                 }
             }
             GridOverlayChipKind::SearchBar {

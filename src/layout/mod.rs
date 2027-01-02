@@ -5909,13 +5909,23 @@ impl<W: LayoutElement> Layout<W> {
             self.grid_drag = None;
             return;
         }
-        let card = self.monitor_for_output(&output).and_then(|mon| {
-            let idx = mon.grid_workspace_strip_at(pointer)?;
-            let (_, cards) = mon.workspace_strip_layout()?;
-            cards.get(idx).map(|(_, rect, _)| (idx, rect.size.w))
-        });
-        let card_w = card.map(|(_, w)| w);
-        let card_idx = card.map(|(idx, _)| idx);
+        let (card_w, card_idx) = self
+            .monitor_for_output(&output)
+            .map(|mon| {
+                let card_idx = mon.grid_workspace_strip_at(pointer);
+                let in_band = mon.grid_workspace_strip_band_at(pointer);
+                let width = if in_band {
+                    let cards = mon.workspace_strip_layout().map(|(_, cards)| cards);
+                    let w = card_idx
+                        .and_then(|idx| cards.as_ref().and_then(|c| c.get(idx).map(|(_, r, _)| r.size.w)))
+                        .or_else(|| cards.as_ref().and_then(|c| c.first().map(|(_, r, _)| r.size.w)));
+                    w
+                } else {
+                    None
+                };
+                (width, card_idx)
+            })
+            .unwrap_or((None, None));
         let now = self.clock.now_unadjusted();
         if let Some(drag) = &mut self.grid_drag {
             if drag.drop_anim.is_some() {
@@ -6023,7 +6033,10 @@ impl<W: LayoutElement> Layout<W> {
                         .then(|| (ws.id(), !ws.is_floating(&id)))
                 });
                 match info {
-                    Some((ws_id, true)) => (rect, None, Some(id), 0.220, scale),
+                    // Only previews in another workspace are drop targets (hymission).
+                    Some((ws_id, true)) if Some(ws_id) != drag_ws => {
+                        (rect, None, Some(id), 0.220, scale)
+                    }
                     Some((ws_id, false)) if Some(ws_id) != drag_ws => {
                         (rect, Some(ws_id), None, 0.220, scale)
                     }
