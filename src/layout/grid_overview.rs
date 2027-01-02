@@ -1749,8 +1749,18 @@ impl<W: LayoutElement> GridLayout<W> {
         }
 
         if config.layout_engine == niri_config::GridLayoutEngine::Natural {
-            if let Some(layout) = Self::compute_natural(items, area, config) {
-                return layout;
+            match Self::compute_natural(items, area, config) {
+                Some(layout) => {
+                    tracing::info!(
+                        "niri-debug: natural layout used, entries={} first_scale={:.3}",
+                        layout.entries.len(),
+                        layout.scale
+                    );
+                    return layout;
+                }
+                None => {
+                    tracing::warn!("niri-debug: natural layout returned None, falling back to grid");
+                }
             }
         }
 

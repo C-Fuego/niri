@@ -757,6 +757,10 @@ impl HitType {
 
 impl Options {
     fn from_config(config: &Config) -> Self {
+        tracing::info!(
+            "niri-debug: Options::from_config grid layout engine = {:?}",
+            config.grid_overview.layout_engine
+        );
         Self {
             layout: config.layout.clone(),
             animations: config.animations.clone(),
