@@ -3162,20 +3162,20 @@ impl State {
                 self.niri.layout.toggle_overview();
                 self.niri.queue_redraw_all();
             }
-            Action::ToggleGridOverview => {
+            Action::ToggleGridOverview(reverse) => {
                 let cfg = self.niri.config.borrow().grid_overview.clone();
                 if cfg.toggle_switch_mode
                     && self.niri.layout.is_grid_overview_open()
                     && self.niri.layout.grid_switch_session()
                 {
                     // Repeated presses cycle the selection instead of closing (hymission).
-                    self.niri.layout.grid_select_cycle(false);
+                    self.niri.layout.grid_select_cycle(reverse);
                 } else {
                     self.niri.layout.toggle_grid_overview();
                     if cfg.toggle_switch_mode && self.niri.layout.is_grid_overview_open() {
                         self.niri.layout.set_grid_switch_session(true);
                         if cfg.switch_toggle_auto_next {
-                            self.niri.layout.grid_select_cycle(false);
+                            self.niri.layout.grid_select_cycle(reverse);
                         }
                     }
                 }
@@ -6518,7 +6518,7 @@ fn default_mod_tap_bind() -> Bind {
             trigger: Trigger::CompositorMod,
             modifiers: Modifiers::COMPOSITOR,
         },
-        action: BoundAction::Release(Action::ToggleGridOverview),
+        action: BoundAction::Release(Action::ToggleGridOverview(false)),
         repeat: false,
         pass_through: None,
         cooldown: None,

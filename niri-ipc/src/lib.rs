@@ -1268,7 +1268,12 @@ pub enum Action {
     /// Toggle (open/close) the Overview.
     ToggleOverview {},
     /// Toggle (open/close) the Grid Overview.
-    ToggleGridOverview {},
+    ToggleGridOverview {
+        /// Reverse the switch session cycle direction.
+        #[serde(default)]
+        #[cfg_attr(feature = "clap", arg(long))]
+        reverse: bool,
+    },
     /// Open the Grid Overview.
     OpenGridOverview {},
     /// Close the Grid Overview.

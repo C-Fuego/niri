@@ -557,7 +557,7 @@ pub enum Action {
     #[knuffel(skip)]
     StopCast(u64),
     ToggleOverview,
-    ToggleGridOverview,
+    ToggleGridOverview(#[knuffel(property(name = "reverse"), default)] bool),
     OpenGridOverview,
     CloseGridOverview,
     ToggleMagnifier,
@@ -1004,7 +1004,7 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ClearDynamicCastTarget {} => Self::ClearDynamicCastTarget,
             niri_ipc::Action::StopCast { session_id } => Self::StopCast(session_id),
             niri_ipc::Action::ToggleOverview {} => Self::ToggleOverview,
-            niri_ipc::Action::ToggleGridOverview {} => Self::ToggleGridOverview,
+            niri_ipc::Action::ToggleGridOverview { reverse } => Self::ToggleGridOverview(reverse),
             niri_ipc::Action::OpenGridOverview {} => Self::OpenGridOverview,
             niri_ipc::Action::CloseGridOverview {} => Self::CloseGridOverview,
             niri_ipc::Action::ToggleMagnifier {} => Self::ToggleMagnifier,
