@@ -3061,8 +3061,14 @@ impl<W: LayoutElement> Monitor<W> {
                 ws.render_floating(ctx.r(), xray_pos, false, RenderLayer::Normal, &mut push_ws);
             }
 
-            // Drop preview: draw the dragged window's real content inside the hovered card.
-            if drag.is_some_and(|(_, hovered)| hovered == idx) {
+            // Drop preview: draw the dragged window's real content inside the hovered card,
+            // unless that card is the dragged window's own workspace (hymission).
+            let drag_ws = drag.and_then(|(drag_window, _)| {
+                self.workspaces
+                    .iter()
+                    .find_map(|w| w.has_window(drag_window).then(|| w.id()))
+            });
+            if drag.is_some_and(|(_, hovered)| hovered == idx) && drag_ws != Some(ws.id()) {
                 if let Some((drag_window, _)) = drag {
                     let tile = self.workspaces.iter().find_map(|ws| {
                         ws.tiles_with_render_positions()
