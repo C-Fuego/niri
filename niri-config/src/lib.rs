@@ -2733,6 +2733,7 @@ mod tests {
                 outer_padding_bottom: None,
                 layout_scale_weight: 1.0,
                 layout_space_weight: 0.1,
+                workspace_overview_max_preview_scale: None,
                 only_active_workspace: false,
                 workspace_strip_anchor: Left,
                 workspace_strip_thickness: 160.0,

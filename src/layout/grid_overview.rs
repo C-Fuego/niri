@@ -1745,6 +1745,17 @@ impl<W: LayoutElement> GridLayout<W> {
     /// and the block apart until nothing overlaps; one that is in a gap the block leaves, like
     /// beside a short row, stays there. With `prev`, the layout shown before, the new one keeps
     /// its wrap width and scale unless another one is clearly better.
+    /// Max preview scale, honoring the single-workspace scope override.
+    fn effective_max_scale(config: &niri_config::GridOverview) -> f64 {
+        if config.only_active_workspace {
+            config
+                .workspace_overview_max_preview_scale
+                .unwrap_or(config.max_scale)
+        } else {
+            config.max_scale
+        }
+    }
+
     pub fn compute(
         items: &[(GridItem<W>, GridSource)],
         area: Rectangle<f64, Logical>,
@@ -1786,7 +1797,7 @@ impl<W: LayoutElement> GridLayout<W> {
 
         let (groups, floating) = columns_and_floating(items);
         let min_scale = config.min_scale.clamp(0.001, MAX_SCALE);
-        let max_scale = config.max_scale.clamp(min_scale, MAX_SCALE);
+        let max_scale = Self::effective_max_scale(config).clamp(min_scale, MAX_SCALE);
         if !groups.is_empty() {
             let bands = Bands::new(items, area, content, gap, &groups, &floating);
             return Self::compute_bands(items, &bands, gap, min_scale, max_scale, prev);
@@ -1897,7 +1908,7 @@ impl<W: LayoutElement> GridLayout<W> {
             min_window_length: config.min_window_length,
             min_preview_short_edge: config.min_preview_short_edge,
             small_window_boost: config.small_window_boost.clamp(0.1, 4.),
-            max_preview_scale: config.max_scale.clamp(0., 1.),
+            max_preview_scale: Self::effective_max_scale(config).clamp(0., 1.),
             min_slot_scale: config.min_slot_scale.clamp(0., 1.),
             layout_scale_weight: config.layout_scale_weight.max(0.),
             layout_space_weight: config.layout_space_weight.max(0.),

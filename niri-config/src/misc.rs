@@ -601,6 +601,9 @@ pub struct GridOverview {
     /// Natural layout candidate weights (hymission layout_scale_weight / layout_space_weight).
     pub layout_scale_weight: f64,
     pub layout_space_weight: f64,
+    /// Max preview scale override for the single-workspace overview scope
+    /// (hymission `workspace_overview_max_preview_scale`).
+    pub workspace_overview_max_preview_scale: Option<f64>,
     /// When true, the grid overview shows only the active workspace and displays a workspace strip.
     pub only_active_workspace: bool,
     pub workspace_strip_anchor: WorkspaceStripAnchor,
@@ -874,6 +877,7 @@ impl Default for GridOverview {
             outer_padding_bottom: None,
             layout_scale_weight: 1.0,
             layout_space_weight: 0.10,
+            workspace_overview_max_preview_scale: None,
             only_active_workspace: false,
             workspace_strip_anchor: WorkspaceStripAnchor::Left,
             workspace_strip_thickness: 160.,
@@ -1110,6 +1114,8 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub layout_space_weight: Option<FloatOrInt<0, 100>>,
     #[knuffel(child, unwrap(argument))]
+    pub workspace_overview_max_preview_scale: Option<FloatOrInt<0, 4>>,
+    #[knuffel(child, unwrap(argument))]
     pub only_active_workspace: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub workspace_strip_anchor: Option<WorkspaceStripAnchor>,
@@ -1289,6 +1295,9 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(v) = &part.layout_space_weight {
             self.layout_space_weight = v.0;
+        }
+        if let Some(v) = &part.workspace_overview_max_preview_scale {
+            self.workspace_overview_max_preview_scale = Some(v.0);
         }
         if let Some(only_active_workspace) = part.only_active_workspace {
             self.only_active_workspace = only_active_workspace;
