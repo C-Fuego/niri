@@ -2775,6 +2775,7 @@ mod tests {
                 hide_bar_animation_move_multiplier: 0.8,
                 hide_bar_animation_scale_divisor: 1.1,
                 hide_bar_animation_alpha_end: 0.0,
+                hide_bar_animation_blur: true,
                 show_focus_indicator: false,
                 focus_hover_thickness: 2.0,
                 focus_title_color: Color {

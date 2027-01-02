@@ -607,6 +607,8 @@ pub struct GridOverview {
     pub hide_bar_animation_move_multiplier: f64,
     pub hide_bar_animation_scale_divisor: f64,
     pub hide_bar_animation_alpha_end: f64,
+    /// Blur the bar while it hides (hymission `hide_bar_animation_blur`, default true).
+    pub hide_bar_animation_blur: bool,
     /// Draw the hover outline and the selected window title (hymission `show_focus_indicator`).
     ///
     /// The selected outline is niri's own focus ring, so it always follows `focus-ring` config,
@@ -865,6 +867,7 @@ impl Default for GridOverview {
             hide_bar_animation_move_multiplier: 0.8,
             hide_bar_animation_scale_divisor: 1.1,
             hide_bar_animation_alpha_end: 0.0,
+            hide_bar_animation_blur: true,
             show_focus_indicator: false,
             focus_hover_thickness: 2.0,
             focus_title_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0xff),
@@ -1113,6 +1116,8 @@ pub struct GridOverviewPart {
     pub hide_bar_animation_scale_divisor: Option<FloatOrInt<1, 100>>,
     #[knuffel(child, unwrap(argument))]
     pub hide_bar_animation_alpha_end: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub hide_bar_animation_blur: Option<bool>,
 }
 
 
@@ -1247,6 +1252,9 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(v) = &part.hide_bar_animation_alpha_end {
             self.hide_bar_animation_alpha_end = v.0;
+        }
+        if let Some(v) = part.hide_bar_animation_blur {
+            self.hide_bar_animation_blur = v;
         }
         if let Some(v) = part.show_focus_indicator {
             self.show_focus_indicator = v;

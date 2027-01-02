@@ -223,6 +223,8 @@ pub struct StripBarHide {
     pub alpha: f32,
     pub scale: f64,
     pub offset: Point<f64, Logical>,
+    /// Blur strength 0..1 (hymission `hide_bar_animation_blur`).
+    pub blur: f32,
 }
 
 impl WorkspaceSwitch {
@@ -2221,6 +2223,12 @@ impl<W: LayoutElement> Monitor<W> {
             alpha,
             scale,
             offset,
+            blur: if cfg.hide_bar_animation && cfg.hide_bar_animation_blur {
+                let t = ((hiddenness - 0.12) / 0.38).clamp(0., 1.);
+                (1. - (1. - t).powi(3)) as f32
+            } else {
+                0.
+            },
         })
     }
 

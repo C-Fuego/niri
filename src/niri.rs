@@ -642,6 +642,7 @@ pub struct OutputState {
     pub backdrop_dim: RefCell<SolidColorBuffer>,
     /// Real-time backdrop blur for the grid overview, drawn below the tint.
     pub backdrop_blur: RefCell<FramebufferEffect>,
+    pub bar_hide_blur: RefCell<FramebufferEffect>,
     /// Last backdrop blur alpha, so damage only happens when it changes.
     pub backdrop_blur_alpha: Cell<f32>,
     pub xray: Xray,
@@ -4899,6 +4900,7 @@ impl Niri {
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             backdrop_dim: RefCell::new(SolidColorBuffer::new(size, Color32F::from([0.0, 0.0, 0.0, 0.0]))),
             backdrop_blur: RefCell::new(FramebufferEffect::new()),
+            bar_hide_blur: RefCell::new(FramebufferEffect::new()),
             backdrop_blur_alpha: Cell::new(0.),
             xray: Xray::new(),
             lock_render_state,
@@ -7701,6 +7703,40 @@ impl Niri {
                 push,
             );
 
+            // hymission hide_bar_animation_blur: blur the bar region while it hides.
+            if let Some(hide) = strip_bar_hide {
+                let blurred_alpha = hide.alpha * (0.2 + 0.8 * hide.blur);
+                if hide.blur > 0.001 && blurred_alpha > 0.002 {
+                    let blur_cfg = self.config.borrow().blur;
+                    let blur_options = (!blur_cfg.off).then_some(BlurOptions::from(blur_cfg));
+                    let scale = output.current_scale().fractional_scale();
+                    for (mapped, geo) in
+                        self.layers_in_render_order(&layer_map, Layer::Top, false)
+                    {
+                        if !mapped.has_exclusive_zone() {
+                            continue;
+                        }
+                        let params = RenderParams {
+                            geometry: geo.to_f64(),
+                            subregion: None,
+                            clip: None,
+                            scale,
+                        };
+                        let mut effect = state.bar_hide_blur.borrow_mut();
+                        effect.damage();
+                        let elem = effect.render(
+                            None,
+                            params,
+                            blur_options,
+                            blur_cfg.noise as f32,
+                            blur_cfg.saturation as f32,
+                            blurred_alpha,
+                        );
+                        push(OutputRenderElements::BackgroundEffect(elem.into()));
+                    }
+                }
+            }
+
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
 
@@ -7948,12 +7984,14 @@ impl Niri {
                     ));
                     let pivot = center.to_physical_precise_round(output_scale);
                     let offset = hide.offset.to_physical_precise_round(output_scale);
+                    // hymission: the sharp copy fades out as the blur fades in.
+                    let sharp_alpha = hide.alpha * (1. - hide.blur).powi(2);
                     mapped.render_normal(
                         ctx.r(),
                         ns,
                         loc,
                         xray_pos,
-                        hide.alpha,
+                        sharp_alpha,
                         &mut |elem| {
                             let elem =
                                 RescaleRenderElement::from_element(elem, pivot, hide.scale);
