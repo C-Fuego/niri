@@ -2384,6 +2384,10 @@ impl<W: LayoutElement> Monitor<W> {
 
     pub(super) fn set_grid_overview_open(&mut self, open: bool) {
         let changed = self.grid_overview_open != open;
+        // Capture the current visual progress before flipping `grid_overview_open`,
+        // otherwise `grid_overview_visual_progress()` falls back to the new state and
+        // the animation starts already finished (bar would hide instantly).
+        let visual_from = self.grid_overview_visual_progress();
         self.grid_overview_open = open;
 
         // Opening or closing the overview always resets the search state.
@@ -2397,11 +2401,10 @@ impl<W: LayoutElement> Monitor<W> {
         }
 
         if changed {
-            let from = self.grid_overview_visual_progress();
             let to = if open { 1. } else { 0. };
             self.grid_overview_visual = Some(Animation::new(
                 self.clock.clone(),
-                from,
+                visual_from,
                 to,
                 0.,
                 self.options.animations.grid_overview_open_close.0,
