@@ -1810,7 +1810,7 @@ impl<W: LayoutElement> Monitor<W> {
         // hymission `show_focus_indicator`: a hover outline plus the selected window's title.
         // The selected outline itself is niri's own focus ring (see render_workspaces), so it
         // always follows focus-ring config, per-window rules, gradients and transitions.
-        if cfg.show_focus_indicator {
+        if cfg.show_focus_indicator && !dragging {
             let selected = self
                 .workspaces
                 .iter()
@@ -1874,7 +1874,7 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
-        if cfg.pick_labels_enabled && cfg.pick_labels_show {
+        if cfg.pick_labels_enabled && cfg.pick_labels_show && !dragging {
             let font_size = cfg.close_button_size.max(8.);
             for (text, _id, preview) in self.grid_pick_labels() {
                 if preview.size.w < font_size * 4. || preview.size.h < font_size * 4. {

@@ -5857,8 +5857,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Finishes a preview-only grid drag. Dropping on a workspace strip card moves the window
-    /// to that workspace without switching the active workspace (like hymission); releasing
-    /// anywhere else just cancels the drag.
+    /// to that workspace; dropping on another preview moves it next to that preview's window;
+    /// releasing anywhere else cancels the drag. Like hymission, the active workspace does not
+    /// change.
     pub fn grid_preview_drag_end(&mut self, output: &Output, pointer: Point<f64, Logical>) -> bool {
         let Some(drag) = self.grid_drag.take() else {
             return false;
@@ -5867,12 +5868,22 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         }
 
-        let Some(target_ws_idx) = self
+        let strip_ws = self
             .monitor_for_output(output)
-            .and_then(|mon| mon.grid_workspace_strip_at(pointer))
-        else {
-            return false;
+            .and_then(|mon| mon.grid_workspace_strip_at(pointer));
+        let preview_target = if strip_ws.is_none() {
+            self.monitor_for_output(output).and_then(|mon| {
+                mon.grid_overlay_items()
+                    .into_iter()
+                    .find(|(id, rect)| id != &drag.window && rect.contains(pointer))
+                    .map(|(id, _)| id)
+            })
+        } else {
+            None
         };
+        if strip_ws.is_none() && preview_target.is_none() {
+            return false;
+        }
 
         let mut removed = None;
         for ws in self.workspaces_mut() {
@@ -5891,17 +5902,22 @@ impl<W: LayoutElement> Layout<W> {
         let Some(mon) = monitors.iter_mut().find(|mon| mon.output() == output) else {
             return false;
         };
-        let Some(ws) = mon.workspaces.get(target_ws_idx) else {
-            return false;
+
+        let target = if let Some(ws_idx) = strip_ws {
+            let Some(ws) = mon.workspaces.get(ws_idx) else {
+                return false;
+            };
+            MonitorAddWindowTarget::Workspace {
+                id: ws.id(),
+                column_idx: None,
+            }
+        } else {
+            MonitorAddWindowTarget::NextTo(preview_target.as_ref().unwrap())
         };
-        let ws_id = ws.id();
 
         mon.add_tile(
             removed.tile,
-            MonitorAddWindowTarget::Workspace {
-                id: ws_id,
-                column_idx: None,
-            },
+            target,
             ActivateWindow::Yes,
             false,
             removed.width,
