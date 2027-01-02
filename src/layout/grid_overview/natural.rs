@@ -80,7 +80,12 @@ fn layout_length(v: f64, c: &NaturalConfig) -> f64 {
 }
 
 fn boost_for(w: &NaturalInput, inner: Rect, c: &NaturalConfig) -> f64 {
-    let ratio = (layout_length(w.natural.size.h, c) / inner.size.h.max(1.0)).clamp(0., 1.);
+    // hymission measures the window's height against the content height. For landscape windows
+    // that is the short edge; niri's tiled columns are tall and narrow, so generalize to the
+    // short edge ratio: it matches hymission for landscape windows and boosts narrow columns too.
+    let win_short = layout_length(w.natural.size.w, c).min(layout_length(w.natural.size.h, c));
+    let inner_short = inner.size.w.min(inner.size.h).max(1.0);
+    let ratio = (win_short / inner_short).clamp(0., 1.);
     let boost = c.small_window_boost + (1. - c.small_window_boost) * ratio;
     boost.max(1e-3)
 }
@@ -622,6 +627,7 @@ fn rows_placement(
 
 fn affine_placement(
     wins: &[NaturalInput],
+    boost: &[f64],
     inn: &Rect,
     c: &NaturalConfig,
     sp: Spacing,
@@ -629,14 +635,23 @@ fn affine_placement(
     if wins.is_empty() {
         return None;
     }
-    for i in 0..wins.len() {
-        if wins[i].natural.size.w <= 0. || wins[i].natural.size.h <= 0. {
+    // niri adaptation: apply each window's small-window boost to its natural rect first, so the
+    // affine candidate does not ignore the boost (hymission's affine does). If the boosted rects
+    // overlap their neighbours, this returns None and the rows candidate handles the boost.
+    let mut boosted: Vec<Rect> = Vec::with_capacity(wins.len());
+    for (i, w) in wins.iter().enumerate() {
+        if w.natural.size.w <= 0. || w.natural.size.h <= 0. {
             return None;
         }
+        let b = boost[i];
+        let c0 = center(&w.natural);
+        let bw = w.natural.size.w * b;
+        let bh = w.natural.size.h * b;
+        boosted.push(make_rect(c0.x - bw / 2., c0.y - bh / 2., bw, bh));
+    }
+    for i in 0..wins.len() {
         for j in i + 1..wins.len() {
-            if group_of(&wins[i]) != group_of(&wins[j])
-                || sources_overlap(&wins[i].natural, &wins[j].natural)
-            {
+            if group_of(&wins[i]) != group_of(&wins[j]) || sources_overlap(&boosted[i], &boosted[j]) {
                 return None;
             }
         }
@@ -645,19 +660,19 @@ fn affine_placement(
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for w in wins {
-        min_x = min_x.min(w.natural.loc.x);
-        min_y = min_y.min(w.natural.loc.y);
-        max_x = max_x.max(w.natural.loc.x + w.natural.size.w);
-        max_y = max_y.max(w.natural.loc.y + w.natural.size.h);
+    for r in &boosted {
+        min_x = min_x.min(r.loc.x);
+        min_y = min_y.min(r.loc.y);
+        max_x = max_x.max(r.loc.x + r.size.w);
+        max_y = max_y.max(r.loc.y + r.size.h);
     }
     let bounds = make_rect(min_x, min_y, max_x - min_x, max_y - min_y);
     let s = (inn.size.w / bounds.size.w).min(inn.size.h / bounds.size.h);
     let mut k = 1.0f64;
     for i in 0..wins.len() {
         for j in i + 1..wins.len() {
-            let a = &wins[i].natural;
-            let b = &wins[j].natural;
+            let a = &boosted[i];
+            let b = &boosted[j];
             let kx = ((center(a).x - center(b).x).abs() * s - sp.column)
                 / ((a.size.w + b.size.w) * s / 2.);
             let ky = ((center(a).y - center(b).y).abs() * s - sp.row)
@@ -665,7 +680,7 @@ fn affine_placement(
             k = k.min(kx.max(ky));
         }
     }
-    k = k.min(c.max_preview_scale / s);
+    k = k.min(c.max_preview_scale / (s * boost.iter().copied().fold(1.0_f64, f64::max)));
     if !(k > 0.) {
         return None;
     }
@@ -673,21 +688,21 @@ fn affine_placement(
     let oy = inn.loc.y + (inn.size.h - bounds.size.h * s) / 2.;
     let mut slots: Vec<NaturalSlot> = Vec::with_capacity(wins.len());
     let mut area = 0.;
-    for w in wins {
-        let cx = ox + (center(&w.natural).x - min_x) * s;
-        let cy = oy + (center(&w.natural).y - min_y) * s;
+    for (i, r) in boosted.iter().enumerate() {
+        let cx = ox + (center(r).x - min_x) * s;
+        let cy = oy + (center(r).y - min_y) * s;
         let t = make_rect(
-            cx - w.natural.size.w * s * k / 2.,
-            cy - w.natural.size.h * s * k / 2.,
-            w.natural.size.w * s * k,
-            w.natural.size.h * s * k,
+            cx - r.size.w * s * k / 2.,
+            cy - r.size.h * s * k / 2.,
+            r.size.w * s * k,
+            r.size.h * s * k,
         );
         if t.size.w.min(t.size.h) < K_MIN_AFFINE_SHORT_EDGE {
             return None;
         }
         slots.push(NaturalSlot {
             target: t,
-            scale: s * k,
+            scale: s * k * boost[i],
         });
         area += t.size.w * t.size.h;
     }
@@ -722,7 +737,7 @@ fn solve_cold(wins: &[NaturalInput], inn: &Rect, c: &NaturalConfig) -> Option<Pl
         let a = if split {
             None
         } else {
-            affine_placement(wins, inn, c, sp)
+            affine_placement(wins, &boost, inn, c, sp)
         };
         match (a, b) {
             (Some(a), Some(b)) => {
