@@ -5888,7 +5888,8 @@ impl<W: LayoutElement> Layout<W> {
             origin_rect: rect,
             scale_factor: 1.0,
             shrink_from: 1.0,
-            shrink_target: 1.0,
+            // hymission DRAG_PREVIEW_SCALE: the dragged copy shrinks to 65% of the preview.
+            shrink_target: 0.65,
             shrink_start: self.clock.now_unadjusted(),
             hovered_card: None,
             card_hover_start: self.clock.now_unadjusted(),
@@ -5939,7 +5940,7 @@ impl<W: LayoutElement> Layout<W> {
             let target = if let Some(card_w) = card_w {
                 (card_w * 0.8 / drag.preview_size.w.max(1.)).clamp(0.05, 1.0)
             } else {
-                1.0
+                0.65
             };
             if (target - drag.shrink_target).abs() > 1e-4 {
                 drag.shrink_from = drag.scale_factor;
@@ -6037,10 +6038,10 @@ impl<W: LayoutElement> Layout<W> {
                     })
                     .unwrap_or(preview_size.w);
                 let target_w = window_w * rect.size.w / view_w.max(1.);
-                let scale = (target_w / preview_size.w.max(1.)).clamp(0.05, 1.0);
+                let scale = (target_w / preview_size.w.max(1.)).clamp(0.05, 0.65);
                 (rect, Some(ws_id), None, 0.220, scale)
             } else if let Some((id, rect)) = preview_target {
-                let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
+                let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 0.65);
                 // hymission: dropping on a tiled preview inserts next to it; dropping on a
                 // floating preview moves the window into that preview's workspace.
                 let info = self.workspaces().find_map(|(_, _, ws)| {
