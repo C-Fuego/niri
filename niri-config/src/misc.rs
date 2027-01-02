@@ -574,8 +574,6 @@ pub struct GridOverview {
     pub workspace_strip_hover_tint_color: Color,
     pub workspace_strip_active_tint_color: Color,
     pub workspace_strip_inactive_tint_color: Color,
-    pub workspace_strip_new_color: Color,
-    pub workspace_strip_plus_color: Color,
     pub workspace_strip_force_show: bool,
     pub workspace_strip_empty_mode: WorkspaceStripEmptyMode,
     /// Hide bars (layer surfaces with an exclusive zone) while the workspace strip is shown.
@@ -783,8 +781,6 @@ impl Default for GridOverview {
             workspace_strip_hover_tint_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0x0f),
             workspace_strip_active_tint_color: Color::from_rgba8_unpremul(0x57, 0x94, 0xf2, 0x1a),
             workspace_strip_inactive_tint_color: Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0x00),
-            workspace_strip_new_color: Color::from_rgba8_unpremul(0x1c, 0x29, 0x3b, 0x42),
-            workspace_strip_plus_color: Color::from_rgba8_unpremul(0xf7, 0xfb, 0xff, 0xe0),
             workspace_strip_force_show: false,
             workspace_strip_empty_mode: WorkspaceStripEmptyMode::Existing,
             hide_bar_when_strip: true,
@@ -981,10 +977,6 @@ pub struct GridOverviewPart {
     pub workspace_strip_active_tint_color: Option<Color>,
     #[knuffel(child)]
     pub workspace_strip_inactive_tint_color: Option<Color>,
-    #[knuffel(child)]
-    pub workspace_strip_new_color: Option<Color>,
-    #[knuffel(child)]
-    pub workspace_strip_plus_color: Option<Color>,
     #[knuffel(child, unwrap(argument))]
     pub workspace_strip_force_show: Option<bool>,
     #[knuffel(child, unwrap(argument))]
@@ -1084,9 +1076,7 @@ impl MergeWith<GridOverviewPart> for GridOverview {
             workspace_strip_empty_color,
             workspace_strip_hover_tint_color,
             workspace_strip_active_tint_color,
-            workspace_strip_inactive_tint_color,
-            workspace_strip_new_color,
-            workspace_strip_plus_color
+            workspace_strip_inactive_tint_color
         );
         if let Some(workspace_strip_force_show) = part.workspace_strip_force_show {
             self.workspace_strip_force_show = workspace_strip_force_show;

@@ -2759,18 +2759,6 @@ mod tests {
                     b: 0.0,
                     a: 0.0,
                 },
-                workspace_strip_new_color: Color {
-                    r: 0.10980392,
-                    g: 0.16078432,
-                    b: 0.23137255,
-                    a: 0.25882354,
-                },
-                workspace_strip_plus_color: Color {
-                    r: 0.96862745,
-                    g: 0.9843137,
-                    b: 1.0,
-                    a: 0.8784314,
-                },
                 workspace_strip_force_show: false,
                 workspace_strip_empty_mode: Existing,
                 hide_bar_when_strip: true,

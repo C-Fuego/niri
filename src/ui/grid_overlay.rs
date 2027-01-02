@@ -149,14 +149,12 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 active,
                 hovered,
                 empty,
-                plus,
             } => {
                 3u8.hash(&mut h);
                 hash_color(&mut h, *bg);
                 active.hash(&mut h);
                 hovered.hash(&mut h);
                 empty.hash(&mut h);
-                plus.hash(&mut h);
             }
         }
     }
@@ -270,7 +268,6 @@ fn render_chips<R: NiriRenderer>(
                 active,
                 hovered,
                 empty,
-                plus,
             } => {
                 let x = c.rect.loc.x * scale - f64::from(px0);
                 let y = c.rect.loc.y * scale - f64::from(py0);
@@ -283,16 +280,6 @@ fn render_chips<R: NiriRenderer>(
                 cr.rectangle(x, y, w, h);
                 cr.fill()?;
 
-                if *plus {
-                    // hymission draws a centered "+" for the new-workspace slot.
-                    let arm = w.min(h) * 0.28;
-                    let thickness = (w.min(h) * 0.03).max(2.);
-                    cr.set_source_rgba(0.97, 0.98, 1.0, 0.88);
-                    cr.rectangle(x + (w - arm) / 2., y + (h - thickness) / 2., arm, thickness);
-                    cr.fill()?;
-                    cr.rectangle(x + (w - thickness) / 2., y + (h - arm) / 2., thickness, arm);
-                    cr.fill()?;
-                }
             }
         }
     }
