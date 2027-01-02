@@ -2424,6 +2424,7 @@ pub enum GridOverlayChipKind {
         empty: bool,
         drop_target: bool,
         drop_aspect: Option<f64>,
+        drop_dim: f64,
     },
     SearchBar {
         text: String,

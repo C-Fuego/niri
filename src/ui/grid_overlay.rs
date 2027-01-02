@@ -151,8 +151,10 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 empty,
                 drop_target,
                 drop_aspect,
+                drop_dim,
             } => {
                 3u8.hash(&mut h);
+                drop_dim.to_bits().hash(&mut h);
                 hash_color(&mut h, *bg);
                 active.hash(&mut h);
                 hovered.hash(&mut h);
@@ -299,6 +301,7 @@ fn render_chips<R: NiriRenderer>(
                 empty,
                 drop_target,
                 drop_aspect,
+                drop_dim,
             } => {
                 let x = c.rect.loc.x * scale - f64::from(px0);
                 let y = c.rect.loc.y * scale - f64::from(py0);
@@ -314,7 +317,7 @@ fn render_chips<R: NiriRenderer>(
                 // Dragging a preview over this card: dim it like hymission's drag dim and
                 // outline it so the drop target is obvious.
                 if *drop_target {
-                    cr.set_source_rgba(0., 0., 0., 0.28);
+                    cr.set_source_rgba(0., 0., 0., 0.28 * drop_dim.clamp(0., 1.));
                     cr.rectangle(x, y, w, h);
                     cr.fill()?;
                     cr.set_source_rgba(1., 1., 1., 0.85);

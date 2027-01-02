@@ -7588,6 +7588,7 @@ impl Niri {
                     self.layout
                         .interactive_moved_window_aspect()
                         .or_else(|| self.layout.grid_drag_aspect()),
+                    self.layout.grid_drag_dim(),
                 );
                 if let Some(elem) = self.grid_overlay_ui.render(ctx.renderer, output, &chips) {
                     push(OutputRenderElements::UniversalTexture(elem));

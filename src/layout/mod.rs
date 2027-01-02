@@ -513,6 +513,9 @@ pub struct GridDrag<W: LayoutElement> {
     pub shrink_from: f64,
     pub shrink_target: f64,
     pub shrink_start: std::time::Duration,
+    /// Strip card currently under the pointer and when it was entered (for the 110ms dim fade).
+    pub hovered_card: Option<usize>,
+    pub card_hover_start: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -3924,6 +3927,16 @@ impl<W: LayoutElement> Layout<W> {
             if t < 0.120 && (drag.shrink_target - drag.shrink_from).abs() > 1e-4 {
                 return true;
             }
+            if drag.hovered_card.is_some()
+                && self
+                    .clock
+                    .now_unadjusted()
+                    .saturating_sub(drag.card_hover_start)
+                    .as_secs_f64()
+                    < 0.110
+            {
+                return true;
+            }
         }
         // Keep advancing animations if we might need to scroll the view.
         if let Some(dnd) = &self.dnd {
@@ -5840,6 +5853,8 @@ impl<W: LayoutElement> Layout<W> {
             shrink_from: 1.0,
             shrink_target: 1.0,
             shrink_start: self.clock.now_unadjusted(),
+            hovered_card: None,
+            card_hover_start: self.clock.now_unadjusted(),
         });
         true
     }
@@ -5848,14 +5863,20 @@ impl<W: LayoutElement> Layout<W> {
         let Some(output) = self.grid_drag.as_ref().map(|d| d.output.clone()) else {
             return;
         };
-        let card_w = self.monitor_for_output(&output).and_then(|mon| {
+        let card = self.monitor_for_output(&output).and_then(|mon| {
             let idx = mon.grid_workspace_strip_at(pointer)?;
             let (_, cards) = mon.workspace_strip_layout()?;
-            cards.get(idx).map(|(_, rect, _)| rect.size.w)
+            cards.get(idx).map(|(_, rect, _)| (idx, rect.size.w))
         });
+        let card_w = card.map(|(_, w)| w);
+        let card_idx = card.map(|(idx, _)| idx);
         let now = self.clock.now_unadjusted();
         if let Some(drag) = &mut self.grid_drag {
             drag.pointer = pointer;
+            if drag.hovered_card != card_idx {
+                drag.hovered_card = card_idx;
+                drag.card_hover_start = now;
+            }
             let target = if let Some(card_w) = card_w {
                 (card_w * 0.8 / drag.preview_size.w.max(1.)).clamp(0.05, 1.0)
             } else {
@@ -5876,6 +5897,20 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn grid_preview_drag_cancel(&mut self) {
         self.grid_drag = None;
+    }
+
+    /// Progress (0..1) of the 110ms strip-card dim fade-in, if a card is hovered.
+    pub fn grid_drag_dim(&self) -> Option<f64> {
+        let drag = self.grid_drag.as_ref()?;
+        drag.hovered_card?;
+        let t = (self
+            .clock
+            .now_unadjusted()
+            .saturating_sub(drag.card_hover_start)
+            .as_secs_f64()
+            / 0.110)
+            .clamp(0., 1.);
+        Some(t * t * (3. - 2. * t))
     }
 
     pub fn grid_drag_aspect(&self) -> Option<f64> {
