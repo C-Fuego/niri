@@ -21,6 +21,8 @@ use crate::layout::tile::TileRenderElement;
 use crate::layout::LayoutElementRenderElement;
 use crate::niri::{CastTarget, Niri, OutputRenderElements, PointerRenderElements, State};
 use crate::niri_render_elements;
+use crate::layer::mapped::LayerSurfaceRenderElement;
+use crate::render_helpers::offscreen::OffscreenRenderElement;
 use crate::render_helpers::renderer::NiriCaptureRenderer;
 use crate::render_helpers::texture::UniversalTextureRenderElement;
 use crate::render_helpers::{RenderCtx, RenderIntent, RenderTarget};
@@ -548,6 +550,9 @@ impl Niri {
         target_presentation_time: Duration,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         CastRenderElement<R>: RenderElement<R>,

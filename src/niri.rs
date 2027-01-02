@@ -198,6 +198,7 @@ use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::framebuffer_effect::FramebufferEffect;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
+use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenRenderElement};
 use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
@@ -643,6 +644,8 @@ pub struct OutputState {
     /// Real-time backdrop blur for the grid overview, drawn below the tint.
     pub backdrop_blur: RefCell<FramebufferEffect>,
     pub bar_hide_blur: RefCell<FramebufferEffect>,
+    pub bar_hide_offscreen: RefCell<OffscreenBuffer>,
+    pub bar_hide_blur_offscreen: RefCell<OffscreenBuffer>,
     /// Last backdrop blur alpha, so damage only happens when it changes.
     pub backdrop_blur_alpha: Cell<f32>,
     pub xray: Xray,
@@ -4901,6 +4904,8 @@ impl Niri {
             backdrop_dim: RefCell::new(SolidColorBuffer::new(size, Color32F::from([0.0, 0.0, 0.0, 0.0]))),
             backdrop_blur: RefCell::new(FramebufferEffect::new()),
             bar_hide_blur: RefCell::new(FramebufferEffect::new()),
+            bar_hide_offscreen: RefCell::new(OffscreenBuffer::default()),
+            bar_hide_blur_offscreen: RefCell::new(OffscreenBuffer::default()),
             backdrop_blur_alpha: Cell::new(0.),
             xray: Xray::new(),
             lock_render_state,
@@ -7022,6 +7027,11 @@ impl Niri {
     ) -> Vec<OutputRenderElements<R>>
     where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
@@ -7177,6 +7187,9 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
     {
         let _span = tracy_client::span!("Niri::render");
 
@@ -7198,9 +7211,9 @@ impl Niri {
         }
 
         if let Some(gles_ctx) = ctx.as_gles() {
-            self.fill_xray_elements(gles_ctx, output);
+            self.fill_xray_elements::<GlesRenderer>(gles_ctx, output);
         } else if let Some(vk_ctx) = ctx.as_vulkan() {
-            self.fill_xray_elements(vk_ctx, output);
+            self.fill_xray_elements::<smithay::backend::renderer::vulkan::VulkanRenderer>(vk_ctx, output);
         }
 
         // Reborrow to shorten lifetime to be able to put in xray.
@@ -7250,6 +7263,9 @@ impl Niri {
         R::Error: Send + Sync + 'static,
         WindowMruUiRenderElement<R>: RenderElement<R>,
         TileRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
     {
         let state = self.output_state.get(output).unwrap();
         let output_scale = Scale::from(output.current_scale().fractional_scale());
@@ -7691,10 +7707,19 @@ impl Niri {
             if strip_bar_hide.is_none_or(|h| h.alpha > 0.001) {
                 push_popups_from_layer!(Layer::Top);
             }
-            // hymission hide_bar_animation_blur: blur the bar region while it hides.
-            if let Some(hide) = strip_bar_hide {
-                let blurred_alpha = hide.alpha * (0.2 + 0.8 * hide.blur);
-                if hide.blur > 0.001 && blurred_alpha > 0.002 {
+            // hymission hide_bar_animation_blur: capture each exclusive-zone bar
+            // into an offscreen texture, blur it there (bar content only, not the
+            // backdrop), then blend it over the sharp bar that fades out.
+            let mut strip_bar_hide = strip_bar_hide;
+            let mut bar_blur_alpha = None;
+            if let Some(h) = strip_bar_hide.as_mut() {
+                if h.blur > 0.001 {
+                    bar_blur_alpha = Some(h.alpha * (0.2 + 0.8 * h.blur));
+                    h.alpha *= (1.0 - h.blur) * (1.0 - h.blur);
+                }
+            }
+            if let Some(blurred_alpha) = bar_blur_alpha {
+                if blurred_alpha > 0.002 {
                     let blur_cfg = self.config.borrow().blur;
                     let blur_options = (!blur_cfg.off).then_some(BlurOptions::from(blur_cfg));
                     let scale = output.current_scale().fractional_scale();
@@ -7704,23 +7729,52 @@ impl Niri {
                         if !mapped.has_exclusive_zone() {
                             continue;
                         }
+                        let mut elems = Vec::new();
+                        mapped.render_normal(
+                            ctx.r(),
+                            None,
+                            geo.loc.to_f64(),
+                            XrayPos::default(),
+                            1.0,
+                            &mut |elem| elems.push(elem),
+                        );
+                        if elems.is_empty() {
+                            continue;
+                        }
+                        let Ok((t1, _sync, _data)) = state
+                            .bar_hide_offscreen
+                            .borrow()
+                            .render(ctx.renderer, Scale::from(scale), &elems)
+                        else {
+                            continue;
+                        };
                         let params = RenderParams {
-                            geometry: geo.to_f64(),
+                            geometry: Rectangle::from_size(t1.logical_size()),
                             subregion: None,
                             clip: None,
                             scale,
                         };
                         let mut effect = state.bar_hide_blur.borrow_mut();
                         effect.damage();
-                        let elem = effect.render(
+                        let eff = effect.render(
                             None,
                             params,
                             blur_options,
                             blur_cfg.noise as f32,
                             blur_cfg.saturation as f32,
-                            blurred_alpha,
+                            1.0,
                         );
-                        push(OutputRenderElements::BackgroundEffect(elem.into()));
+                        let elems2 = [
+                            OutputRenderElements::Offscreen(t1),
+                            OutputRenderElements::BackgroundEffect(eff.into()),
+                        ];
+                        if let Ok((t2, _sync, _data)) = state
+                            .bar_hide_blur_offscreen
+                            .borrow()
+                            .render(ctx.renderer, Scale::from(scale), &elems2)
+                        {
+                            push(OutputRenderElements::Offscreen(t2.with_alpha(blurred_alpha)));
+                        }
                     }
                 }
             }
@@ -9168,6 +9222,9 @@ impl Niri {
         output: &Output,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -9254,6 +9311,9 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -9368,6 +9428,9 @@ impl Niri {
         target_presentation_time: Duration,
     ) where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
+        OutputRenderElements<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -9951,6 +10014,8 @@ impl Niri {
         WindowMruUiRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
     {
@@ -10048,6 +10113,8 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -10101,6 +10168,8 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -10557,6 +10626,8 @@ impl Niri {
     ) -> anyhow::Result<()>
     where
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
@@ -11246,6 +11317,8 @@ impl Niri {
         WindowMruUiRenderElement<R>: RenderElement<R>,
         LayoutElementRenderElement<R>: RenderElement<R>,
         UniversalTextureRenderElement: RenderElement<R>,
+        OffscreenRenderElement: RenderElement<R>,
+        LayerSurfaceRenderElement<R>: RenderElement<R>,
         R::Error: Send + Sync + 'static,
         OutputRenderElements<R>: RenderElement<R>,
     {
@@ -11616,6 +11689,7 @@ niri_render_elements! {
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
         Magnified = RescaleRenderElement<Box<OutputRenderElements<R>>>,
+        Offscreen = OffscreenRenderElement,
     }
 }
 
