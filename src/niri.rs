@@ -7695,6 +7695,10 @@ impl Niri {
             if let Some(hide) = strip_bar_hide {
                 let blurred_alpha = hide.alpha * (0.2 + 0.8 * hide.blur);
                 if hide.blur > 0.001 && blurred_alpha > 0.002 {
+                    tracing::info!(
+                        "bar hide blur: hiddenness={:.3} blur={:.3} alpha={:.3} blurred_alpha={:.3}",
+                        hide.hiddenness, hide.blur, hide.alpha, blurred_alpha
+                    );
                     let blur_cfg = self.config.borrow().blur;
                     let blur_options = (!blur_cfg.off).then_some(BlurOptions::from(blur_cfg));
                     let scale = output.current_scale().fractional_scale();
