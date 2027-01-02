@@ -5916,7 +5916,10 @@ impl<W: LayoutElement> Layout<W> {
         else {
             return;
         };
-        if !self.workspaces().any(|(_, _, ws)| ws.has_window(&window)) {
+        if self.monitor_for_output(&output).is_none()
+            || !self.workspaces().any(|(_, _, ws)| ws.has_window(&window))
+        {
+            // Window closed or monitor removed while dragging (hymission clears the drag too).
             self.grid_drag = None;
             return;
         }

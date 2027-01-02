@@ -4494,7 +4494,8 @@ impl State {
                 .niri
                 .mods_with_vertical_wheel_binds
                 .contains(&modifiers);
-            let should_handle_grid_workspace_scroll = grid_should_handle_workspace_wheel(
+            let should_handle_grid_workspace_scroll = self.niri.layout.grid_drag().is_none()
+                && grid_should_handle_workspace_wheel(
                 contents
                     .output
                     .as_ref()
