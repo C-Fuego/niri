@@ -2267,15 +2267,6 @@ impl<W: LayoutElement> Monitor<W> {
         Some((band, cards))
     }
 
-    /// Whether `pos` is inside the workspace strip band (including gaps between cards).
-    pub fn grid_workspace_strip_band_at(&self, pos: Point<f64, Logical>) -> bool {
-        if !self.options.grid_overview.only_active_workspace || !self.grid_overview_open {
-            return false;
-        }
-        self.workspace_strip_layout()
-            .is_some_and(|(band, _)| band.contains(pos))
-    }
-
     /// Returns the workspace index whose strip card contains `pos`, if the strip is active.
     ///
     /// The returned index may equal `workspaces.len()` for the trailing "+" new-workspace slot.

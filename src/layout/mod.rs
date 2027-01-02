@@ -491,18 +491,6 @@ enum InteractiveMoveState<W: LayoutElement> {
     Moving(InteractiveMoveData<W>),
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DropAnim {
-    from_pos: Point<f64, Logical>,
-    to_pos: Point<f64, Logical>,
-    from_scale: f64,
-    to_scale: f64,
-    start: std::time::Duration,
-    duration: f64,
-    /// Workspace to drop into; None means the drag is cancelled (fly back and restore).
-    commit_ws: Option<usize>,
-}
-
 #[derive(Debug)]
 struct InteractiveMoveData<W: LayoutElement> {
     /// The window being moved.
@@ -534,8 +522,6 @@ struct InteractiveMoveData<W: LayoutElement> {
     pub(self) shrink_from: f64,
     pub(self) shrink_target: f64,
     pub(self) shrink_start: std::time::Duration,
-    /// Ongoing fly-in / fly-back animation after releasing the drag.
-    pub(self) drop_anim: Option<DropAnim>,
     /// Config overrides for the output where the window is currently located.
     ///
     /// Cached here to be accessible while an output is removed.
@@ -3770,7 +3756,6 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn advance_animations(&mut self) {
-        self.advance_interactive_move_drop_anim();
         let _span = tracy_client::span!("Layout::advance_animations");
 
         let mut dnd_scroll = None;
@@ -3909,11 +3894,6 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn are_animations_ongoing(&self, output: Option<&Output>) -> bool {
-        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
-            if move_.drop_anim.is_some() {
-                return true;
-            }
-        }
         // Keep advancing animations if we might need to scroll the view.
         if let Some(dnd) = &self.dnd {
             if output.is_none_or(|output| *output == dnd.output) {
@@ -5691,7 +5671,6 @@ impl<W: LayoutElement> Layout<W> {
                     shrink_from: visual_scale,
                     shrink_target: visual_scale,
                     shrink_start: self.clock.now_unadjusted(),
-                    drop_anim: None,
                     output_config,
                     workspace_config,
                     strip_target_workspace: None,
@@ -5708,10 +5687,6 @@ impl<W: LayoutElement> Layout<W> {
             }
             InteractiveMoveState::Moving(mut move_) => {
                 if window != move_.tile.window().id() {
-                    self.interactive_move = Some(InteractiveMoveState::Moving(move_));
-                    return false;
-                }
-                if move_.drop_anim.is_some() {
                     self.interactive_move = Some(InteractiveMoveState::Moving(move_));
                     return false;
                 }
@@ -5792,121 +5767,6 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         true
-    }
-
-    /// Starts a 220ms fly-into-card animation before committing a strip drop.
-    pub fn interactive_move_start_strip_drop_anim(
-        &mut self,
-        window: &W::Id,
-        output: &Output,
-        ws_idx: usize,
-    ) -> bool {
-        let Some(card) = self
-            .monitor_for_output(output)
-            .and_then(|mon| mon.workspace_strip_layout())
-            .and_then(|(_, cards)| cards.get(ws_idx).map(|(_, rect, _)| *rect))
-        else {
-            return false;
-        };
-        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
-            return false;
-        };
-        if move_.tile.window().id() != window || move_.output != *output {
-            return false;
-        }
-        let window_size = move_.tile.window_size();
-        let to_scale = (card.size.w * 0.8 / window_size.w.max(1.)).clamp(0.05, 1.0);
-        let pointer_offset = Point::from((
-            window_size.w * move_.pointer_ratio_within_window.0,
-            window_size.h * move_.pointer_ratio_within_window.1,
-        ));
-        let to_pos = card.loc + card.size.to_point().downscale(2.)
-            + (pointer_offset - window_size.to_point().downscale(2.)).upscale(to_scale);
-        move_.drop_anim = Some(DropAnim {
-            from_pos: move_.pointer_pos_within_output,
-            to_pos,
-            from_scale: move_.visual_scale,
-            to_scale,
-            start: self.clock.now_unadjusted(),
-            duration: 0.220,
-            commit_ws: Some(ws_idx),
-        });
-        true
-    }
-
-    /// Starts a 180ms fly-back animation, then restores the window to where it was grabbed.
-    pub fn interactive_move_start_return_anim(&mut self, window: &W::Id) -> bool {
-        let Some(InteractiveMoveState::Moving(move_ref)) = &self.interactive_move else {
-            return false;
-        };
-        if move_ref.tile.window().id() != window {
-            return false;
-        }
-        let output = move_ref.output.clone();
-        let from_pos = move_ref.pointer_pos_within_output;
-        let from_scale = move_ref.visual_scale;
-        let Some((origin_ws, local_pos)) = self.interactive_move_origin else {
-            return false;
-        };
-        let Some(mon) = self.monitor_for_output(&output) else {
-            return false;
-        };
-        let Some(ws_idx) = mon.idx_of_ws(origin_ws) else {
-            return false;
-        };
-        let Some(geo) = mon.workspaces_render_geo().nth(ws_idx) else {
-            return false;
-        };
-        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
-            return false;
-        };
-        let window_size = move_.tile.window_size();
-        let to_scale = move_.base_visual_scale;
-        let pointer_offset = Point::from((
-            window_size.w * move_.pointer_ratio_within_window.0,
-            window_size.h * move_.pointer_ratio_within_window.1,
-        ));
-        let to_pos = geo.loc + local_pos
-            + window_size.to_point().downscale(2.).upscale(to_scale)
-            - pointer_offset.upscale(to_scale);
-        move_.drop_anim = Some(DropAnim {
-            from_pos,
-            to_pos,
-            from_scale,
-            to_scale,
-            start: self.clock.now_unadjusted(),
-            duration: 0.180,
-            commit_ws: None,
-        });
-        true
-    }
-
-    fn advance_interactive_move_drop_anim(&mut self) {
-        let now = self.clock.now_unadjusted();
-        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
-            return;
-        };
-        let Some(anim) = move_.drop_anim else {
-            return;
-        };
-        let t = (now.saturating_sub(anim.start).as_secs_f64() / anim.duration.max(0.001)).clamp(0., 1.);
-        let eased = t * t * (3. - 2. * t);
-        move_.pointer_pos_within_output =
-            anim.from_pos + (anim.to_pos - anim.from_pos).downscale(eased);
-        move_.visual_scale = anim.from_scale + (anim.to_scale - anim.from_scale) * eased;
-        if t < 1.0 {
-            return;
-        }
-        let commit_ws = anim.commit_ws;
-        let output = move_.output.clone();
-        let window = move_.tile.window().id().clone();
-        move_.drop_anim = None;
-        if let Some(ws_idx) = commit_ws {
-            self.interactive_move_end_on_strip(&window, &output, ws_idx);
-            self.interactive_move_end(&window);
-        } else {
-            self.interactive_move_cancel();
-        }
     }
 
     /// Redirect an ongoing grid drag to the workspace card under the pointer.
@@ -7243,12 +7103,6 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<usize> {
         let mon = self.monitor_for_output(output)?;
         mon.grid_workspace_strip_at(pos)
-    }
-
-    /// Whether `pos` is inside the workspace strip band (card or gap) on `output`.
-    pub fn grid_workspace_strip_band_at(&self, output: &Output, pos: Point<f64, Logical>) -> bool {
-        self.monitor_for_output(output)
-            .is_some_and(|mon| mon.grid_workspace_strip_band_at(pos))
     }
 
     /// Switches to `ws_idx` on `output` while keeping the grid overview open.
