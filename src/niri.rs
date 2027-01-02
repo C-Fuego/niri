@@ -7771,7 +7771,7 @@ impl Niri {
                         if elems.is_empty() {
                             continue;
                         }
-                        state.bar_hide_offscreen.borrow().clear();
+                        *state.bar_hide_offscreen.borrow_mut() = OffscreenBuffer::default();
                         let t1_res = state
                             .bar_hide_offscreen
                             .borrow()
