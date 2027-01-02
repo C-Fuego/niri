@@ -518,6 +518,10 @@ struct InteractiveMoveData<W: LayoutElement> {
     pub(self) visual_scale: f64,
     /// The grid preview scale at drag start; restored when leaving the workspace strip.
     pub(self) base_visual_scale: f64,
+    /// Smooth shrink state for the strip hover: current target, animation start scale/time.
+    pub(self) shrink_from: f64,
+    pub(self) shrink_target: f64,
+    pub(self) shrink_start: std::time::Duration,
     /// Config overrides for the output where the window is currently located.
     ///
     /// Cached here to be accessible while an output is removed.
@@ -5664,6 +5668,9 @@ impl<W: LayoutElement> Layout<W> {
                     pointer_ratio_within_window,
                     visual_scale,
                     base_visual_scale: visual_scale,
+                    shrink_from: visual_scale,
+                    shrink_target: visual_scale,
+                    shrink_start: self.clock.now_unadjusted(),
                     output_config,
                     workspace_config,
                     strip_target_workspace: None,
@@ -5735,12 +5742,23 @@ impl<W: LayoutElement> Layout<W> {
                     let (_, cards) = mon.workspace_strip_layout()?;
                     cards.get(idx).map(|(_, rect, _)| rect.size.w)
                 });
-                if let Some(card_w) = strip_card_w {
+                let target = if let Some(card_w) = strip_card_w {
                     let window_w = move_.tile.window_size().w.max(1.);
-                    move_.visual_scale = (card_w * 0.8 / window_w).clamp(0.05, 1.0);
+                    (card_w * 0.8 / window_w).clamp(0.05, 1.0)
                 } else {
-                    move_.visual_scale = move_.base_visual_scale;
+                    move_.base_visual_scale
+                };
+                let now = self.clock.now_unadjusted();
+                if (target - move_.shrink_target).abs() > 1e-4 {
+                    move_.shrink_from = move_.visual_scale;
+                    move_.shrink_target = target;
+                    move_.shrink_start = now;
                 }
+                // hymission: DRAG_PREVIEW_SHRINK_DURATION = 120ms, smoothstep easing.
+                let t = (now.saturating_sub(move_.shrink_start).as_secs_f64() / 0.120).clamp(0., 1.);
+                let eased = t * t * (3. - 2. * t);
+                move_.visual_scale =
+                    move_.shrink_from + (move_.shrink_target - move_.shrink_from) * eased;
 
                 move_.pointer_pos_within_output = pointer_pos_within_output;
 
@@ -5779,6 +5797,15 @@ impl<W: LayoutElement> Layout<W> {
         move_.pointer_pos_within_output = geo.loc + geo.size.to_point().downscale(2.);
         move_.strip_target_workspace = Some(ws_idx);
         true
+    }
+
+    /// Aspect ratio (w / h) of the window currently being interactively moved.
+    pub fn interactive_moved_window_aspect(&self) -> Option<f64> {
+        let InteractiveMoveState::Moving(move_) = self.interactive_move.as_ref()? else {
+            return None;
+        };
+        let size = move_.tile.window_size();
+        (size.h > 0.).then(|| size.w / size.h)
     }
 
     /// Whether a window is currently being interactively moved.

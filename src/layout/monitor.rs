@@ -1800,6 +1800,7 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         pointer: Option<Point<f64, Logical>>,
         dragging: bool,
+        drag_aspect: Option<f64>,
     ) -> Vec<super::grid_overview::GridOverlayChip> {
         use super::grid_overview::{GridOverlayChip, GridOverlayChipKind};
 
@@ -1923,6 +1924,7 @@ impl<W: LayoutElement> Monitor<W> {
                             hovered,
                             empty,
                             drop_target: dragging && hovered,
+                            drop_aspect: drag_aspect,
                         },
                     });
                 }
