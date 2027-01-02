@@ -509,6 +509,10 @@ pub struct GridDrag<W: LayoutElement> {
     pub origin_rect: Rectangle<f64, Logical>,
     /// Scale factor for the floating copy (shrinks over a workspace strip card).
     pub scale_factor: f64,
+    /// Shrink animation state: start scale, target scale, start time.
+    pub shrink_from: f64,
+    pub shrink_target: f64,
+    pub shrink_start: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -3911,6 +3915,16 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn are_animations_ongoing(&self, output: Option<&Output>) -> bool {
+        if let Some(drag) = &self.grid_drag {
+            let t = self
+                .clock
+                .now_unadjusted()
+                .saturating_sub(drag.shrink_start)
+                .as_secs_f64();
+            if t < 0.120 && (drag.shrink_target - drag.shrink_from).abs() > 1e-4 {
+                return true;
+            }
+        }
         // Keep advancing animations if we might need to scroll the view.
         if let Some(dnd) = &self.dnd {
             if output.is_none_or(|output| *output == dnd.output) {
@@ -5823,6 +5837,9 @@ impl<W: LayoutElement> Layout<W> {
             preview_size: rect.size,
             origin_rect: rect,
             scale_factor: 1.0,
+            shrink_from: 1.0,
+            shrink_target: 1.0,
+            shrink_start: self.clock.now_unadjusted(),
         });
         true
     }
@@ -5836,13 +5853,24 @@ impl<W: LayoutElement> Layout<W> {
             let (_, cards) = mon.workspace_strip_layout()?;
             cards.get(idx).map(|(_, rect, _)| rect.size.w)
         });
+        let now = self.clock.now_unadjusted();
         if let Some(drag) = &mut self.grid_drag {
             drag.pointer = pointer;
-            drag.scale_factor = if let Some(card_w) = card_w {
+            let target = if let Some(card_w) = card_w {
                 (card_w * 0.8 / drag.preview_size.w.max(1.)).clamp(0.05, 1.0)
             } else {
                 1.0
             };
+            if (target - drag.shrink_target).abs() > 1e-4 {
+                drag.shrink_from = drag.scale_factor;
+                drag.shrink_target = target;
+                drag.shrink_start = now;
+            }
+            // hymission: DRAG_PREVIEW_SHRINK_DURATION = 120ms, smoothstep.
+            let t = (now.saturating_sub(drag.shrink_start).as_secs_f64() / 0.120).clamp(0., 1.);
+            let eased = t * t * (3. - 2. * t);
+            drag.scale_factor =
+                drag.shrink_from + (drag.shrink_target - drag.shrink_from) * eased;
         }
     }
 
