@@ -5863,6 +5863,16 @@ impl<W: LayoutElement> Layout<W> {
         }) else {
             return false;
         };
+        // Clear the hover expansion so nothing stays enlarged while dragging.
+        for mon in self.monitors_mut() {
+            let idx = mon.active_workspace_idx;
+            if let Some(ws) = mon.workspaces.get_mut(idx) {
+                if let Some(go) = ws.grid_overview.as_mut() {
+                    go.set_hovered_window(None);
+                }
+            }
+        }
+
         self.grid_drag = Some(GridDrag {
             window: window.clone(),
             output: output.clone(),
@@ -7502,6 +7512,10 @@ impl<W: LayoutElement> Layout<W> {
         output: Option<&Output>,
         window: Option<W::Id>,
     ) -> bool {
+        // Like hymission, dragging a preview doesn't change the hovered/expanded cell.
+        if self.grid_drag.is_some() {
+            return false;
+        }
         let mon = match output {
             Some(o) => self.monitor_for_output_mut(o),
             None => self.active_monitor(),
