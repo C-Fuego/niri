@@ -85,10 +85,9 @@ impl MoveGrab {
         let strip_target = if self.gesture == GestureState::Move {
             data.niri.output_under(self.new_location).and_then(|(output, pos)| {
                 let output = output.clone();
-                data.niri
-                    .layout
-                    .grid_workspace_strip_at_pos(&output, pos)
-                    .map(|ws_idx| (output, ws_idx))
+                let card = data.niri.layout.grid_workspace_strip_at_pos(&output, pos);
+                let band = data.niri.layout.grid_workspace_strip_band_at(&output, pos);
+                (card.is_some() || band).then_some((output, card))
             })
         } else {
             None
@@ -118,12 +117,21 @@ impl MoveGrab {
                     layout.activate_window(&self.window);
                 }
             }
-            GestureState::Move => {
-                if let Some((output, ws_idx)) = &strip_target {
-                    layout.interactive_move_end_on_strip(&self.window, output, *ws_idx);
+            GestureState::Move => match &strip_target {
+                Some((output, Some(ws_idx))) => {
+                    if !layout.interactive_move_start_strip_drop_anim(&self.window, output, *ws_idx)
+                    {
+                        layout.interactive_move_end_on_strip(&self.window, output, *ws_idx);
+                        layout.interactive_move_end(&self.window);
+                    }
                 }
-                layout.interactive_move_end(&self.window);
-            }
+                Some((_, None)) => {
+                    if !layout.interactive_move_start_return_anim(&self.window) {
+                        layout.interactive_move_end(&self.window);
+                    }
+                }
+                None => layout.interactive_move_end(&self.window),
+            },
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
