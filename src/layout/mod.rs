@@ -550,11 +550,6 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// config overrides for the workspace where the move originated from. As soon as the window
     /// moves over some different workspace though, this override will reset.
     pub(self) workspace_config: Option<(WorkspaceId, niri_config::LayoutPart)>,
-    /// Workspace chosen by dropping the preview on a workspace strip card.
-    ///
-    /// Off-screen workspaces are culled from `insert_position()`, so the strip drop sets the
-    /// target directly instead of relying on the pointer position.
-    pub(self) strip_target_workspace: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -5693,7 +5688,6 @@ impl<W: LayoutElement> Layout<W> {
                     shrink_start: self.clock.now_unadjusted(),
                     output_config,
                     workspace_config,
-                    strip_target_workspace: None,
                 };
 
                 if let Some((tile_pos, zoom)) = tile_pos {
@@ -5786,36 +5780,6 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        true
-    }
-
-    /// Redirect an ongoing grid drag to the workspace card under the pointer.
-    ///
-    /// Rewrites the drop position to the center of that workspace's render area, so the regular
-    /// drop logic (`interactive_move_end`) targets it. Returns false if there is nothing to
-    /// redirect (e.g. the window isn't being dragged on this output).
-    pub fn interactive_move_end_on_strip(
-        &mut self,
-        window: &W::Id,
-        output: &Output,
-        ws_idx: usize,
-    ) -> bool {
-        let Some(geo) = self
-            .monitor_for_output(output)
-            .and_then(|mon| mon.workspaces_render_geo().nth(ws_idx))
-        else {
-            return false;
-        };
-
-        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
-            return false;
-        };
-        if move_.tile.window().id() != window || move_.output != *output {
-            return false;
-        }
-
-        move_.pointer_pos_within_output = geo.loc + geo.size.to_point().downscale(2.);
-        move_.strip_target_workspace = Some(ws_idx);
         true
     }
 
@@ -6039,10 +6003,8 @@ impl<W: LayoutElement> Layout<W> {
             );
         }
 
-        // Dragging in the overview shouldn't switch the workspace and so on. Like hymission, a
-        // strip-card drop moves the window but keeps the overview on the source workspace.
-        let allow_to_activate_workspace =
-            !self.overview_open && move_.strip_target_workspace.is_none();
+        // Dragging in the overview shouldn't switch the workspace and so on.
+        let allow_to_activate_workspace = !self.overview_open;
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
@@ -6054,20 +6016,7 @@ impl<W: LayoutElement> Layout<W> {
                     if let Some(mon) = monitors.iter_mut().find(|mon| mon.output == move_.output) {
                         let zoom = mon.overview_zoom();
 
-                        let (insert_ws, geo) = if let Some(ws_idx) = move_.strip_target_workspace {
-                            match mon.workspaces.get(ws_idx) {
-                                Some(ws) => {
-                                    let geo = mon
-                                        .workspaces_render_geo()
-                                        .nth(ws_idx)
-                                        .unwrap_or_default();
-                                    (InsertWorkspace::Existing(ws.id()), geo)
-                                }
-                                None => mon.insert_position(move_.pointer_pos_within_output),
-                            }
-                        } else {
-                            mon.insert_position(move_.pointer_pos_within_output)
-                        };
+                        let (insert_ws, geo) = mon.insert_position(move_.pointer_pos_within_output);
                         let (position, offset) = match insert_ws {
                             InsertWorkspace::Existing(ws_id) => {
                                 let ws_idx = mon.idx_of_ws(ws_id).unwrap();

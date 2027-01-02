@@ -839,6 +839,15 @@ impl State {
                 }
 
                 if pressed && modified == Some(Keysym::Escape) {
+                    // Cancel an ongoing preview drag in the grid overview (the window never left
+                    // its workspace, so clearing the state restores everything).
+                    if this.niri.layout.grid_drag().is_some() {
+                        this.niri.layout.grid_preview_drag_cancel();
+                        this.niri.suppressed_keys.insert(key_code);
+                        this.niri.queue_redraw_all();
+                        return ShouldInterceptResult::InterceptOnly;
+                    }
+
                     // Cancel an ongoing window drag (hymission: Escape cancels the drag, and
                     // does not close the overview).
                     if this.niri.layout.interactive_move_cancel() {
