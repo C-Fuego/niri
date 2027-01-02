@@ -5948,6 +5948,9 @@ impl State {
         let Some(output) = self.niri.layout.active_output().cloned() else {
             return false;
         };
+        if cfg.pick_labels_mode == niri_config::PickLabelsMode::Spatial {
+            return self.handle_grid_spatial_pick(output, keysym);
+        }
         let labels = self.niri.layout.grid_pick_labels_for_output(&output);
         if labels.len() < 2 {
             return false;
@@ -6012,6 +6015,73 @@ impl State {
 
         self.niri.pick_label_prefix.replace(None);
         false
+    }
+
+    /// Spatial pick-label key handling (hymission `pick_labels_mode = spatial`).
+    fn handle_grid_spatial_pick(&mut self, output: Output, keysym: Option<Keysym>) -> bool {
+        use std::time::{Duration, Instant};
+
+        use crate::layout::grid_overview::{
+            resolve_spatial_pick_chord, resolve_spatial_pick_primary, spatial_pick_key_index,
+            spatial_pick_route_count,
+        };
+
+        let Some((map, ids)) = self.niri.layout.grid_spatial_pick_for_output(&output) else {
+            return false;
+        };
+        if map.routes.is_empty() {
+            return false;
+        }
+        let direct = self.niri.config.borrow().grid_overview.pick_labels_direct_activate;
+
+        let Some(ch) = keysym.and_then(|k| k.key_char()) else {
+            self.niri.pick_label_prefix.replace(None);
+            return false;
+        };
+        let Some(key_index) = spatial_pick_key_index(ch) else {
+            self.niri.pick_label_prefix.replace(None);
+            return false;
+        };
+
+        let prefix = self
+            .niri
+            .pick_label_prefix
+            .borrow()
+            .clone()
+            .filter(|(_, t)| t.elapsed() < Duration::from_millis(1500));
+        if let Some((primary_char, _)) = prefix {
+            self.niri.pick_label_prefix.replace(None);
+            if let Some(primary_index) = spatial_pick_key_index(primary_char) {
+                if let Some(window_index) =
+                    resolve_spatial_pick_chord(&map, primary_index, key_index)
+                {
+                    if let Some(id) = ids.get(window_index).cloned() {
+                        self.niri.layout.pick_grid_label_window(&id, direct);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        match resolve_spatial_pick_primary(&map, key_index) {
+            Some(window_index) => {
+                if let Some(id) = ids.get(window_index).cloned() {
+                    self.niri.layout.pick_grid_label_window(&id, direct);
+                    return true;
+                }
+                false
+            }
+            None => {
+                if spatial_pick_route_count(&map, key_index) > 1 {
+                    self.niri
+                        .pick_label_prefix
+                        .replace(Some((ch.to_ascii_uppercase(), Instant::now())));
+                    return true;
+                }
+                false
+            }
+        }
     }
 
     fn handle_focus_on_type_in_overview(&mut self, keysym: Option<Keysym>) -> bool {

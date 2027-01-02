@@ -7018,6 +7018,15 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Pick labels and their windows for the grid overview on `output`, in reading order.
+    /// Spatial pick map for the grid overview on an output, plus window ids in item order.
+    pub fn grid_spatial_pick_for_output(
+        &self,
+        output: &Output,
+    ) -> Option<(grid_overview::SpatialPickMap, Vec<W::Id>)> {
+        self.monitor_for_output(output)
+            .map(|mon| mon.grid_spatial_pick())
+    }
+
     pub fn grid_pick_labels_for_output(&self, output: &Output) -> Vec<(String, W::Id)> {
         self.monitor_for_output(output)
             .map(|mon| {

@@ -15,6 +15,13 @@ use crate::render_helpers::renderer::NiriRenderer;
 
 mod bands;
 mod expansion;
+mod spatial_pick;
+
+pub use spatial_pick::{
+    compute_spatial_pick_map, resolve_spatial_pick_chord, resolve_spatial_pick_primary,
+    spatial_pick_key_index, spatial_pick_label, spatial_pick_route_count, SpatialPickMap,
+    SpatialPickPoint, SpatialPickRoute,
+};
 mod natural;
 mod rows;
 

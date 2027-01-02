@@ -3,7 +3,7 @@ use std::iter::zip;
 use std::rc::Rc;
 use std::time::Duration;
 
-use niri_config::{CornerRadius, LayoutPart};
+use niri_config::{CornerRadius, LayoutPart, PickLabelsMode};
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement,
 };
@@ -1693,8 +1693,52 @@ impl<W: LayoutElement> Monitor<W> {
     ///
     /// Like `computePickOrder()`: cluster the live rects into rows (one row until a preview's top
     /// drifts more than half a row's height), then read each row left to right.
+    pub fn grid_spatial_pick(&self) -> (super::grid_overview::SpatialPickMap, Vec<W::Id>) {
+        let entries = self.grid_overlay_items();
+        let size = self.view_size();
+        let centers: Vec<super::grid_overview::SpatialPickPoint> = entries
+            .iter()
+            .map(|(_, rect)| {
+                let x = (rect.loc.x + rect.size.w * 0.5) / size.w.max(1.);
+                let y = (rect.loc.y + rect.size.h * 0.5) / size.h.max(1.);
+                super::grid_overview::SpatialPickPoint {
+                    x: x.clamp(0., 1.),
+                    y: y.clamp(0., 1.),
+                }
+            })
+            .collect();
+        let map = super::grid_overview::compute_spatial_pick_map(&centers);
+        let ids = entries.into_iter().map(|(id, _)| id).collect();
+        (map, ids)
+    }
+
     pub fn grid_pick_labels(&self) -> Vec<(String, W::Id, Rectangle<f64, Logical>)> {
         let entries = self.grid_overlay_items();
+
+        if self.options.grid_overview.pick_labels_mode == PickLabelsMode::Spatial {
+            let size = self.view_size();
+            let centers: Vec<super::grid_overview::SpatialPickPoint> = entries
+                .iter()
+                .map(|(_, rect)| {
+                    let x = (rect.loc.x + rect.size.w * 0.5) / size.w.max(1.);
+                    let y = (rect.loc.y + rect.size.h * 0.5) / size.h.max(1.);
+                    super::grid_overview::SpatialPickPoint {
+                        x: x.clamp(0., 1.),
+                        y: y.clamp(0., 1.),
+                    }
+                })
+                .collect();
+            let map = super::grid_overview::compute_spatial_pick_map(&centers);
+            return map
+                .routes
+                .iter()
+                .filter_map(|route| {
+                    let text = super::grid_overview::spatial_pick_label(&map, route);
+                    let (id, rect) = entries.get(route.window_index)?;
+                    (!text.is_empty()).then(|| (text, id.clone(), *rect))
+                })
+                .collect();
+        }
 
         let mut by_y: Vec<usize> = (0..entries.len()).collect();
         by_y.sort_by(|&a, &b| entries[a].1.loc.y.total_cmp(&entries[b].1.loc.y));
