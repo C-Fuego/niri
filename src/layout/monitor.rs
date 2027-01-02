@@ -2201,7 +2201,7 @@ impl<W: LayoutElement> Monitor<W> {
     /// Computes the workspace strip band and card rects in monitor logical coords.
     ///
     /// Cards are `(workspace_idx, rect, empty)`.
-    fn workspace_strip_layout(
+    pub(super) fn workspace_strip_layout(
         &self,
     ) -> Option<(Rectangle<f64, Logical>, Vec<(usize, Rectangle<f64, Logical>, bool)>)> {
         use niri_config::WorkspaceStripAnchor;

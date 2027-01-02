@@ -516,6 +516,8 @@ struct InteractiveMoveData<W: LayoutElement> {
     pub(self) pointer_ratio_within_window: (f64, f64),
     /// Visual scale of the grabbed window, used when starting from grid overview.
     pub(self) visual_scale: f64,
+    /// The grid preview scale at drag start; restored when leaving the workspace strip.
+    pub(self) base_visual_scale: f64,
     /// Config overrides for the output where the window is currently located.
     ///
     /// Cached here to be accessible while an output is removed.
@@ -5661,6 +5663,7 @@ impl<W: LayoutElement> Layout<W> {
                     is_floating,
                     pointer_ratio_within_window,
                     visual_scale,
+                    base_visual_scale: visual_scale,
                     output_config,
                     workspace_config,
                     strip_target_workspace: None,
@@ -5723,6 +5726,20 @@ impl<W: LayoutElement> Layout<W> {
                         .with_merged_layout(move_.workspace_config.as_ref().map(|(_, c)| c))
                         .adjusted_for_scale(scale);
                     move_.tile.update_config(view_size, scale, Rc::new(options));
+                }
+
+                // Shrink the dragged preview over a workspace strip card, like hymission
+                // (80% of the card width); restore the grid scale when leaving the strip.
+                let strip_card_w = self.monitor_for_output(&output).and_then(|mon| {
+                    let idx = mon.grid_workspace_strip_at(pointer_pos_within_output)?;
+                    let (_, cards) = mon.workspace_strip_layout()?;
+                    cards.get(idx).map(|(_, rect, _)| rect.size.w)
+                });
+                if let Some(card_w) = strip_card_w {
+                    let window_w = move_.tile.window_size().w.max(1.);
+                    move_.visual_scale = (card_w * 0.8 / window_w).clamp(0.05, 1.0);
+                } else {
+                    move_.visual_scale = move_.base_visual_scale;
                 }
 
                 move_.pointer_pos_within_output = pointer_pos_within_output;
