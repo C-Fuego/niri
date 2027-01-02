@@ -203,9 +203,19 @@ impl MoveGrab {
                 return false;
             }
 
-            // Check if the gesture moved far enough to decide.
+            // Check if the gesture moved far enough to decide. hymission uses 14px for grid
+            // preview drags.
             let c = self.new_location - self.start_data.location();
-            if c.x * c.x + c.y * c.y >= 8. * 8. {
+            let min_dist = if data
+                .niri
+                .layout
+                .window_is_in_open_grid_overview(&self.window)
+            {
+                14.
+            } else {
+                8.
+            };
+            if c.x * c.x + c.y * c.y >= min_dist * min_dist {
                 let is_floating = data
                     .niri
                     .layout

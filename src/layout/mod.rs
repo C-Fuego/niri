@@ -533,6 +533,8 @@ pub struct GridDrag<W: LayoutElement> {
     pub card_hover_start: std::time::Duration,
     /// Fly-in (220ms) or fly-back (180ms) animation after releasing the drag.
     pub drop_anim: Option<GridDropAnim<W>>,
+    /// Strip card dim value at the moment of release (fades out during the drop animation).
+    pub drop_dim_from: f64,
 }
 
 #[derive(Debug)]
@@ -5879,11 +5881,15 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        let grab_offset = Point::from((
+            (pointer.x - rect.loc.x).clamp(0., rect.size.w),
+            (pointer.y - rect.loc.y).clamp(0., rect.size.h),
+        ));
         self.grid_drag = Some(GridDrag {
             window: window.clone(),
             output: output.clone(),
             pointer,
-            grab_offset: pointer - rect.loc,
+            grab_offset,
             preview_size: rect.size,
             origin_rect: rect,
             scale_factor: 1.0,
@@ -5894,6 +5900,7 @@ impl<W: LayoutElement> Layout<W> {
             hovered_card: None,
             card_hover_start: self.clock.now_unadjusted(),
             drop_anim: None,
+            drop_dim_from: 0.,
         });
         true
     }
@@ -5970,7 +5977,7 @@ impl<W: LayoutElement> Layout<W> {
                 .as_secs_f64()
                 / anim.duration.max(0.001))
                 .clamp(0., 1.);
-            return Some((1. - t).max(0.));
+            return Some(drag.drop_dim_from * (1. - t).max(0.));
         }
         drag.hovered_card?;
         let t = (self
@@ -6064,7 +6071,9 @@ impl<W: LayoutElement> Layout<W> {
         let to_pointer = target_center - preview_size.to_point().upscale(to_scale / 2.)
             + grab_offset.upscale(to_scale);
 
+        let dim_from = self.grid_drag_dim().unwrap_or(0.);
         if let Some(drag) = self.grid_drag.as_mut() {
+            drag.drop_dim_from = dim_from;
             drag.drop_anim = Some(GridDropAnim {
                 from_pointer,
                 to_pointer,
