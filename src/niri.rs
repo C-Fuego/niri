@@ -7691,18 +7691,6 @@ impl Niri {
             if strip_bar_hide.is_none_or(|h| h.alpha > 0.001) {
                 push_popups_from_layer!(Layer::Top);
             }
-            self.render_layer_normal_strip_hide(
-                ctx.r(),
-                None,
-                &layer_map,
-                Layer::Top,
-                XrayPos::default(),
-                false,
-                strip_bar_hide,
-                output_scale,
-                push,
-            );
-
             // hymission hide_bar_animation_blur: blur the bar region while it hides.
             if let Some(hide) = strip_bar_hide {
                 let blurred_alpha = hide.alpha * (0.2 + 0.8 * hide.blur);
@@ -7736,6 +7724,18 @@ impl Niri {
                     }
                 }
             }
+
+            self.render_layer_normal_strip_hide(
+                ctx.r(),
+                None,
+                &layer_map,
+                Layer::Top,
+                XrayPos::default(),
+                false,
+                strip_bar_hide,
+                output_scale,
+                push,
+            );
 
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
