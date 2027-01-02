@@ -7711,32 +7711,50 @@ impl Niri {
             // into an offscreen texture, blur it there (bar content only, not the
             // backdrop), then blend it over the sharp bar that fades out.
             let mut strip_bar_hide = strip_bar_hide;
-            let mut bar_blur_alpha = None;
-            if let Some(h) = strip_bar_hide.as_mut() {
-                if h.blur > 0.001 {
-                    bar_blur_alpha = Some(h.alpha * h.blur);
-                    h.alpha *= (1.0 - h.blur) * (1.0 - h.blur);
-                }
-            }
-            if let Some(blurred_alpha) = bar_blur_alpha {
+            let bar_blur = strip_bar_hide
+                .filter(|h| h.blur > 0.001)
+                .map(|h| (h, h.alpha * h.blur));
+            if let Some((hide, blurred_alpha)) = bar_blur {
                 if blurred_alpha > 0.002 {
                     let blur_cfg = self.config.borrow().blur;
                     let blur_options = (!blur_cfg.off).then_some(BlurOptions::from(blur_cfg));
                     let scale = output.current_scale().fractional_scale();
+                    let huge = Rectangle::new(
+                        Point::from((-i32::MAX / 2, -i32::MAX / 2)),
+                        Size::from((i32::MAX, i32::MAX)),
+                    );
                     for (mapped, geo) in
                         self.layers_in_render_order(&layer_map, Layer::Top, false)
                     {
                         if !mapped.has_exclusive_zone() {
                             continue;
                         }
+                        let loc = geo.loc.to_f64();
+                        let size_f = geo.size.to_f64();
+                        let center = Point::from((loc.x + size_f.w / 2., loc.y + size_f.h / 2.));
+                        let pivot = center.to_physical_precise_round(scale);
+                        let offset = hide.offset.to_physical_precise_round(scale);
                         let mut elems = Vec::new();
                         mapped.render_normal(
                             ctx.r(),
                             None,
-                            geo.loc.to_f64(),
+                            loc,
                             XrayPos::default(),
                             1.0,
-                            &mut |elem| elems.push(elem),
+                            &mut |elem| {
+                                let elem =
+                                    RescaleRenderElement::from_element(elem, pivot, hide.scale);
+                                let elem = RelocateRenderElement::from_element(
+                                    elem,
+                                    offset,
+                                    Relocate::Relative,
+                                );
+                                if let Some(elem) =
+                                    CropRenderElement::from_element(elem, scale, huge)
+                                {
+                                    elems.push(OutputRenderElements::RelocatedLayerSurface(elem));
+                                }
+                            },
                         );
                         if elems.is_empty() {
                             continue;
@@ -7748,8 +7766,15 @@ impl Niri {
                         else {
                             continue;
                         };
+                        let offset_l = offset.to_f64().to_logical(scale);
+                        let w = size_f.w * hide.scale;
+                        let h = size_f.h * hide.scale;
+                        let bar_loc = Point::from((
+                            center.x - w / 2. + offset_l.x,
+                            center.y - h / 2. + offset_l.y,
+                        ));
                         let params = RenderParams {
-                            geometry: Rectangle::from_size(t1.logical_size()),
+                            geometry: Rectangle::new(bar_loc, t1.logical_size()),
                             subregion: None,
                             clip: None,
                             scale,
