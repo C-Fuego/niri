@@ -587,6 +587,20 @@ pub struct GridOverview {
     pub min_preview_short_edge: f64,
     /// Natural layout: minimum preview scale before degrading.
     pub min_slot_scale: f64,
+    /// Per-scope layout engine overrides (hymission layout_engine_all / _onlycurrentworkspace).
+    pub layout_engine_all: Option<GridLayoutEngine>,
+    pub layout_engine_onlycurrentworkspace: Option<GridLayoutEngine>,
+    pub layout_engine_forceall: Option<GridLayoutEngine>,
+    /// Natural layout spacing/padding overrides (fall back to `gap` / `padding`).
+    pub column_spacing: Option<f64>,
+    pub row_spacing: Option<f64>,
+    pub outer_padding_left: Option<f64>,
+    pub outer_padding_top: Option<f64>,
+    pub outer_padding_right: Option<f64>,
+    pub outer_padding_bottom: Option<f64>,
+    /// Natural layout candidate weights (hymission layout_scale_weight / layout_space_weight).
+    pub layout_scale_weight: f64,
+    pub layout_space_weight: f64,
     /// When true, the grid overview shows only the active workspace and displays a workspace strip.
     pub only_active_workspace: bool,
     pub workspace_strip_anchor: WorkspaceStripAnchor,
@@ -849,6 +863,17 @@ impl Default for GridOverview {
             min_window_length: 120.,
             min_preview_short_edge: 32.,
             min_slot_scale: 0.10,
+            layout_engine_all: None,
+            layout_engine_onlycurrentworkspace: None,
+            layout_engine_forceall: None,
+            column_spacing: None,
+            row_spacing: None,
+            outer_padding_left: None,
+            outer_padding_top: None,
+            outer_padding_right: None,
+            outer_padding_bottom: None,
+            layout_scale_weight: 1.0,
+            layout_space_weight: 0.10,
             only_active_workspace: false,
             workspace_strip_anchor: WorkspaceStripAnchor::Left,
             workspace_strip_thickness: 160.,
@@ -1063,6 +1088,28 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub min_slot_scale: Option<FloatOrInt<0, 1>>,
     #[knuffel(child, unwrap(argument))]
+    pub layout_engine_all: Option<GridLayoutEngine>,
+    #[knuffel(child, unwrap(argument))]
+    pub layout_engine_onlycurrentworkspace: Option<GridLayoutEngine>,
+    #[knuffel(child, unwrap(argument))]
+    pub layout_engine_forceall: Option<GridLayoutEngine>,
+    #[knuffel(child, unwrap(argument))]
+    pub column_spacing: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub row_spacing: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub outer_padding_left: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub outer_padding_top: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub outer_padding_right: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub outer_padding_bottom: Option<FloatOrInt<0, { i32::MAX }>>,
+    #[knuffel(child, unwrap(argument))]
+    pub layout_scale_weight: Option<FloatOrInt<0, 100>>,
+    #[knuffel(child, unwrap(argument))]
+    pub layout_space_weight: Option<FloatOrInt<0, 100>>,
+    #[knuffel(child, unwrap(argument))]
     pub only_active_workspace: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub workspace_strip_anchor: Option<WorkspaceStripAnchor>,
@@ -1209,6 +1256,39 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(v) = &part.min_slot_scale {
             self.min_slot_scale = v.0;
+        }
+        if let Some(v) = &part.layout_engine_all {
+            self.layout_engine_all = Some(*v);
+        }
+        if let Some(v) = &part.layout_engine_onlycurrentworkspace {
+            self.layout_engine_onlycurrentworkspace = Some(*v);
+        }
+        if let Some(v) = &part.layout_engine_forceall {
+            self.layout_engine_forceall = Some(*v);
+        }
+        if let Some(v) = &part.column_spacing {
+            self.column_spacing = Some(v.0);
+        }
+        if let Some(v) = &part.row_spacing {
+            self.row_spacing = Some(v.0);
+        }
+        if let Some(v) = &part.outer_padding_left {
+            self.outer_padding_left = Some(v.0);
+        }
+        if let Some(v) = &part.outer_padding_top {
+            self.outer_padding_top = Some(v.0);
+        }
+        if let Some(v) = &part.outer_padding_right {
+            self.outer_padding_right = Some(v.0);
+        }
+        if let Some(v) = &part.outer_padding_bottom {
+            self.outer_padding_bottom = Some(v.0);
+        }
+        if let Some(v) = &part.layout_scale_weight {
+            self.layout_scale_weight = v.0;
+        }
+        if let Some(v) = &part.layout_space_weight {
+            self.layout_space_weight = v.0;
         }
         if let Some(only_active_workspace) = part.only_active_workspace {
             self.only_active_workspace = only_active_workspace;

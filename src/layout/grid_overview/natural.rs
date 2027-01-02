@@ -14,7 +14,6 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 type Rect = Rectangle<f64, Logical>;
 
 const K_POSITION_FIDELITY: f64 = 0.0;
-const K_GEOMETRY_PREFERENCE: f64 = 0.9;
 const K_MIN_AFFINE_SHORT_EDGE: f64 = 48.0;
 const K_MAX_STACK_GAP: f64 = 64.0;
 const K_COLUMN_X_TOLERANCE: f64 = 24.0;
@@ -36,6 +35,8 @@ pub struct NaturalConfig {
     pub small_window_boost: f64,
     pub max_preview_scale: f64,
     pub min_slot_scale: f64,
+    pub layout_scale_weight: f64,
+    pub layout_space_weight: f64,
 }
 
 pub struct NaturalInput {
@@ -742,7 +743,11 @@ fn solve_cold(wins: &[NaturalInput], inn: &Rect, c: &NaturalConfig) -> Option<Pl
         };
         match (a, b) {
             (Some(a), Some(b)) => {
-                if a.coverage >= K_GEOMETRY_PREFERENCE * b.coverage {
+                // hymission: score = layoutScale * scaleWeight + space * spaceWeight.
+                let score = |p: &Placement| {
+                    p.scale * c.layout_scale_weight + p.coverage * c.layout_space_weight
+                };
+                if score(&a) >= score(&b) {
                     Some(a)
                 } else {
                     Some(b)

@@ -1755,7 +1755,15 @@ impl<W: LayoutElement> GridLayout<W> {
             return Self::empty();
         }
 
-        if config.layout_engine == niri_config::GridLayoutEngine::Natural {
+        // hymission per-scope layout engine overrides.
+        let engine = if config.only_active_workspace {
+            config
+                .layout_engine_onlycurrentworkspace
+                .unwrap_or(config.layout_engine)
+        } else {
+            config.layout_engine_all.unwrap_or(config.layout_engine)
+        };
+        if engine == niri_config::GridLayoutEngine::Natural {
             if let Some(layout) = Self::compute_natural(items, area, config) {
                 return layout;
             }
@@ -1880,17 +1888,19 @@ impl<W: LayoutElement> GridLayout<W> {
     ) -> Option<Self> {
         let padding = config.padding;
         let cfg = natural::NaturalConfig {
-            outer_padding_left: padding.left,
-            outer_padding_right: padding.right,
-            outer_padding_top: padding.top,
-            outer_padding_bottom: padding.bottom,
-            column_spacing: config.gap.max(0.),
-            row_spacing: config.gap.max(0.),
+            outer_padding_left: config.outer_padding_left.unwrap_or(padding.left),
+            outer_padding_right: config.outer_padding_right.unwrap_or(padding.right),
+            outer_padding_top: config.outer_padding_top.unwrap_or(padding.top),
+            outer_padding_bottom: config.outer_padding_bottom.unwrap_or(padding.bottom),
+            column_spacing: config.column_spacing.unwrap_or(config.gap).max(0.),
+            row_spacing: config.row_spacing.unwrap_or(config.gap).max(0.),
             min_window_length: config.min_window_length,
             min_preview_short_edge: config.min_preview_short_edge,
             small_window_boost: config.small_window_boost.clamp(0.1, 4.),
             max_preview_scale: config.max_scale.clamp(0., 1.),
             min_slot_scale: config.min_slot_scale.clamp(0., 1.),
+            layout_scale_weight: config.layout_scale_weight.max(0.),
+            layout_space_weight: config.layout_space_weight.max(0.),
         };
 
         let mut inputs = Vec::with_capacity(items.len());
