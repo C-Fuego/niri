@@ -1641,6 +1641,19 @@ impl<W: LayoutElement> Monitor<W> {
         Some(([r, g, b], alpha))
     }
 
+    /// Backdrop blur alpha (0..1) for the grid overview, if enabled and opening.
+    pub fn grid_backdrop_blur(&self) -> Option<f32> {
+        let bd = self.options.grid_overview.backdrop?;
+        if bd.off || !bd.blur {
+            return None;
+        }
+        let progress = self.grid_overview_visual_progress();
+        if progress <= 0.0 {
+            return None;
+        }
+        Some(progress.clamp(0., 1.) as f32)
+    }
+
     /// Every visible grid overview entry, as (window id, preview rect in monitor logical coords).
     /// Every visible grid preview as (window id, live rect).
     ///

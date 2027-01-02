@@ -193,7 +193,9 @@ use crate::render_helpers::blend::{
     scanout_color_transform, set_sdr_capture_blend, BlendSurfaceRenderElement, ContentColor,
     DEFAULT_REFERENCE_LUMINANCE,
 };
+use crate::render_helpers::background_effect::{BackgroundEffectElement, RenderParams};
 use crate::render_helpers::blur::BlurOptions;
+use crate::render_helpers::framebuffer_effect::FramebufferEffect;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
@@ -638,6 +640,10 @@ pub struct OutputState {
     pub backdrop_buffer: SolidColorBuffer,
     /// Solid color buffer for the grid overview backdrop tint (wallpaper dim).
     pub backdrop_dim: RefCell<SolidColorBuffer>,
+    /// Real-time backdrop blur for the grid overview, drawn below the tint.
+    pub backdrop_blur: RefCell<FramebufferEffect>,
+    /// Last backdrop blur alpha, so damage only happens when it changes.
+    pub backdrop_blur_alpha: Cell<f32>,
     pub xray: Xray,
     pub lock_render_state: LockRenderState,
     pub lock_surface: Option<LockSurface>,
@@ -4892,6 +4898,8 @@ impl Niri {
             frame_callback_sequence: 0,
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             backdrop_dim: RefCell::new(SolidColorBuffer::new(size, Color32F::from([0.0, 0.0, 0.0, 0.0]))),
+            backdrop_blur: RefCell::new(FramebufferEffect::new()),
+            backdrop_blur_alpha: Cell::new(0.),
             xray: Xray::new(),
             lock_render_state,
             lock_surface: None,
@@ -7533,6 +7541,34 @@ impl Niri {
                         SolidColorRenderElement::from_buffer(&buf, (0., 0.), 1., Kind::Unspecified)
                     };
                     push(elem.into());
+                }
+
+                // hymission's `backdrop_blur`: a real-time blur of everything behind the tint,
+                // with its strength following the overview progress. Pushed after the tint so it
+                // draws below it.
+                if let Some(alpha) = mon.grid_backdrop_blur() {
+                    let blur_cfg = self.config.borrow().blur;
+                    let params = RenderParams {
+                        geometry: Rectangle::from_size(mon.view_size()),
+                        subregion: None,
+                        clip: None,
+                        scale: output.current_scale().fractional_scale(),
+                    };
+                    let blur_options = (!blur_cfg.off).then_some(BlurOptions::from(blur_cfg));
+                    let mut effect = state.backdrop_blur.borrow_mut();
+                    if (state.backdrop_blur_alpha.get() - alpha).abs() > 0.001 {
+                        effect.damage();
+                        state.backdrop_blur_alpha.set(alpha);
+                    }
+                    let elem = effect.render(
+                        None,
+                        params,
+                        blur_options,
+                        blur_cfg.noise as f32,
+                        blur_cfg.saturation as f32,
+                        alpha,
+                    );
+                    push(OutputRenderElements::BackgroundEffect(elem.into()));
                 }
             }};
         }
@@ -11509,6 +11545,7 @@ niri_render_elements! {
         Pointer = PointerRenderElements<R>,
         Wayland = BlendSurfaceRenderElement<R>,
         SolidColor = SolidColorRenderElement,
+        BackgroundEffect = BackgroundEffectElement,
         ScreenshotUi = ScreenshotUiRenderElement,
         ScreenCastPicker = ScreenCastPickerRenderElement<R>,
         WindowMruUi = WindowMruUiRenderElement<R>,

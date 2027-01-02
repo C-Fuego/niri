@@ -595,6 +595,7 @@ fn framebuffer_effect_element() -> FramebufferEffectElement {
         }),
         0.05,
         1.5,
+        1.,
     )
 }
 

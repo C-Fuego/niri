@@ -488,6 +488,8 @@ pub struct GridBackdrop {
     pub color: Color,
     /// Final tint opacity, from 0 (no dim) to 1 (opaque), scaled by the open animation.
     pub opacity: f64,
+    /// Blur the backdrop behind the tint (hymission `backdrop_blur`).
+    pub blur: bool,
 }
 
 impl Default for GridBackdrop {
@@ -496,6 +498,7 @@ impl Default for GridBackdrop {
             off: false,
             color: Color::from_array_unpremul([0., 0., 0., 1.]),
             opacity: 0.15,
+            blur: false,
         }
     }
 }
@@ -510,6 +513,8 @@ pub struct GridBackdropPart {
     pub color: Option<Color>,
     #[knuffel(child, unwrap(argument))]
     pub opacity: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub blur: Option<bool>,
 }
 
 impl MergeWith<GridBackdropPart> for GridBackdrop {
@@ -520,6 +525,9 @@ impl MergeWith<GridBackdropPart> for GridBackdrop {
         }
         merge_clone!((self, part), color);
         merge!((self, part), opacity);
+        if let Some(blur) = part.blur {
+            self.blur = blur;
+        }
     }
 }
 
