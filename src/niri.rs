@@ -7763,6 +7763,9 @@ impl Niri {
                             .bar_hide_offscreen
                             .borrow()
                             .render(ctx.renderer, Scale::from(scale), &elems);
+                        if let Ok((_, _, data)) = &t1_res {
+                            tracing::info!("bar blur: t1 states = {:?}", data.states);
+                        }
                         let Ok((t1, _sync, _data)) = t1_res else {
                             tracing::info!("bar blur: offscreen1 render failed");
                             continue;
