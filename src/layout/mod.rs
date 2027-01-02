@@ -6022,7 +6022,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let (target_rect, target_ws, next_to, duration, to_scale) =
             if let Some((ws_id, rect)) = strip {
-                let scale = (rect.size.w * 0.8 / preview_size.w.max(1.)).clamp(0.05, 1.0);
+                let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
                 (rect, Some(ws_id), None, 0.220, scale)
             } else if let Some((id, rect)) = preview_target {
                 let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
@@ -6033,11 +6033,9 @@ impl<W: LayoutElement> Layout<W> {
                         .then(|| (ws.id(), !ws.is_floating(&id)))
                 });
                 match info {
-                    // Only previews in another workspace are drop targets (hymission).
-                    Some((ws_id, true)) if Some(ws_id) != drag_ws => {
-                        (rect, None, Some(id), 0.220, scale)
-                    }
-                    Some((ws_id, false)) if Some(ws_id) != drag_ws => {
+                    // Only previews in another workspace are drop targets (hymission): move the
+                    // window into that workspace, without pinning it next to a specific window.
+                    Some((ws_id, _)) if Some(ws_id) != drag_ws => {
                         (rect, Some(ws_id), None, 0.220, scale)
                     }
                     _ => (origin_rect, None, None, 0.180, 1.0),
