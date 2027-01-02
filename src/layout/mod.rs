@@ -6003,13 +6003,7 @@ impl<W: LayoutElement> Layout<W> {
             self.monitor_for_output(output).and_then(|mon| {
                 mon.grid_overlay_items()
                     .into_iter()
-                    .find(|(id, rect)| {
-                        id != &window
-                            && rect.contains(pointer)
-                            && self
-                                .workspaces()
-                                .any(|(_, _, ws)| ws.has_window(id) && !ws.is_floating(id))
-                    })
+                    .find(|(id, rect)| id != &window && rect.contains(pointer))
                     .map(|(id, rect)| (id, rect))
             })
         } else {
@@ -6022,7 +6016,19 @@ impl<W: LayoutElement> Layout<W> {
                 (rect, Some(ws_id), None, 0.220, scale)
             } else if let Some((id, rect)) = preview_target {
                 let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
-                (rect, None, Some(id), 0.220, scale)
+                // hymission: dropping on a tiled preview inserts next to it; dropping on a
+                // floating preview moves the window into that preview's workspace.
+                let info = self.workspaces().find_map(|(_, _, ws)| {
+                    ws.has_window(&id)
+                        .then(|| (ws.id(), !ws.is_floating(&id)))
+                });
+                match info {
+                    Some((ws_id, true)) => (rect, None, Some(id), 0.220, scale),
+                    Some((ws_id, false)) if Some(ws_id) != drag_ws => {
+                        (rect, Some(ws_id), None, 0.220, scale)
+                    }
+                    _ => (origin_rect, None, None, 0.180, 1.0),
+                }
             } else {
                 (origin_rect, None, None, 0.180, 1.0)
             };
