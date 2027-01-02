@@ -14,6 +14,7 @@ use crate::input::swipe_tracker::SwipeTracker;
 use crate::render_helpers::renderer::NiriRenderer;
 
 mod bands;
+mod expansion;
 mod rows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,14 @@ pub struct GridOverview<W: LayoutElement> {
     pub window_transition_starts: Vec<(W::Id, Point<f64, Logical>, f64)>,
     pub close_start_progress: f64,
     pub rearrange_anim: Option<Animation>,
+    /// Window under the pointer while the grid is open, for hover expansion.
+    hovered_window: Option<W::Id>,
+    /// Active hover/selected preview expansion, if any.
+    expansion: Option<GridExpansion<W>>,
+    /// The (selected, hovered) windows the current expansion was computed for.
+    expand_key: Option<(Option<W::Id>, Option<W::Id>)>,
+    /// Area the current layout was computed for, for expansion bounds.
+    layout_area: Option<Rectangle<f64, Logical>>,
     /// While a window is interactively grabbed, the focus belongs to the grabbed window itself.
     pub grabbed_window: Option<W::Id>,
     /// Windows currently flying into this grid from another workspace's grid cell.
@@ -220,6 +229,10 @@ impl<W: LayoutElement> GridOverview<W> {
             window_transition_starts: Vec::new(),
             close_start_progress: 1.,
             rearrange_anim: None,
+            hovered_window: None,
+            expansion: None,
+            expand_key: None,
+            layout_area: None,
             grabbed_window: None,
             flying_in_windows: Vec::new(),
             added_window_ids: Vec::new(),
@@ -243,6 +256,190 @@ impl<W: LayoutElement> GridOverview<W> {
     /// scales, animations and the minimized highlight would all freeze at that point.
     pub(super) fn update_config(&mut self, options: Rc<Options>) {
         self.options = options;
+        self.expand_key = None;
+        self.refresh_expansion();
+    }
+
+    /// Sets the window under the pointer for hover expansion. Returns true if it changed.
+    pub fn set_hovered_window(&mut self, window: Option<W::Id>) -> bool {
+        if self.hovered_window == window {
+            return false;
+        }
+        self.hovered_window = window;
+        self.refresh_expansion();
+        true
+    }
+
+    fn expansion_visual(
+        &self,
+        item: &GridItem<W>,
+        info: &GridEntryInfo,
+    ) -> Option<(Point<f64, Logical>, f64)> {
+        if !self.is_fully_open() {
+            return None;
+        }
+        let exp = self.expansion.as_ref()?;
+        let id = item.window_id();
+        let target = exp
+            .targets
+            .iter()
+            .find(|(it, _, _, _)| it.window_id() == id)?;
+        let (from_pos, from_scale) = exp
+            .from
+            .iter()
+            .find(|(fid, _, _)| fid == id)
+            .map(|(_, p, s)| (*p, *s))
+            .unwrap_or((info.target_pos, info.target_scale));
+        let p = exp.anim.value().clamp(0., 1.);
+        let pos = Point::from((
+            from_pos.x + (target.1.x - from_pos.x) * p,
+            from_pos.y + (target.1.y - from_pos.y) * p,
+        ));
+        let scale = from_scale + (target.3 - from_scale) * p;
+        Some((pos, scale))
+    }
+
+    fn current_expansion_visual(
+        &self,
+        item: &GridItem<W>,
+        info: &GridEntryInfo,
+    ) -> (Point<f64, Logical>, f64) {
+        self.expansion_visual(item, info)
+            .unwrap_or((info.target_pos, info.target_scale))
+    }
+
+    /// Recomputes the hover/selected expansion from the current layout and focus/hover state.
+    fn refresh_expansion(&mut self) {
+        let cfg = self.options.grid_overview;
+        let selected_scale = cfg.selected_expand_scale.clamp(1., 2.);
+        let hover_scale = cfg.hover_expand_scale.clamp(1., 2.);
+        let ffm = cfg.focus_follows_mouse.is_some();
+        let hover_active = !ffm && hover_scale > 1.001;
+
+        if !self.is_fully_open()
+            || self.layout.entries.is_empty()
+            || (selected_scale <= 1.001 && !hover_active)
+        {
+            self.expansion = None;
+            self.expand_key = None;
+            return;
+        }
+
+        let selected_index = if selected_scale > 1.001 && self.focus < self.layout.entries.len()
+        {
+            Some(self.focus)
+        } else {
+            None
+        };
+        let selected_id = selected_index.map(|i| self.layout.entries[i].0.window_id().clone());
+        let hovered_index = if hover_active {
+            self.hovered_window.as_ref().and_then(|id| {
+                self.layout
+                    .entries
+                    .iter()
+                    .position(|(item, _)| item.window_id() == id)
+            })
+        } else {
+            None
+        };
+        let hovered_id = hovered_index.map(|i| self.layout.entries[i].0.window_id().clone());
+
+        let key = (selected_id, hovered_id);
+        if self.expand_key.as_ref() == Some(&key) && self.expansion.is_some() {
+            return;
+        }
+        self.expand_key = Some(key);
+
+        let Some(area) = self.layout_area else {
+            return;
+        };
+        let padding = cfg.padding;
+        let bounds = Rectangle::new(
+            Point::from((area.loc.x + padding.left, area.loc.y + padding.top)),
+            Size::from((
+                (area.size.w - padding.left - padding.right).max(1.),
+                (area.size.h - padding.top - padding.bottom).max(1.),
+            )),
+        );
+
+        let base: Vec<Rectangle<f64, Logical>> = self
+            .layout
+            .entries
+            .iter()
+            .map(|(_, info)| info.rect())
+            .collect();
+        let base_scales: Vec<f64> = self
+            .layout
+            .entries
+            .iter()
+            .map(|(_, info)| info.target_scale)
+            .collect();
+        let gap = self.layout.gap;
+
+        let mut targets = base.clone();
+        let mut scales = base_scales.clone();
+
+        if let Some(index) = selected_index {
+            apply_expansion(
+                &base,
+                &base_scales,
+                &mut targets,
+                &mut scales,
+                index,
+                selected_scale,
+                bounds,
+                gap,
+            );
+        }
+        if let Some(index) = hovered_index {
+            apply_expansion(
+                &base,
+                &base_scales,
+                &mut targets,
+                &mut scales,
+                index,
+                hover_scale,
+                bounds,
+                gap,
+            );
+        }
+
+        let from: Vec<(W::Id, Point<f64, Logical>, f64)> = self
+            .layout
+            .entries
+            .iter()
+            .map(|(item, info)| {
+                let (pos, scale) = self.current_expansion_visual(item, info);
+                (item.window_id().clone(), pos, scale)
+            })
+            .collect();
+
+        let new_targets: Vec<_> = self
+            .layout
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (item, _))| (item.clone(), targets[i].loc, targets[i].size, scales[i]))
+            .collect();
+
+        let curve = match cfg.hover_relayout_curve {
+            niri_config::HoverRelayoutCurve::Linear => crate::animation::Curve::Linear,
+            niri_config::HoverRelayoutCurve::EaseOutQuad => crate::animation::Curve::EaseOutQuad,
+            niri_config::HoverRelayoutCurve::EaseOutCubic => crate::animation::Curve::EaseOutCubic,
+            niri_config::HoverRelayoutCurve::EaseOutExpo => crate::animation::Curve::EaseOutExpo,
+        };
+        let duration_ms = cfg.hover_relayout_duration.round().clamp(0., 2000.) as u64;
+        let anim = if cfg.hover_relayout_duration <= 0. {
+            Animation::ease(self.clock.clone(), 1., 1., 0., 0, curve)
+        } else {
+            Animation::ease(self.clock.clone(), 0., 1., 0., duration_ms, curve)
+        };
+
+        self.expansion = Some(GridExpansion {
+            targets: new_targets,
+            from,
+            anim,
+        });
     }
 
     pub fn is_fully_open(&self) -> bool {
@@ -280,6 +477,11 @@ impl<W: LayoutElement> GridOverview<W> {
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.rearrange_anim = None;
+        self.expansion = None;
+        self.expand_key = None;
+        if !self.open {
+            self.hovered_window = None;
+        }
         self.window_transition_starts.clear();
         self.flying_in_windows.clear();
 
@@ -308,6 +510,8 @@ impl<W: LayoutElement> GridOverview<W> {
     pub(super) fn reopen(&mut self) {
         self.open = true;
         self.rearrange_anim = None;
+        self.expansion = None;
+        self.expand_key = None;
         self.window_transition_starts.clear();
         self.flying_in_windows.clear();
         self.close_start_progress = 1.;
@@ -479,6 +683,10 @@ impl<W: LayoutElement> GridOverview<W> {
         }
         self.entry_scales = new_scales;
         self.focus = self.focus.min(self.layout.entries.len().saturating_sub(1));
+        self.layout_area = Some(area);
+        // The base geometry may have changed; rebuild the expansion targets from it.
+        self.expand_key = None;
+        self.refresh_expansion();
 
         restart_rearrange
     }
@@ -619,7 +827,8 @@ impl<W: LayoutElement> GridOverview<W> {
             (entry_scale + (info.target_scale - entry_scale) * anim_p).min(info.target_scale)
         };
 
-        (lerp_pos, final_scale)
+        let base = (lerp_pos, final_scale);
+        self.expansion_visual(item, info).unwrap_or(base)
     }
 
     pub(super) fn set_window_transition_starts(
@@ -660,6 +869,7 @@ impl<W: LayoutElement> GridOverview<W> {
         }
         self.focus_is_fallback = false;
         self.focus = focus;
+        self.refresh_expansion();
     }
 
     pub fn set_grabbed_window(&mut self, id: Option<W::Id>) {
@@ -1389,6 +1599,7 @@ impl<W: LayoutElement> GridOverview<W> {
                 };
                 if self.open && self.rearrange_anim.is_none() {
                     self.sync_entries_to_layout();
+                    self.refresh_expansion();
                 }
             }
         }
@@ -1427,6 +1638,10 @@ impl<W: LayoutElement> GridOverview<W> {
     pub fn are_animations_ongoing(&self) -> bool {
         self.progress.as_ref().map_or(false, |p| p.is_animation())
             || self.rearrange_anim.is_some()
+            || self
+                .expansion
+                .as_ref()
+                .is_some_and(|e| !e.anim.is_done())
             || self.minimized_highlights_animating()
             || self.focus_rings_animating()
             || self.tab_indicators_animating()
@@ -1996,6 +2211,41 @@ struct MinimizedHighlight<W: LayoutElement> {
     dim_loc: Option<Point<f64, Logical>>,
     /// 0 while absent, 1 while fully shown; a fade-out is dropped once it reaches 0.
     fade: Animation,
+}
+
+/// Active hover/selected preview expansion.
+#[derive(Debug)]
+struct GridExpansion<W: LayoutElement> {
+    /// Expanded target rect and scale per entry (same order as `layout.entries`).
+    targets: Vec<(GridItem<W>, Point<f64, Logical>, Size<f64, Logical>, f64)>,
+    /// Visual state when the animation started, keyed by window id.
+    from: Vec<(W::Id, Point<f64, Logical>, f64)>,
+    /// 0 -> 1 over `hover-relayout-duration`.
+    anim: Animation,
+}
+
+fn apply_expansion(
+    base: &[Rectangle<f64, Logical>],
+    base_scales: &[f64],
+    targets: &mut Vec<Rectangle<f64, Logical>>,
+    scales: &mut Vec<f64>,
+    index: usize,
+    scale: f64,
+    bounds: Rectangle<f64, Logical>,
+    gap: f64,
+) {
+    if index >= targets.len() || scale <= 1.001 {
+        return;
+    }
+    let peers: Vec<usize> = (0..targets.len()).filter(|&i| i != index).collect();
+    let result = expansion::compute(targets, base, index, &peers, bounds, scale, gap);
+    for (i, rect) in result.targets.iter().enumerate() {
+        let bw = base[i].size.w.max(0.0001);
+        let bh = base[i].size.h.max(0.0001);
+        let ratio = (rect.size.w / bw).max(rect.size.h / bh);
+        scales[i] = base_scales[i] * ratio;
+    }
+    *targets = result.targets;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

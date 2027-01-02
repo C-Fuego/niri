@@ -11007,7 +11007,27 @@ impl Niri {
         under: &PointContents,
     ) {
         let ffm = self.config.borrow().grid_overview.focus_follows_mouse;
-        let Some(ffm) = ffm.filter(|_| self.layout.is_grid_overview_open()) else {
+        if !self.layout.is_grid_overview_open() {
+            self.grid_mouse_focus = GridMouseFocus::default();
+            self.layout.set_grid_hovered_window(None, None);
+            return;
+        }
+
+        // Track the window under the pointer for hover expansion, even when focus-follows-mouse
+        // is disabled (that is when the hover expansion scale is used).
+        let hovered = under
+            .window
+            .as_ref()
+            .map(|(window, _)| window.clone())
+            .filter(|window| self.layout.window_is_in_open_grid_overview(window));
+        if self
+            .layout
+            .set_grid_hovered_window(under.output.as_ref(), hovered)
+        {
+            self.queue_redraw_all();
+        }
+
+        let Some(ffm) = ffm else {
             self.grid_mouse_focus = GridMouseFocus::default();
             return;
         };

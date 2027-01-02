@@ -562,6 +562,13 @@ pub struct GridOverview {
     pub pick_labels_mode: PickLabelsMode,
     /// Activate the picked window right away instead of only selecting it.
     pub pick_labels_direct_activate: bool,
+    /// Scale of the focused (selected) preview cell. 1 disables selected expansion.
+    pub selected_expand_scale: f64,
+    /// Scale of the hovered preview cell when focus-follows-mouse is off. 1 disables it.
+    pub hover_expand_scale: f64,
+    /// Duration of the hover/selected relayout animation in milliseconds.
+    pub hover_relayout_duration: f64,
+    pub hover_relayout_curve: HoverRelayoutCurve,
     /// When true, the grid overview shows only the active workspace and displays a workspace strip.
     pub only_active_workspace: bool,
     pub workspace_strip_anchor: WorkspaceStripAnchor,
@@ -618,6 +625,16 @@ pub enum WorkspaceStripEmptyMode {
     Existing,
     /// Also show empty slots for missing workspace indices.
     Continuous,
+}
+
+/// Easing curve for the hover/selected preview relayout animation.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HoverRelayoutCurve {
+    Linear,
+    EaseOutQuad,
+    #[default]
+    EaseOutCubic,
+    EaseOutExpo,
 }
 
 /// Edge of the output where the workspace strip sits when `only-active-workspace` is enabled.
@@ -770,6 +787,10 @@ impl Default for GridOverview {
             pick_labels_show: true,
             pick_labels_mode: PickLabelsMode::Sequential,
             pick_labels_direct_activate: false,
+            selected_expand_scale: 1.18,
+            hover_expand_scale: 1.18,
+            hover_relayout_duration: 140.,
+            hover_relayout_curve: HoverRelayoutCurve::EaseOutCubic,
             only_active_workspace: false,
             workspace_strip_anchor: WorkspaceStripAnchor::Left,
             workspace_strip_thickness: 160.,
@@ -956,6 +977,14 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub pick_labels_direct_activate: Option<bool>,
     #[knuffel(child, unwrap(argument))]
+    pub selected_expand_scale: Option<FloatOrInt<1, 2>>,
+    #[knuffel(child, unwrap(argument))]
+    pub hover_expand_scale: Option<FloatOrInt<1, 2>>,
+    #[knuffel(child, unwrap(argument))]
+    pub hover_relayout_duration: Option<FloatOrInt<0, 2000>>,
+    #[knuffel(child, unwrap(argument))]
+    pub hover_relayout_curve: Option<HoverRelayoutCurve>,
+    #[knuffel(child, unwrap(argument))]
     pub only_active_workspace: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub workspace_strip_anchor: Option<WorkspaceStripAnchor>,
@@ -1055,6 +1084,18 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(pick_labels_direct_activate) = part.pick_labels_direct_activate {
             self.pick_labels_direct_activate = pick_labels_direct_activate;
+        }
+        if let Some(v) = &part.selected_expand_scale {
+            self.selected_expand_scale = v.0;
+        }
+        if let Some(v) = &part.hover_expand_scale {
+            self.hover_expand_scale = v.0;
+        }
+        if let Some(v) = &part.hover_relayout_duration {
+            self.hover_relayout_duration = v.0;
+        }
+        if let Some(v) = part.hover_relayout_curve {
+            self.hover_relayout_curve = v;
         }
         if let Some(only_active_workspace) = part.only_active_workspace {
             self.only_active_workspace = only_active_workspace;

@@ -6902,6 +6902,31 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Sets the window under the pointer for grid hover expansion.
+    ///
+    /// Returns true if the hovered window changed.
+    pub fn set_grid_hovered_window(
+        &mut self,
+        output: Option<&Output>,
+        window: Option<W::Id>,
+    ) -> bool {
+        let mon = match output {
+            Some(o) => self.monitor_for_output_mut(o),
+            None => self.active_monitor(),
+        };
+        let Some(mon) = mon else {
+            return false;
+        };
+        let idx = mon.active_workspace_idx;
+        let Some(ws) = mon.workspaces.get_mut(idx) else {
+            return false;
+        };
+        let Some(go) = ws.grid_overview.as_mut() else {
+            return false;
+        };
+        go.set_hovered_window(window)
+    }
+
     /// The grid window whose close button contains `pos` (logical coords within `output`).
     pub fn grid_close_button_at_pos(
         &self,
