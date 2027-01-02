@@ -308,15 +308,20 @@ fn render_chips<R: NiriRenderer>(
                 cr.rectangle(x, y, w, h);
                 cr.fill()?;
 
-                // Dropping a dragged preview here: brighten the card and outline it, so the
-                // drop target is obvious while dragging.
+                // Dragging a preview over this card: dim it like hymission's drag dim and
+                // outline it so the drop target is obvious.
                 if *drop_target {
-                    cr.set_source_rgba(1., 1., 1., 0.16);
+                    cr.set_source_rgba(0., 0., 0., 0.28);
                     cr.rectangle(x, y, w, h);
                     cr.fill()?;
                     cr.set_source_rgba(1., 1., 1., 0.85);
                     cr.set_line_width((2. * scale).max(1.));
-                    cr.rectangle(x + scale, y + scale, (w - 2. * scale).max(0.), (h - 2. * scale).max(0.));
+                    cr.rectangle(
+                        x + scale,
+                        y + scale,
+                        (w - 2. * scale).max(0.),
+                        (h - 2. * scale).max(0.),
+                    );
                     cr.stroke()?;
                 }
             }
