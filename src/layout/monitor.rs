@@ -1740,6 +1740,39 @@ impl<W: LayoutElement> Monitor<W> {
                 .collect();
         }
 
+        // hymission multi_workspace_sort_recent_first: in multi-workspace mode, order labels
+        // by recent use (most recently focused first, unknown last).
+        let cfg = &self.options.grid_overview;
+        if !cfg.only_active_workspace && cfg.multi_workspace_sort_recent_first {
+            let timestamps: Vec<Option<std::time::Duration>> = entries
+                .iter()
+                .map(|(id, _)| {
+                    self.windows()
+                        .find(|w| w.id() == id)
+                        .and_then(|w| w.focus_timestamp())
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..entries.len()).collect();
+            order.sort_by(|&a, &b| match (timestamps[a], timestamps[b]) {
+                (Some(ta), Some(tb)) => tb.cmp(&ta),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+            return order
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, idx)| {
+                    let text = super::grid_overview::pick_label_text(i);
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let (id, live) = &entries[idx];
+                    Some((text, id.clone(), *live))
+                })
+                .collect();
+        }
+
         let mut by_y: Vec<usize> = (0..entries.len()).collect();
         by_y.sort_by(|&a, &b| entries[a].1.loc.y.total_cmp(&entries[b].1.loc.y));
 

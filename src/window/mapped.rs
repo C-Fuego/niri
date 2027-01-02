@@ -856,6 +856,10 @@ impl Drop for Mapped {
 }
 
 impl LayoutElement for Mapped {
+    fn focus_timestamp(&self) -> Option<std::time::Duration> {
+        self.get_focus_timestamp()
+    }
+
     type Id = Window;
 
     fn id(&self) -> &Self::Id {

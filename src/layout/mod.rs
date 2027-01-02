@@ -171,6 +171,11 @@ pub trait LayoutElement {
         None
     }
 
+    /// Focus timestamp, if any (used for MRU ordering in the multi-workspace overview).
+    fn focus_timestamp(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Updates the config for the element.
     fn update_config(&mut self, blur_config: niri_config::Blur) {
         let _ = blur_config;

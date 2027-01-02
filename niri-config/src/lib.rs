@@ -2788,6 +2788,7 @@ mod tests {
                 switch_release_key: "Super_L",
                 gesture_invert_vertical: false,
                 gesture_close_restores_focus: true,
+                multi_workspace_sort_recent_first: true,
             },
             magnifier: Magnifier {
                 off: false,

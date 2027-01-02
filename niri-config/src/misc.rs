@@ -627,6 +627,9 @@ pub struct GridOverview {
     /// Closing the overview by gesture restores the focus from before opening
     /// (hymission `gesture_close_restores_focus`, default true).
     pub gesture_close_restores_focus: bool,
+    /// In multi-workspace mode, order pick labels by recent use (hymission
+    /// `multi_workspace_sort_recent_first`, default true).
+    pub multi_workspace_sort_recent_first: bool,
 }
 
 
@@ -870,6 +873,7 @@ impl Default for GridOverview {
             switch_release_key: "Super_L".to_owned(),
             gesture_invert_vertical: false,
             gesture_close_restores_focus: true,
+            multi_workspace_sort_recent_first: true,
         }
     }
 }
@@ -1102,6 +1106,8 @@ pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub gesture_close_restores_focus: Option<bool>,
     #[knuffel(child, unwrap(argument))]
+    pub multi_workspace_sort_recent_first: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
     pub hide_bar_animation_move_multiplier: Option<FloatOrInt<0, 2>>,
     #[knuffel(child, unwrap(argument))]
     pub hide_bar_animation_scale_divisor: Option<FloatOrInt<1, 100>>,
@@ -1257,6 +1263,9 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(v) = part.gesture_close_restores_focus {
             self.gesture_close_restores_focus = v;
+        }
+        if let Some(v) = part.multi_workspace_sort_recent_first {
+            self.multi_workspace_sort_recent_first = v;
         }
         if let Some(v) = &part.focus_hover_thickness {
             self.focus_hover_thickness = v.0;
