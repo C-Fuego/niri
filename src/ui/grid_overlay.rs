@@ -166,6 +166,21 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 count.hash(&mut h);
                 placeholder.hash(&mut h);
             }
+            GridOverlayChipKind::FocusOutline { color, thickness } => {
+                5u8.hash(&mut h);
+                hash_color(&mut h, *color);
+                thickness.to_bits().hash(&mut h);
+            }
+            GridOverlayChipKind::FocusTitle {
+                text,
+                color,
+                font_size,
+            } => {
+                6u8.hash(&mut h);
+                text.hash(&mut h);
+                hash_color(&mut h, *color);
+                font_size.to_bits().hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -339,6 +354,52 @@ fn render_chips<R: NiriRenderer>(
                 cr.set_source_rgba(0.75, 0.78, 0.82, 0.55);
                 cr.move_to(x + w - pad - f64::from(cw), y + (h - f64::from(ch)) / 2.);
                 pangocairo::functions::show_layout(&cr, &count_layout);
+            }
+            GridOverlayChipKind::FocusOutline { color, thickness } => {
+                let t = (*thickness * scale).max(1.);
+                let x = c.rect.loc.x * scale - f64::from(px0);
+                let y = c.rect.loc.y * scale - f64::from(py0);
+                let w = c.rect.size.w * scale;
+                let h = c.rect.size.h * scale;
+                // The chip rect is the preview expanded by the border thickness; stroke inside it
+                // so the outline sits just outside the preview, like hymission's renderBorder.
+                let radius = (8. * scale).min((w - t) / 2.).min((h - t) / 2.).max(0.);
+                rounded_rect(
+                    &cr,
+                    x + t / 2.,
+                    y + t / 2.,
+                    (w - t).max(0.),
+                    (h - t).max(0.),
+                    radius,
+                );
+                let [r, g, b, a] = color.to_array_unpremul();
+                cr.set_source_rgba(r as f64, g as f64, b as f64, a as f64);
+                cr.set_line_width(t);
+                cr.stroke()?;
+            }
+            GridOverlayChipKind::FocusTitle {
+                text,
+                color,
+                font_size,
+            } => {
+                let x = c.rect.loc.x * scale - f64::from(px0);
+                let y = c.rect.loc.y * scale - f64::from(py0);
+                let w = c.rect.size.w * scale;
+                let h = c.rect.size.h * scale;
+                let mut font = FontDescription::from_string(&format!("sans {font_size}px"));
+                font.set_absolute_size(to_physical_precise_round::<f64>(scale, font.size()));
+                let layout = pangocairo::functions::create_layout(&cr);
+                layout.context().set_round_glyph_positions(false);
+                layout.set_font_description(Some(&font));
+                layout.set_width((w * f64::from(pangocairo::pango::SCALE)) as i32);
+                layout.set_ellipsize(pangocairo::pango::EllipsizeMode::End);
+                layout.set_alignment(pangocairo::pango::Alignment::Center);
+                layout.set_text(text);
+                let (_tw, th) = layout.pixel_size();
+                let [r, g, b, a] = color.to_array_unpremul();
+                cr.set_source_rgba(r as f64, g as f64, b as f64, a as f64);
+                cr.move_to(x, y + (h - f64::from(th)) / 2.);
+                pangocairo::functions::show_layout(&cr, &layout);
             }
         }
     }

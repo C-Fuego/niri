@@ -1786,6 +1786,65 @@ impl<W: LayoutElement> Monitor<W> {
         let cfg = &self.options.grid_overview;
         let mut chips = Vec::new();
 
+        // hymission `show_focus_indicator`: outline the hovered and the selected preview, and
+        // draw the selected window's title above it.
+        if cfg.show_focus_indicator {
+            let selected = self
+                .workspaces
+                .iter()
+                .find_map(|ws| ws.grid_focused_window_id());
+            for (id, preview) in self.grid_overlay_items() {
+                if pointer.is_some_and(|p| preview.contains(p)) {
+                    let t = cfg.focus_hover_thickness.max(0.);
+                    if t > 0. {
+                        chips.push(GridOverlayChip {
+                        rect: Rectangle::new(
+                            Point::from((preview.loc.x - t, preview.loc.y - t)),
+                            Size::from((preview.size.w + 2. * t, preview.size.h + 2. * t)),
+                        ),
+                            kind: GridOverlayChipKind::FocusOutline {
+                                color: cfg.focus_hover_color,
+                                thickness: t,
+                            },
+                        });
+                    }
+                }
+                if selected.as_ref() == Some(&id) {
+                    let t = cfg.focus_selected_thickness.max(0.);
+                    if t > 0. {
+                        chips.push(GridOverlayChip {
+                        rect: Rectangle::new(
+                            Point::from((preview.loc.x - t, preview.loc.y - t)),
+                            Size::from((preview.size.w + 2. * t, preview.size.h + 2. * t)),
+                        ),
+                            kind: GridOverlayChipKind::FocusOutline {
+                                color: cfg.focus_selected_color,
+                                thickness: t,
+                            },
+                        });
+                    }
+                    if let Some(title) =
+                        self.windows().find(|w| w.id() == &id).and_then(|w| w.title())
+                    {
+                        let font_size = 16.;
+                        let text_h = font_size * 1.4;
+                        let y = (preview.loc.y - text_h - 12.).max(8.);
+                        chips.push(GridOverlayChip {
+                            rect: Rectangle::new(
+                                Point::from((preview.loc.x, y)),
+                                Size::from((preview.size.w, text_h)),
+                            ),
+                            kind: GridOverlayChipKind::FocusTitle {
+                                text: title,
+                                color: cfg.focus_title_color,
+                                font_size,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
         if cfg.close_button_enabled {
             for (_id, preview) in self.grid_overlay_items() {
                 let Some(rect) = super::grid_overview::close_button_rect(preview, cfg) else {
@@ -2708,8 +2767,9 @@ impl<W: LayoutElement> Monitor<W> {
 
                         let geo = geo_list[idx];
                         let xray_pos = XrayPos::new(geo.loc, zoom);
-                        let grid_focus_ring =
-                            focus_ring && (!has_flying || idx == self.active_workspace_idx);
+                        let grid_focus_ring = focus_ring
+                            && !self.options.grid_overview.show_focus_indicator
+                            && (!has_flying || idx == self.active_workspace_idx);
                         let is_active_workspace = idx == self.active_workspace_idx;
 
                         let grid_scale_relocate = move |elem| {

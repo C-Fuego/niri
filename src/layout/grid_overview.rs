@@ -2428,6 +2428,15 @@ pub enum GridOverlayChipKind {
         count: String,
         placeholder: bool,
     },
+    FocusOutline {
+        color: niri_config::Color,
+        thickness: f64,
+    },
+    FocusTitle {
+        text: String,
+        color: niri_config::Color,
+        font_size: f64,
+    },
 }
 
 /// One overlay chip (close button or pick label) in monitor logical coordinates.
