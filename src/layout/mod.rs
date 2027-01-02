@@ -6022,7 +6022,22 @@ impl<W: LayoutElement> Layout<W> {
 
         let (target_rect, target_ws, next_to, duration, to_scale) =
             if let Some((ws_id, rect)) = strip {
-                let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
+                // hymission: the fly-in target is the window's preview inside the card
+                // (window size scaled by card width / monitor width), not the whole card.
+                let view_w = self
+                    .monitor_for_output(output)
+                    .map(|mon| mon.view_size().w)
+                    .unwrap_or(1.);
+                let window_w = self
+                    .workspaces()
+                    .find_map(|(_, _, ws)| {
+                        ws.tiles()
+                            .find(|t| t.window().id() == &window)
+                            .map(|t| t.window_size().w)
+                    })
+                    .unwrap_or(preview_size.w);
+                let target_w = window_w * rect.size.w / view_w.max(1.);
+                let scale = (target_w / preview_size.w.max(1.)).clamp(0.05, 1.0);
                 (rect, Some(ws_id), None, 0.220, scale)
             } else if let Some((id, rect)) = preview_target {
                 let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
