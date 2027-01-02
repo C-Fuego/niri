@@ -6903,7 +6903,9 @@ impl<W: LayoutElement> Layout<W> {
 
         let scale = Scale::from(drag.output.current_scale().fractional_scale());
         let zoom = self.overview_zoom();
-        let origin = drag.pointer - drag.grab_offset;
+        // Keep the grabbed point under the pointer while the copy shrinks: the grab offset
+        // scales together with the preview.
+        let origin = drag.pointer - drag.grab_offset.upscale(drag.scale_factor);
         let preview_scale =
             (drag.preview_size.w / tile.window_size().w.max(1.)) * zoom * drag.scale_factor;
         let xray_pos = XrayPos::new(origin, preview_scale);
