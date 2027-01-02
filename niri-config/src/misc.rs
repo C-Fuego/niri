@@ -531,7 +531,7 @@ impl MergeWith<GridBackdropPart> for GridBackdrop {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GridOverview {
     pub gap: f64,
     pub padding: GridOverviewPadding,
@@ -616,6 +616,12 @@ pub struct GridOverview {
     pub focus_hover_thickness: f64,
     /// Color of the title drawn above the selected preview.
     pub focus_title_color: Color,
+    /// hymission toggle switch mode: the grid overview acts as an Alt-Tab switcher.
+    pub toggle_switch_mode: bool,
+    /// Auto-select the next window when the switch session opens.
+    pub switch_toggle_auto_next: bool,
+    /// Key whose release commits the switch session (keysym name, e.g. "Super_L").
+    pub switch_release_key: String,
 }
 
 
@@ -854,6 +860,9 @@ impl Default for GridOverview {
             show_focus_indicator: false,
             focus_hover_thickness: 2.0,
             focus_title_color: Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0xff),
+            toggle_switch_mode: false,
+            switch_toggle_auto_next: true,
+            switch_release_key: "Super_L".to_owned(),
         }
     }
 }
@@ -977,7 +986,7 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for GridOverviewPaddingPa
     }
 }
 
-#[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq)]
+#[derive(knuffel::Decode, Debug, Clone, PartialEq)]
 pub struct GridOverviewPart {
     #[knuffel(child, unwrap(argument))]
     pub gap: Option<FloatOrInt<0, { i32::MAX }>>,
@@ -1075,6 +1084,12 @@ pub struct GridOverviewPart {
     pub focus_hover_thickness: Option<FloatOrInt<0, 65535>>,
     #[knuffel(child)]
     pub focus_title_color: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub toggle_switch_mode: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub switch_toggle_auto_next: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub switch_release_key: Option<String>,
     #[knuffel(child, unwrap(argument))]
     pub hide_bar_animation_move_multiplier: Option<FloatOrInt<0, 2>>,
     #[knuffel(child, unwrap(argument))]
@@ -1219,7 +1234,13 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         if let Some(v) = part.show_focus_indicator {
             self.show_focus_indicator = v;
         }
-        merge_clone!((self, part), focus_title_color);
+        merge_clone!((self, part), focus_title_color, switch_release_key);
+        if let Some(v) = part.toggle_switch_mode {
+            self.toggle_switch_mode = v;
+        }
+        if let Some(v) = part.switch_toggle_auto_next {
+            self.switch_toggle_auto_next = v;
+        }
         if let Some(v) = &part.focus_hover_thickness {
             self.focus_hover_thickness = v.0;
         }

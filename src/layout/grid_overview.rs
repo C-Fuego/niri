@@ -316,7 +316,7 @@ impl<W: LayoutElement> GridOverview<W> {
 
     /// Recomputes the hover/selected expansion from the current layout and focus/hover state.
     fn refresh_expansion(&mut self) {
-        let cfg = self.options.grid_overview;
+        let cfg = self.options.grid_overview.clone();
         let selected_scale = cfg.selected_expand_scale.clamp(1., 2.);
         let hover_scale = cfg.hover_expand_scale.clamp(1., 2.);
         let ffm = cfg.focus_follows_mouse.is_some();
@@ -542,7 +542,7 @@ impl<W: LayoutElement> GridOverview<W> {
         let inputs = GridLayoutInputs {
             items: items.to_vec(),
             area,
-            config: self.options.grid_overview,
+            config: self.options.grid_overview.clone(),
         };
         let resumed = self.resume_from.take();
         let new_layout = if self

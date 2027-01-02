@@ -676,6 +676,28 @@ impl<W: LayoutElement> Workspace<W> {
         true
     }
 
+    /// Cycles the focused grid cell (circular), for hymission's toggle switch session.
+    pub fn grid_select_cycle(&mut self, reverse: bool) -> bool {
+        let Some(go) = self.grid_overview.as_mut() else {
+            return false;
+        };
+        let n = go.layout.entries.len();
+        if n == 0 {
+            return false;
+        }
+        let focus = go.focus.min(n - 1);
+        let next = if reverse {
+            (focus + n - 1) % n
+        } else {
+            (focus + 1) % n
+        };
+        if next == focus {
+            return false;
+        }
+        go.focus = next;
+        true
+    }
+
     pub fn grid_navigate(&mut self, dir: GridDirection) -> bool {
         let previous = self.grid_focused_window_id();
         let tile_changed = self

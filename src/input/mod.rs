@@ -773,6 +773,23 @@ impl State {
                     );
                 }
 
+                // hymission toggle switch mode: releasing the configured key commits the
+                // selected window and closes the overview.
+                if !pressed && this.niri.layout.grid_switch_session() {
+                    let cfg = this.niri.config.borrow().grid_overview.clone();
+                    let matches = cfg.toggle_switch_mode
+                        && modified.is_some_and(|k| {
+                            switch_release_key_matches(k, &cfg.switch_release_key)
+                        });
+                    if matches {
+                        this.niri.layout.confirm_grid_selection();
+                        this.niri.layout.set_grid_switch_session(false);
+                        this.niri.suppressed_keys.insert(key_code);
+                        this.niri.queue_redraw_all();
+                        return ShouldInterceptResult::InterceptOnly;
+                    }
+                }
+
                 let is_grid_overview_open = grid_overview_takes_keys(&this.niri);
 
                 // Grid overview search: `/` opens it, and while it's active the keyboard types
@@ -3146,7 +3163,22 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::ToggleGridOverview => {
-                self.niri.layout.toggle_grid_overview();
+                let cfg = self.niri.config.borrow().grid_overview.clone();
+                if cfg.toggle_switch_mode
+                    && self.niri.layout.is_grid_overview_open()
+                    && self.niri.layout.grid_switch_session()
+                {
+                    // Repeated presses cycle the selection instead of closing (hymission).
+                    self.niri.layout.grid_select_cycle(false);
+                } else {
+                    self.niri.layout.toggle_grid_overview();
+                    if cfg.toggle_switch_mode && self.niri.layout.is_grid_overview_open() {
+                        self.niri.layout.set_grid_switch_session(true);
+                        if cfg.switch_toggle_auto_next {
+                            self.niri.layout.grid_select_cycle(false);
+                        }
+                    }
+                }
                 self.niri.queue_redraw_all();
             }
             Action::OpenGridOverview => {
@@ -5964,7 +5996,7 @@ impl State {
     fn handle_grid_pick_label(&mut self, keysym: Option<Keysym>) -> bool {
         use std::time::{Duration, Instant};
 
-        let cfg = self.niri.config.borrow().grid_overview;
+        let cfg = self.niri.config.borrow().grid_overview.clone();
         if !cfg.pick_labels_enabled {
             return false;
         }
@@ -6798,6 +6830,22 @@ fn grid_should_handle_empty_click(
         && button == Some(MouseButton::Left)
         && !pointer_is_grabbed
         && !is_compositor_ui_open
+}
+
+/// Whether a released keysym matches the configured switch release key name.
+fn switch_release_key_matches(keysym: Keysym, key: &str) -> bool {
+    let expected = match key {
+        "Super_L" => Keysym::Super_L,
+        "Super_R" => Keysym::Super_R,
+        "Alt_L" => Keysym::Alt_L,
+        "Alt_R" => Keysym::Alt_R,
+        "Control_L" => Keysym::Control_L,
+        "Control_R" => Keysym::Control_R,
+        "Shift_L" => Keysym::Shift_L,
+        "Shift_R" => Keysym::Shift_R,
+        _ => return false,
+    };
+    keysym == expected
 }
 
 /// Whether an unbound wheel scroll in the grid overview should switch workspaces.

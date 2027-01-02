@@ -412,6 +412,8 @@ pub struct Layout<W: LayoutElement> {
     interactive_move_origin: Option<(WorkspaceId, Point<f64, Logical>)>,
     /// Preview-only drag in the grid overview.
     grid_drag: Option<GridDrag<W>>,
+    /// hymission toggle switch mode session (the grid acts as an Alt-Tab switcher).
+    grid_switch_session: bool,
     /// Windows that are minimized, and therefore not part of any workspace.
     ///
     /// Minimized windows keep their tile so that restoring them preserves the size and the
@@ -820,7 +822,7 @@ impl Options {
             animations: config.animations.clone(),
             gestures: config.gestures,
             overview: config.overview,
-            grid_overview: config.grid_overview,
+            grid_overview: config.grid_overview.clone(),
             blur: config.blur,
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
@@ -886,6 +888,7 @@ impl<W: LayoutElement> Layout<W> {
             interactive_move: None,
             interactive_move_origin: None,
             grid_drag: None,
+            grid_switch_session: false,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -916,6 +919,7 @@ impl<W: LayoutElement> Layout<W> {
             interactive_move: None,
             interactive_move_origin: None,
             grid_drag: None,
+            grid_switch_session: false,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -7418,6 +7422,7 @@ impl<W: LayoutElement> Layout<W> {
     fn set_grid_overview_open_in_scope(&mut self, open: bool) -> bool {
         if !open {
             self.grid_drag = None;
+            self.grid_switch_session = false;
         }
         let all_monitors = self.grid_all_monitors();
         let MonitorSet::Normal {
@@ -7618,6 +7623,20 @@ impl<W: LayoutElement> Layout<W> {
     pub fn grid_navigate(&mut self, dir: GridDirection) -> bool {
         self.active_workspace_mut()
             .is_some_and(|ws| ws.grid_navigate(dir))
+    }
+
+    /// Cycles the grid focus to the next/previous cell (circular), for the switch session.
+    pub fn grid_select_cycle(&mut self, reverse: bool) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(|ws| ws.grid_select_cycle(reverse))
+    }
+
+    pub fn grid_switch_session(&self) -> bool {
+        self.grid_switch_session
+    }
+
+    pub fn set_grid_switch_session(&mut self, on: bool) {
+        self.grid_switch_session = on;
     }
 
     /// Sets the window under the pointer for grid hover expansion.
