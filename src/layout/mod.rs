@@ -5991,6 +5991,10 @@ impl<W: LayoutElement> Layout<W> {
         let to_pointer = target_center - preview_size.to_point().downscale(to_scale / 2.)
             + grab_offset.upscale(to_scale);
 
+        tracing::info!(
+            "grid drag drop anim start: duration={duration:.3} from_pointer={from_pointer:?} \
+             to_pointer={to_pointer:?} from_scale={from_scale:.3} to_scale={to_scale:.3}"
+        );
         if let Some(drag) = self.grid_drag.as_mut() {
             drag.drop_anim = Some(GridDropAnim {
                 from_pointer,
@@ -6078,6 +6082,10 @@ impl<W: LayoutElement> Layout<W> {
             if t < 1.0 {
                 return;
             }
+            tracing::info!(
+                "grid drag drop anim done: elapsed={:.3}",
+                now.saturating_sub(anim.start).as_secs_f64()
+            );
             (anim.target_ws, anim.next_to.clone())
         };
 
