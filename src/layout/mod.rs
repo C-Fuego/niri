@@ -495,6 +495,21 @@ enum InteractiveMoveState<W: LayoutElement> {
 
 /// Ongoing preview-only drag in the grid overview (hymission-style: the window stays in its
 /// workspace and a floating copy follows the pointer).
+/// Post-release fly-in / fly-back animation for a preview drag.
+#[derive(Debug, Clone)]
+pub struct GridDropAnim<W: LayoutElement> {
+    pub from_pointer: Point<f64, Logical>,
+    pub to_pointer: Point<f64, Logical>,
+    pub from_scale: f64,
+    pub to_scale: f64,
+    pub start: std::time::Duration,
+    pub duration: f64,
+    /// Strip card workspace index to drop into.
+    pub target_ws: Option<usize>,
+    /// Preview window to insert next to.
+    pub next_to: Option<W::Id>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GridDrag<W: LayoutElement> {
     pub window: W::Id,
@@ -516,6 +531,8 @@ pub struct GridDrag<W: LayoutElement> {
     /// Strip card currently under the pointer and when it was entered (for the 110ms dim fade).
     pub hovered_card: Option<usize>,
     pub card_hover_start: std::time::Duration,
+    /// Fly-in (220ms) or fly-back (180ms) animation after releasing the drag.
+    pub drop_anim: Option<GridDropAnim<W>>,
 }
 
 #[derive(Debug)]
@@ -3780,6 +3797,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn advance_animations(&mut self) {
+        self.advance_grid_drag_drop_anim();
         let _span = tracy_client::span!("Layout::advance_animations");
 
         let mut dnd_scroll = None;
@@ -3919,6 +3937,9 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn are_animations_ongoing(&self, output: Option<&Output>) -> bool {
         if let Some(drag) = &self.grid_drag {
+            if drag.drop_anim.is_some() {
+                return true;
+            }
             let t = self
                 .clock
                 .now_unadjusted()
@@ -5855,6 +5876,7 @@ impl<W: LayoutElement> Layout<W> {
             shrink_start: self.clock.now_unadjusted(),
             hovered_card: None,
             card_hover_start: self.clock.now_unadjusted(),
+            drop_anim: None,
         });
         true
     }
@@ -5872,6 +5894,9 @@ impl<W: LayoutElement> Layout<W> {
         let card_idx = card.map(|(idx, _)| idx);
         let now = self.clock.now_unadjusted();
         if let Some(drag) = &mut self.grid_drag {
+            if drag.drop_anim.is_some() {
+                return;
+            }
             drag.pointer = pointer;
             if drag.hovered_card != card_idx {
                 drag.hovered_card = card_idx;
@@ -5919,35 +5944,74 @@ impl<W: LayoutElement> Layout<W> {
             .map(|d| d.preview_size.w / d.preview_size.h.max(1.))
     }
 
-    /// Finishes a preview-only grid drag. Dropping on a workspace strip card moves the window
-    /// to that workspace; dropping on another preview moves it next to that preview's window;
-    /// releasing anywhere else cancels the drag. Like hymission, the active workspace does not
-    /// change.
+    /// Finishes a preview-only grid drag by starting the post-release animation: 220ms fly-in
+    /// onto the target (strip card or preview) or 180ms fly-back to the original preview.
     pub fn grid_preview_drag_end(&mut self, output: &Output, pointer: Point<f64, Logical>) -> bool {
-        let Some(drag) = self.grid_drag.take() else {
+        let Some(drag) = self.grid_drag.as_ref() else {
             return false;
         };
-        if &drag.output != output {
+        if &drag.output != output || drag.drop_anim.is_some() {
             return false;
         }
+        let window = drag.window.clone();
+        let preview_size = drag.preview_size;
+        let grab_offset = drag.grab_offset;
+        let origin_rect = drag.origin_rect;
+        let from_pointer = drag.pointer;
+        let from_scale = drag.scale_factor;
 
-        let strip_ws = self
-            .monitor_for_output(output)
-            .and_then(|mon| mon.grid_workspace_strip_at(pointer));
-        let preview_target = if strip_ws.is_none() {
+        let strip = self.monitor_for_output(output).and_then(|mon| {
+            let idx = mon.grid_workspace_strip_at(pointer)?;
+            let (_, cards) = mon.workspace_strip_layout()?;
+            cards.get(idx).map(|(_, rect, _)| (idx, *rect))
+        });
+        let preview_target = if strip.is_none() {
             self.monitor_for_output(output).and_then(|mon| {
                 mon.grid_overlay_items()
                     .into_iter()
-                    .find(|(id, rect)| id != &drag.window && rect.contains(pointer))
-                    .map(|(id, _)| id)
+                    .find(|(id, rect)| id != &window && rect.contains(pointer))
+                    .map(|(id, rect)| (id, rect))
             })
         } else {
             None
         };
-        if strip_ws.is_none() && preview_target.is_none() {
-            return false;
-        }
 
+        let (target_rect, target_ws, next_to, duration, to_scale) =
+            if let Some((idx, rect)) = strip {
+                let scale = (rect.size.w * 0.8 / preview_size.w.max(1.)).clamp(0.05, 1.0);
+                (rect, Some(idx), None, 0.220, scale)
+            } else if let Some((id, rect)) = preview_target {
+                let scale = (rect.size.w / preview_size.w.max(1.)).clamp(0.05, 1.0);
+                (rect, None, Some(id), 0.220, scale)
+            } else {
+                (origin_rect, None, None, 0.180, 1.0)
+            };
+
+        let target_center = target_rect.loc + target_rect.size.to_point().downscale(2.);
+        let to_pointer = target_center - preview_size.to_point().downscale(to_scale / 2.)
+            + grab_offset.upscale(to_scale);
+
+        if let Some(drag) = self.grid_drag.as_mut() {
+            drag.drop_anim = Some(GridDropAnim {
+                from_pointer,
+                to_pointer,
+                from_scale,
+                to_scale,
+                start: self.clock.now_unadjusted(),
+                duration,
+                target_ws,
+                next_to,
+            });
+        }
+        true
+    }
+
+    fn grid_preview_drag_commit(
+        &mut self,
+        drag: &GridDrag<W>,
+        target_ws: Option<usize>,
+        next_to: Option<W::Id>,
+    ) -> bool {
         let mut removed = None;
         for ws in self.workspaces_mut() {
             if ws.has_window(&drag.window) {
@@ -5962,11 +6026,11 @@ impl<W: LayoutElement> Layout<W> {
         let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
             return false;
         };
-        let Some(mon) = monitors.iter_mut().find(|mon| mon.output() == output) else {
+        let Some(mon) = monitors.iter_mut().find(|mon| mon.output() == &drag.output) else {
             return false;
         };
 
-        let target = if let Some(ws_idx) = strip_ws {
+        let target = if let Some(ws_idx) = target_ws {
             let Some(ws) = mon.workspaces.get(ws_idx) else {
                 return false;
             };
@@ -5974,8 +6038,10 @@ impl<W: LayoutElement> Layout<W> {
                 id: ws.id(),
                 column_idx: None,
             }
+        } else if let Some(id) = next_to.as_ref() {
+            MonitorAddWindowTarget::NextTo(id)
         } else {
-            MonitorAddWindowTarget::NextTo(preview_target.as_ref().unwrap())
+            return false;
         };
 
         mon.add_tile(
@@ -5989,12 +6055,38 @@ impl<W: LayoutElement> Layout<W> {
             None,
         );
 
-        // Refresh every open grid layout so no stale preview (and its close button/pick label)
-        // is left behind in the source workspace.
         for ws in self.workspaces_mut() {
             ws.recompute_grid_overview_layout(false);
         }
         true
+    }
+
+    fn advance_grid_drag_drop_anim(&mut self) {
+        let now = self.clock.now_unadjusted();
+        let (target_ws, next_to) = {
+            let Some(drag) = self.grid_drag.as_mut() else {
+                return;
+            };
+            let Some(anim) = drag.drop_anim.as_ref() else {
+                return;
+            };
+            let t = (now.saturating_sub(anim.start).as_secs_f64() / anim.duration.max(0.001))
+                .clamp(0., 1.);
+            let eased = 1. - (1. - t).powi(3);
+            drag.pointer = anim.from_pointer + (anim.to_pointer - anim.from_pointer).downscale(eased);
+            drag.scale_factor = anim.from_scale + (anim.to_scale - anim.from_scale) * eased;
+            if t < 1.0 {
+                return;
+            }
+            (anim.target_ws, anim.next_to.clone())
+        };
+
+        let Some(drag) = self.grid_drag.take() else {
+            return;
+        };
+        if target_ws.is_some() || next_to.is_some() {
+            self.grid_preview_drag_commit(&drag, target_ws, next_to);
+        }
     }
 
     pub fn grid_drag(&self) -> Option<&GridDrag<W>> {
