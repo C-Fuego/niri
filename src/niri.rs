@@ -7759,13 +7759,18 @@ impl Niri {
                         if elems.is_empty() {
                             continue;
                         }
-                        let Ok((t1, _sync, _data)) = state
+                        let t1_res = state
                             .bar_hide_offscreen
                             .borrow()
-                            .render(ctx.renderer, Scale::from(scale), &elems)
-                        else {
+                            .render(ctx.renderer, Scale::from(scale), &elems);
+                        let Ok((t1, _sync, _data)) = t1_res else {
+                            tracing::info!("bar blur: offscreen1 render failed");
                             continue;
                         };
+                        tracing::info!(
+                            "bar blur: elems={} t1_size={:?} blur={:.3} alpha={:.3}",
+                            elems.len(), t1.logical_size(), hide.blur, blurred_alpha
+                        );
                         let offset_l = offset.to_f64().to_logical(scale);
                         let w = size_f.w * hide.scale;
                         let h = size_f.h * hide.scale;
@@ -7793,12 +7798,16 @@ impl Niri {
                             OutputRenderElements::Offscreen(t1),
                             OutputRenderElements::BackgroundEffect(eff.into()),
                         ];
-                        if let Ok((t2, _sync, _data)) = state
+                        match state
                             .bar_hide_blur_offscreen
                             .borrow()
                             .render(ctx.renderer, Scale::from(scale), &elems2)
                         {
-                            push(OutputRenderElements::Offscreen(t2.with_alpha(blurred_alpha)));
+                            Ok((t2, _sync, _data)) => {
+                                tracing::info!("bar blur: t2_size={:?} pushed", t2.logical_size());
+                                push(OutputRenderElements::Offscreen(t2.with_alpha(blurred_alpha)));
+                            }
+                            Err(e) => tracing::info!("bar blur: offscreen2 failed: {e:?}"),
                         }
                     }
                 }
