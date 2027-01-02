@@ -7750,7 +7750,7 @@ impl Niri {
                         mapped.render_normal(
                             ctx.r(),
                             None,
-                            loc,
+                            loc + Point::from((100., 100.)),
                             XrayPos::default(),
                             1.0,
                             &mut |elem| {
