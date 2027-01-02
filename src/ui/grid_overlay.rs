@@ -150,7 +150,6 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 hovered,
                 empty,
                 drop_target,
-                drop_aspect,
                 drop_dim,
             } => {
                 3u8.hash(&mut h);
@@ -160,7 +159,6 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 hovered.hash(&mut h);
                 empty.hash(&mut h);
                 drop_target.hash(&mut h);
-                drop_aspect.map(f64::to_bits).hash(&mut h);
             }
             GridOverlayChipKind::SearchBar {
                 text,
@@ -300,7 +298,6 @@ fn render_chips<R: NiriRenderer>(
                 hovered,
                 empty,
                 drop_target,
-                drop_aspect,
                 drop_dim,
             } => {
                 let x = c.rect.loc.x * scale - f64::from(px0);
@@ -329,26 +326,6 @@ fn render_chips<R: NiriRenderer>(
                         (h - 2. * scale).max(0.),
                     );
                     cr.stroke()?;
-
-                    // Drop preview: the dragged window's shape at the card's 80% width.
-                    if let Some(aspect) = drop_aspect {
-                        let aspect = aspect.clamp(0.1, 10.);
-                        let mut iw = w * 0.8;
-                        let mut ih = iw / aspect;
-                        if ih > h * 0.8 {
-                            ih = h * 0.8;
-                            iw = ih * aspect;
-                        }
-                        let ix = x + (w - iw) / 2.;
-                        let iy = y + (h - ih) / 2.;
-                        cr.set_source_rgba(1., 1., 1., 0.22);
-                        cr.rectangle(ix, iy, iw, ih);
-                        cr.fill()?;
-                        cr.set_source_rgba(1., 1., 1., 0.75);
-                        cr.set_line_width(scale.max(1.));
-                        cr.rectangle(ix, iy, iw, ih);
-                        cr.stroke()?;
-                    }
                 }
             }
             GridOverlayChipKind::SearchBar {

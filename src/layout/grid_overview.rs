@@ -2423,7 +2423,6 @@ pub enum GridOverlayChipKind {
         hovered: bool,
         empty: bool,
         drop_target: bool,
-        drop_aspect: Option<f64>,
         drop_dim: f64,
     },
     SearchBar {

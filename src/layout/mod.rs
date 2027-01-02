@@ -5833,15 +5833,6 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    /// Aspect ratio (w / h) of the window currently being interactively moved.
-    pub fn interactive_moved_window_aspect(&self) -> Option<f64> {
-        let InteractiveMoveState::Moving(move_) = self.interactive_move.as_ref()? else {
-            return None;
-        };
-        let size = move_.tile.window_size();
-        (size.h > 0.).then(|| size.w / size.h)
-    }
-
     /// Whether a window is currently being interactively moved.
     pub fn is_interactive_move(&self) -> bool {
         matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
@@ -5946,12 +5937,6 @@ impl<W: LayoutElement> Layout<W> {
             / 0.110)
             .clamp(0., 1.);
         Some(t * t * (3. - 2. * t))
-    }
-
-    pub fn grid_drag_aspect(&self) -> Option<f64> {
-        self.grid_drag
-            .as_ref()
-            .map(|d| d.preview_size.w / d.preview_size.h.max(1.))
     }
 
     /// Finishes a preview-only grid drag by starting the post-release animation: 220ms fly-in
