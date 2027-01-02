@@ -6079,6 +6079,19 @@ impl<W: LayoutElement> Layout<W> {
         let committed = target_ws.is_some() || next_to.is_some();
         if committed {
             self.grid_preview_drag_commit(&window, output, target_ws, next_to.clone());
+            // hymission: the drop ghost fades out over the 220ms fly-in.
+            let fade = niri_config::Animation {
+                off: false,
+                kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
+                    duration_ms: 220,
+                    curve: niri_config::animations::Curve::EaseOutCubic,
+                }),
+            };
+            for ws in self.workspaces_mut() {
+                if let Some(tile) = ws.tiles_mut().find(|t| t.window().id() == &window) {
+                    tile.animate_alpha(1., 0., fade);
+                }
+            }
         }
         if let Some(drag) = self.grid_drag.as_mut() {
             drag.drop_dim_from = dim_from;
@@ -6176,6 +6189,21 @@ impl<W: LayoutElement> Layout<W> {
         let Some(drag) = self.grid_drag.take() else {
             return;
         };
+        if committed {
+            // Restore the window's alpha after the ghost finished fading out.
+            let restore = niri_config::Animation {
+                off: false,
+                kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
+                    duration_ms: 1,
+                    curve: niri_config::animations::Curve::Linear,
+                }),
+            };
+            for ws in self.workspaces_mut() {
+                if let Some(tile) = ws.tiles_mut().find(|t| t.window().id() == &drag.window) {
+                    tile.animate_alpha(1., 1., restore);
+                }
+            }
+        }
         if !committed && (target_ws.is_some() || next_to.is_some()) {
             self.grid_preview_drag_commit(&drag.window, &drag.output, target_ws, next_to);
         }
