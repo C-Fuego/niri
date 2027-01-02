@@ -43,6 +43,8 @@ enum GestureState {
     Recognizing,
     Move,
     ViewOffset,
+    /// Preview-only drag in the grid overview (window stays in its workspace).
+    GridPreview,
 }
 
 impl MoveGrab {
@@ -127,6 +129,7 @@ impl MoveGrab {
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
+            GestureState::GridPreview => layout.grid_preview_drag_cancel(),
         }
 
         if !self.start_data.is_touch() {
@@ -226,7 +229,22 @@ impl MoveGrab {
                 let is_view_offset =
                     self.enable_view_offset && !is_floating && c.x.abs() > c.y.abs();
 
-                let started = if is_view_offset {
+                let started = if data
+                    .niri
+                    .layout
+                    .window_is_in_open_grid_overview(&self.window)
+                {
+                    if data.niri.layout.grid_preview_drag_begin(
+                        &self.window,
+                        &self.start_output,
+                        self.start_pos_within_output,
+                    ) {
+                        self.gesture = GestureState::GridPreview;
+                        true
+                    } else {
+                        self.begin_move(data)
+                    }
+                } else if is_view_offset {
                     self.begin_view_offset(data)
                 } else {
                     self.begin_move(data)
@@ -243,6 +261,15 @@ impl MoveGrab {
 
         match self.gesture {
             GestureState::Recognizing => return true,
+            GestureState::GridPreview => {
+                let Some((_output, pos_within_output)) = data.niri.output_under(self.last_location)
+                else {
+                    return true;
+                };
+                data.niri.layout.grid_preview_drag_update(pos_within_output);
+                data.niri.queue_redraw_all();
+                return true;
+            }
             GestureState::Move => {
                 let Some((output, pos_within_output)) = data.niri.output_under(self.last_location)
                 else {

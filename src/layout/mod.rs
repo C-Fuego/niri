@@ -410,6 +410,8 @@ pub struct Layout<W: LayoutElement> {
     /// Where an ongoing interactive move was grabbed: origin workspace and workspace-local
     /// position, used to put the window back when the drag is cancelled with Escape.
     interactive_move_origin: Option<(WorkspaceId, Point<f64, Logical>)>,
+    /// Preview-only drag in the grid overview.
+    grid_drag: Option<GridDrag<W>>,
     /// Windows that are minimized, and therefore not part of any workspace.
     ///
     /// Minimized windows keep their tile so that restoring them preserves the size and the
@@ -489,6 +491,22 @@ enum InteractiveMoveState<W: LayoutElement> {
     },
     /// Moving; the window is no longer in the layout.
     Moving(InteractiveMoveData<W>),
+}
+
+/// Ongoing preview-only drag in the grid overview (hymission-style: the window stays in its
+/// workspace and a floating copy follows the pointer).
+#[derive(Debug, Clone)]
+pub struct GridDrag<W: LayoutElement> {
+    pub window: W::Id,
+    pub output: Output,
+    /// Pointer position within the output.
+    pub pointer: Point<f64, Logical>,
+    /// Pointer offset from the preview's top-left corner at drag start.
+    pub grab_offset: Point<f64, Logical>,
+    /// Preview size at the grid scale.
+    pub preview_size: Size<f64, Logical>,
+    /// Original grid preview rect (monitor-local coordinates).
+    pub origin_rect: Rectangle<f64, Logical>,
 }
 
 #[derive(Debug)]
@@ -841,6 +859,7 @@ impl<W: LayoutElement> Layout<W> {
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
             interactive_move_origin: None,
+            grid_drag: None,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -870,6 +889,7 @@ impl<W: LayoutElement> Layout<W> {
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
             interactive_move_origin: None,
+            grid_drag: None,
             minimized: Vec::new(),
             dnd: None,
             clock,
@@ -5811,6 +5831,47 @@ impl<W: LayoutElement> Layout<W> {
     /// Whether a window is currently being interactively moved.
     pub fn is_interactive_move(&self) -> bool {
         matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
+    }
+
+    /// Starts a preview-only grid drag: the window stays in its workspace, only a floating copy
+    /// follows the pointer.
+    pub fn grid_preview_drag_begin(
+        &mut self,
+        window: &W::Id,
+        output: &Output,
+        pointer: Point<f64, Logical>,
+    ) -> bool {
+        let Some(rect) = self.monitor_for_output(output).and_then(|mon| {
+            mon.grid_overlay_items()
+                .into_iter()
+                .find(|(id, _)| id == window)
+                .map(|(_, rect)| rect)
+        }) else {
+            return false;
+        };
+        self.grid_drag = Some(GridDrag {
+            window: window.clone(),
+            output: output.clone(),
+            pointer,
+            grab_offset: pointer - rect.loc,
+            preview_size: rect.size,
+            origin_rect: rect,
+        });
+        true
+    }
+
+    pub fn grid_preview_drag_update(&mut self, pointer: Point<f64, Logical>) {
+        if let Some(drag) = &mut self.grid_drag {
+            drag.pointer = pointer;
+        }
+    }
+
+    pub fn grid_preview_drag_cancel(&mut self) {
+        self.grid_drag = None;
+    }
+
+    pub fn grid_drag(&self) -> Option<&GridDrag<W>> {
+        self.grid_drag.as_ref()
     }
 
     /// Cancels an ongoing interactive move (Escape while dragging), putting the window back
