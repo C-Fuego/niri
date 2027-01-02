@@ -523,6 +523,11 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// config overrides for the workspace where the move originated from. As soon as the window
     /// moves over some different workspace though, this override will reset.
     pub(self) workspace_config: Option<(WorkspaceId, niri_config::LayoutPart)>,
+    /// Workspace chosen by dropping the preview on a workspace strip card.
+    ///
+    /// Off-screen workspaces are culled from `insert_position()`, so the strip drop sets the
+    /// target directly instead of relying on the pointer position.
+    pub(self) strip_target_workspace: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -5649,6 +5654,7 @@ impl<W: LayoutElement> Layout<W> {
                     visual_scale,
                     output_config,
                     workspace_config,
+                    strip_target_workspace: None,
                 };
 
                 if let Some((tile_pos, zoom)) = tile_pos {
@@ -5745,7 +5751,13 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         move_.pointer_pos_within_output = geo.loc + geo.size.to_point().downscale(2.);
+        move_.strip_target_workspace = Some(ws_idx);
         true
+    }
+
+    /// Whether a window is currently being interactively moved.
+    pub fn is_interactive_move(&self) -> bool {
+        matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
     }
 
     pub fn interactive_move_end(&mut self, window: &W::Id) {
@@ -5838,7 +5850,20 @@ impl<W: LayoutElement> Layout<W> {
                     if let Some(mon) = monitors.iter_mut().find(|mon| mon.output == move_.output) {
                         let zoom = mon.overview_zoom();
 
-                        let (insert_ws, geo) = mon.insert_position(move_.pointer_pos_within_output);
+                        let (insert_ws, geo) = if let Some(ws_idx) = move_.strip_target_workspace {
+                            match mon.workspaces.get(ws_idx) {
+                                Some(ws) => {
+                                    let geo = mon
+                                        .workspaces_render_geo()
+                                        .nth(ws_idx)
+                                        .unwrap_or_default();
+                                    (InsertWorkspace::Existing(ws.id()), geo)
+                                }
+                                None => mon.insert_position(move_.pointer_pos_within_output),
+                            }
+                        } else {
+                            mon.insert_position(move_.pointer_pos_within_output)
+                        };
                         let (position, offset) = match insert_ws {
                             InsertWorkspace::Existing(ws_id) => {
                                 let ws_idx = mon.idx_of_ws(ws_id).unwrap();

@@ -149,12 +149,14 @@ fn signature(chips: &[GridOverlayChip], scale: f64) -> u64 {
                 active,
                 hovered,
                 empty,
+                drop_target,
             } => {
                 3u8.hash(&mut h);
                 hash_color(&mut h, *bg);
                 active.hash(&mut h);
                 hovered.hash(&mut h);
                 empty.hash(&mut h);
+                drop_target.hash(&mut h);
             }
             GridOverlayChipKind::SearchBar {
                 text,
@@ -293,6 +295,7 @@ fn render_chips<R: NiriRenderer>(
                 active,
                 hovered,
                 empty,
+                drop_target,
             } => {
                 let x = c.rect.loc.x * scale - f64::from(px0);
                 let y = c.rect.loc.y * scale - f64::from(py0);
@@ -304,6 +307,18 @@ fn render_chips<R: NiriRenderer>(
                 cr.set_source_rgba(br as f64, bgc as f64, bb as f64, ba as f64);
                 cr.rectangle(x, y, w, h);
                 cr.fill()?;
+
+                // Dropping a dragged preview here: brighten the card and outline it, so the
+                // drop target is obvious while dragging.
+                if *drop_target {
+                    cr.set_source_rgba(1., 1., 1., 0.16);
+                    cr.rectangle(x, y, w, h);
+                    cr.fill()?;
+                    cr.set_source_rgba(1., 1., 1., 0.85);
+                    cr.set_line_width((2. * scale).max(1.));
+                    cr.rectangle(x + scale, y + scale, (w - 2. * scale).max(0.), (h - 2. * scale).max(0.));
+                    cr.stroke()?;
+                }
             }
             GridOverlayChipKind::SearchBar {
                 text,

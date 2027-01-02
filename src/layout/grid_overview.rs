@@ -2422,6 +2422,7 @@ pub enum GridOverlayChipKind {
         active: bool,
         hovered: bool,
         empty: bool,
+        drop_target: bool,
     },
     SearchBar {
         text: String,
