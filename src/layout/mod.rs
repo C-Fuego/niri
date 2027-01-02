@@ -5834,6 +5834,62 @@ impl<W: LayoutElement> Layout<W> {
         self.grid_drag = None;
     }
 
+    /// Finishes a preview-only grid drag. Dropping on a workspace strip card moves the window
+    /// to that workspace without switching the active workspace (like hymission); releasing
+    /// anywhere else just cancels the drag.
+    pub fn grid_preview_drag_end(&mut self, output: &Output, pointer: Point<f64, Logical>) -> bool {
+        let Some(drag) = self.grid_drag.take() else {
+            return false;
+        };
+        if &drag.output != output {
+            return false;
+        }
+
+        let Some(target_ws_idx) = self
+            .monitor_for_output(output)
+            .and_then(|mon| mon.grid_workspace_strip_at(pointer))
+        else {
+            return false;
+        };
+
+        let mut removed = None;
+        for ws in self.workspaces_mut() {
+            if ws.has_window(&drag.window) {
+                removed = Some(ws.remove_tile(&drag.window, Transaction::new()));
+                break;
+            }
+        }
+        let Some(removed) = removed else {
+            return false;
+        };
+
+        let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
+            return false;
+        };
+        let Some(mon) = monitors.iter_mut().find(|mon| mon.output() == output) else {
+            return false;
+        };
+        let Some(ws) = mon.workspaces.get(target_ws_idx) else {
+            return false;
+        };
+        let ws_id = ws.id();
+
+        mon.add_tile(
+            removed.tile,
+            MonitorAddWindowTarget::Workspace {
+                id: ws_id,
+                column_idx: None,
+            },
+            ActivateWindow::Yes,
+            false,
+            removed.width,
+            removed.is_full_width,
+            removed.is_floating,
+            None,
+        );
+        true
+    }
+
     pub fn grid_drag(&self) -> Option<&GridDrag<W>> {
         self.grid_drag.as_ref()
     }

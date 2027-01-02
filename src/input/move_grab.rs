@@ -83,6 +83,10 @@ impl MoveGrab {
     }
 
     fn on_ungrab(&mut self, data: &mut State) {
+        let grid_drop = (self.gesture == GestureState::GridPreview)
+            .then(|| data.niri.output_under(self.new_location).map(|(o, p)| (o.clone(), p)))
+            .flatten();
+
         let layout = &mut data.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
@@ -111,7 +115,12 @@ impl MoveGrab {
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
-            GestureState::GridPreview => layout.grid_preview_drag_cancel(),
+            GestureState::GridPreview => match grid_drop {
+                Some((output, pos)) => {
+                    layout.grid_preview_drag_end(&output, pos);
+                }
+                None => layout.grid_preview_drag_cancel(),
+            },
         }
 
         if !self.start_data.is_touch() {
